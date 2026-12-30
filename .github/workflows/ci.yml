@@ -192,6 +192,14 @@ jobs:
         # the lib's unit tests.
         run: cargo +nightly miri test -p forge-alloc --lib -- heap_pages
 
+      - name: miri test forge-alloc (SpanHeap)
+        # SpanHeap's unit tests and its two HeapPages-backed integration
+        # suites (model proptest with few cases, allocator_api2 Vec / Box)
+        # make no syscalls.
+        run: |
+          cargo +nightly miri test -p forge-alloc --lib -- span_heap
+          cargo +nightly miri test -p forge-alloc --test span_heap_model --test span_heap_std_compat
+
       - name: miri test forge-containers
         # Unlike forge-alloc, forge-containers' own unit tests are miri-safe
         # (pure `alloc`, no mmap/syscalls), so run the lib tests directly —

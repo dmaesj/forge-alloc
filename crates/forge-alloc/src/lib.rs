@@ -86,6 +86,14 @@ pub use layout::{
 #[doc(inline)]
 pub use layout::SharedBumpArena;
 
+#[cfg(target_has_atomic = "ptr")]
+#[doc(inline)]
+pub use layout::{SpanHeap, SpanHeapConfig, SpanHeapStats};
+
+#[cfg(all(target_has_atomic = "ptr", feature = "std", any(unix, windows)))]
+#[doc(inline)]
+pub use layout::OsSpanHeap;
+
 #[cfg(feature = "std")]
 #[doc(inline)]
 pub use layout::{BatchPolicy, SlabOwner, SlabRemote, ADAPTIVE_COOLDOWN_TICKS, ADAPTIVE_LEVELS};

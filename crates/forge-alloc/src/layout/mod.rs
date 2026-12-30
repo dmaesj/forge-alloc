@@ -17,6 +17,9 @@
 //! - [`GenerationalSlab<T, B, G>`] + [`Handle<T, G>`] — ABA-safe handles
 //!   over a slab; stale handles return `None` rather than dereferencing a
 //!   reused slot.
+//! - [`SpanHeap<P>`] — growable, decommitting, size-classed heap over a
+//!   [`PageSource`](forge_alloc_core::PageSource) (needs `alloc` and pointer
+//!   atomics).
 //! - [`WithFallback<P, S>`] — try-primary-then-secondary router with
 //!   `FixedRange`-based deallocation routing; [`WithFallback::try_new`]
 //!   verifies range disjointness when both halves are `FixedRange`.
@@ -58,6 +61,14 @@ mod slab_owner;
 pub use slab_owner::{
     BatchPolicy, SlabOwner, SlabRemote, ADAPTIVE_COOLDOWN_TICKS, ADAPTIVE_LEVELS,
 };
+
+// SpanHeap draws heap ids from a global atomic counter.
+#[cfg(target_has_atomic = "ptr")]
+mod span_heap;
+#[cfg(all(target_has_atomic = "ptr", feature = "std", any(unix, windows)))]
+pub use span_heap::OsSpanHeap;
+#[cfg(target_has_atomic = "ptr")]
+pub use span_heap::{SpanHeap, SpanHeapConfig, SpanHeapStats};
 
 #[cfg(target_has_atomic = "ptr")]
 mod shared_bump;
