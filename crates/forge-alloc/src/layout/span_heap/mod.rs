@@ -301,11 +301,17 @@ impl<P: PageSource> SpanHeap<P> {
     /// In every build, if `layout` maps to a different size class than the
     /// block's run, or to no class at all ("deallocate layout does not
     /// match the allocation's size class"), or if the block's run is
-    /// already empty (a double free of its last object). Both are checked
-    /// before any counter changes.
+    /// already empty (a double free of its last object; caught until its
+    /// spans are reused or its segment is released, after which the
+    /// double free is undefined behaviour like any other). All three are
+    /// checked before any counter changes.
     /// Debug builds also check the segment header's magic, the object
     /// start and the live count, so most other violations panic in tests
-    /// instead of corrupting the heap.
+    /// instead of corrupting the heap. Debug builds also panic if the
+    /// free is made from inside the heap's own [`PageSource`], or if the
+    /// source refuses a `decommit` / `release` the free triggers (counted
+    /// in [`SpanHeapStats::os_failures`]; the panic comes after the heap
+    /// is consistent again, and the block is freed).
     #[inline]
     pub unsafe fn deallocate_unowned(ptr: NonNull<u8>, layout: NonZeroLayout) {
         let size = layout.size().get();

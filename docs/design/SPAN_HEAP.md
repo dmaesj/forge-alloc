@@ -350,7 +350,8 @@ branch; measured at 0-0.8 ns). A mismatch panics with "SpanHeap: deallocate
 layout does not match the allocation's size class" before any counter
 changes, instead of corrupting `in_use` and the run's free list. A free or
 cached run records `FREE_CLASS`, so a free into one (a double free of a run's
-last object) also panics ("... whose run is empty or free (double free?)").
+last object) also panics ("... whose run is empty or free (double free?)"),
+until those spans are reused by another run or the segment is released.
 A layout that maps to no class (none was ever issued with it, until LARGE
 exists) panics with the mismatch message too.
 The magic, object-start and live-count checks stay debug-only.

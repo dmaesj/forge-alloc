@@ -1566,3 +1566,97 @@ fn policy_invariants_hold_under_random_ops() {
         }
     }
 }
+
+/// Every free entry point accepts every servable layout: at each class
+/// boundary (the smallest size mapping to a class, the class size, one
+/// byte past it), every alignment from 1 to 64 KiB, and 1 MiB. Blocks
+/// freed through `deallocate`, `deallocate_unowned` and `StdCompat` leave
+/// the same counters. For each block, a layout of another class (one
+/// byte past the class, or the next alignment when it changes the class)
+/// and an unserved layout panic through both entry points with the
+/// counters unchanged.
+#[cfg(feature = "std")]
+#[test]
+fn every_free_entry_point_at_every_class_boundary_and_alignment() {
+    use super::class::{MAX_SMALL, NUM_CLASSES};
+    use allocator_api2::alloc::Allocator as Api2;
+    use forge_alloc_core::StdCompat;
+
+    fn panics_with(f: impl FnOnce(), want: &str) {
+        let e = catch(f).unwrap_err();
+        let msg = e
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default();
+        assert!(msg.contains(want), "{msg}");
+    }
+
+    let hp = HeapPages::new();
+    let h = SpanHeap::new(&hp);
+    let std = StdCompat::new(h.clone());
+    let mismatch = "does not match the allocation's size class";
+    let mut sizes = Vec::new();
+    for c in 0..NUM_CLASSES {
+        let lo = if c == 0 {
+            1
+        } else {
+            CLASS_SIZE[c - 1] as usize + 1
+        };
+        let hi = CLASS_SIZE[c] as usize;
+        sizes.extend([lo, hi]);
+        if hi < MAX_SMALL {
+            sizes.push(hi + 1);
+        }
+    }
+    let step = if cfg!(miri) { 17 } else { 1 };
+    for &size in sizes.iter().step_by(step) {
+        let mut align = 1;
+        while align <= SPAN {
+            let l = lay(size, align);
+            let cs = SpanHeap::<&HeapPages>::class_size(l).expect("servable");
+            let base = h.stats();
+            let a = alloc(&h, l);
+            let b = alloc(&h, l);
+            let s = std.allocate(l.to_layout()).unwrap();
+            assert_eq!(s.len(), size);
+            let s = s.cast::<u8>();
+            for p in [a, b, s] {
+                assert_eq!(p.as_ptr() as usize % align, 0, "size {size} align {align}");
+            }
+            let full = h.stats();
+            assert_eq!(full.in_use - base.in_use, 3 * cs);
+            // Layouts of another class, and unserved ones.
+            // One byte past the class: the next class, or unserved above
+            // 1 MiB.
+            let mut bad = vec![lay(size, 2 * SPAN), lay(cs + 1, align)];
+            let up = lay(size, align * 2);
+            if SpanHeap::<&HeapPages>::class_size(up) != Some(cs) {
+                bad.push(up);
+            }
+            for bl in bad {
+                panics_with(|| unsafe { h.deallocate(a, bl) }, mismatch);
+                panics_with(
+                    || unsafe { SpanHeap::<&HeapPages>::deallocate_unowned(a, bl) },
+                    mismatch,
+                );
+                panics_with(|| unsafe { std.deallocate(a, bl.to_layout()) }, mismatch);
+                assert_eq!(h.stats(), full, "size {size} align {align} bad {bl:?}");
+            }
+            unsafe {
+                h.deallocate(a, l);
+                SpanHeap::<&HeapPages>::deallocate_unowned(b, l);
+                std.deallocate(s, l.to_layout());
+            }
+            let after = h.stats();
+            assert_eq!(
+                (after.in_use, after.requested),
+                (base.in_use, base.requested),
+                "size {size} align {align}"
+            );
+            align <<= 1;
+        }
+    }
+    assert_eq!(h.stats().in_use, 0);
+    h.inner.check_invariants(true);
+}
