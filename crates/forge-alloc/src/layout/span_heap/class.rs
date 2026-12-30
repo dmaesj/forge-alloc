@@ -10,7 +10,7 @@ use super::segment::SPAN;
 pub(crate) const NUM_CLASSES: usize = 60;
 
 /// Largest request served from a size class (1 MiB). Larger requests are
-/// the LARGE path (design §3.4), which is not built yet.
+/// the LARGE path (design §3.4).
 pub(crate) const MAX_SMALL: usize = 1 << 20;
 
 /// Every class is a multiple of this, so every object is at least this
@@ -199,7 +199,7 @@ const fn build_align_up() -> [[u8; ALIGN_COLS]; NUM_CLASSES] {
 
 /// The class for a request of `size` bytes aligned to `align`, or `None`
 /// if no class serves it (`size > 1 MiB` or `align > SPAN`: the LARGE
-/// path, not built yet).
+/// path, design §3.4).
 ///
 /// `size` must be non-zero and `align` a power of two.
 #[inline(always)]

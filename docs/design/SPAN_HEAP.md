@@ -356,8 +356,9 @@ changes, instead of corrupting `in_use` and the run's free list. A free or
 cached run records `FREE_CLASS`, so a free into one (a double free of a run's
 last object) also panics ("... whose run is empty or free (double free?)"),
 until those spans are reused by another run or the segment is released.
-A layout that maps to no class (none was ever issued with it, until LARGE
-exists) panics with the mismatch message too.
+A layout that maps to no class is a LARGE layout (§3.4): its free checks the
+LARGE header instead (note 19), and a LARGE layout for a size-class block, or
+one no block can have, panics with the mismatch message too.
 The magic, object-start and live-count checks stay debug-only.
 
 ## 5. Counters (R4): plain `Cell<usize>`, exact

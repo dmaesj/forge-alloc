@@ -2721,3 +2721,74 @@ fn move_with_a_wrong_old_layout_panics_before_allocating() {
     }
     h.inner.check_invariants(true);
 }
+
+/// A free with the right class (or LARGE size) but a size above every live
+/// request overflows `requested`: in debug builds that panic must come
+/// before the free changes anything, so the block stays live (it was put
+/// on its run's free list first, and the next allocation handed it out
+/// again while the caller still held it).
+#[cfg(all(feature = "std", debug_assertions))]
+#[test]
+fn wrong_size_free_panics_before_any_change() {
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::new(&hp);
+    // Small: 100 and 112 B share the 112 B class.
+    let (l, wrong) = (lay(100, 8), lay(112, 8));
+    let p = alloc(&h, l);
+    let before = h.stats();
+    let r = catch(|| unsafe { SpanHeap::<&HeapPages>::deallocate_unowned(p, wrong) });
+    assert!(panic_msg(r.unwrap_err()).contains("overflow"));
+    assert_eq!(h.stats(), before);
+    h.inner.check_invariants(true);
+    let q = alloc(&h, l);
+    assert_ne!(q, p, "the block was put on the free list");
+    unsafe {
+        h.deallocate(q, l);
+        h.deallocate(p, l);
+    }
+    // LARGE: both sizes round to the same 4096 multiple.
+    let (l, wrong) = (lay((2 << 20) + 100, 8), lay((2 << 20) + 200, 8));
+    let p = alloc(&h, l);
+    let before = (h.stats(), hp.live_reservations(), hp.committed_bytes());
+    let r = catch(|| unsafe { SpanHeap::<&HeapPages>::deallocate_unowned(p, wrong) });
+    assert!(panic_msg(r.unwrap_err()).contains("overflow"));
+    assert_eq!(
+        (h.stats(), hp.live_reservations(), hp.committed_bytes()),
+        before
+    );
+    h.inner.check_invariants(true);
+    unsafe { h.deallocate(p, l) };
+    assert_eq!((h.stats().in_use, h.stats().requested), (0, 0));
+    check_pages(&h, &hp);
+    h.inner.check_invariants(true);
+}
+
+/// The same wrong size in a move panics before the new block exists (the
+/// move's free would otherwise overflow `requested` after allocating:
+/// the new block leaked and the caller freed the old one again).
+#[cfg(all(feature = "std", debug_assertions))]
+#[test]
+fn move_with_a_wrong_size_panics_before_allocating() {
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::new(&hp);
+    for (l, wrong, new) in [
+        (lay(100, 8), lay(112, 8), lay(5000, 8)),
+        (
+            lay((2 << 20) + 100, 8),
+            lay((2 << 20) + 200, 8),
+            lay(9 << 20, 8),
+        ),
+    ] {
+        let p = alloc(&h, l);
+        let before = (h.stats(), hp.live_reservations(), hp.committed_bytes());
+        let r = catch(|| unsafe { Allocator::grow(&h, p, wrong, new) });
+        assert!(panic_msg(r.unwrap_err()).contains("exceeds the requested bytes"));
+        assert_eq!(
+            (h.stats(), hp.live_reservations(), hp.committed_bytes()),
+            before
+        );
+        h.inner.check_invariants(true);
+        unsafe { h.deallocate(p, l) };
+    }
+    check_pages(&h, &hp);
+}

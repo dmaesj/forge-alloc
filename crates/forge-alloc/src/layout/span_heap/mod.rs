@@ -3,7 +3,8 @@
 //! `docs/design/SPAN_HEAP.md`.
 //!
 //! Modules: `class` (size-class tables), `segment` (header layout and
-//! pointer math), `heap` (hot path and span policy).
+//! pointer math), `heap` (hot path, span policy, LARGE path, bulk free
+//! and `trim`).
 //!
 //! # Safety invariants
 //!
@@ -114,13 +115,14 @@ pub struct SpanHeapStats {
     /// Successful `decommit` calls.
     pub decommit_calls: usize,
     /// Successful `release` calls, except the cleanup release of a fresh
-    /// segment after a refused commit (a failed allocation leaves the
-    /// counters unchanged).
+    /// segment or LARGE reservation after a refused commit (a failed
+    /// allocation leaves the counters unchanged).
     pub release_calls: usize,
     /// `decommit` / `release` calls the source refused. The range stays
-    /// counted as committed (or the segment as reserved), except a refused
-    /// cleanup release of a fresh segment, which was never counted: that
-    /// reservation leaks uncounted.
+    /// counted as committed (or the segment or LARGE reservation as
+    /// reserved), except a refused cleanup release of a fresh segment or
+    /// LARGE reservation, which was never counted: that reservation leaks
+    /// uncounted.
     pub os_failures: usize,
 }
 
@@ -413,7 +415,8 @@ impl<P: PageSource> SpanHeap<P> {
     /// (its release was refused); once released it is undefined behaviour.
     /// All of these are checked before any counter changes.
     /// Debug builds also check the segment header's magic, the object
-    /// start and the live count, so most other violations panic in tests
+    /// start and the live count, and panic (before any change) on a size
+    /// above the bytes still requested, so most other violations panic in tests
     /// instead of corrupting the heap. Debug builds also panic if the
     /// free is made from inside the heap's own [`PageSource`], or if the
     /// source refuses a `decommit` / `release` the free triggers (counted

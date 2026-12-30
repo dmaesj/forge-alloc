@@ -106,8 +106,9 @@ pub(crate) struct HeapInner<P: PageSource> {
     /// points check this flag and panic instead of corrupting the heap.
     #[cfg(debug_assertions)]
     in_source: Cell<bool>,
-    /// Debug only: set while `SpanHeap::resize` frees the old block of a
-    /// move, so a refusal there cannot panic after the new block exists
+    /// Debug only: set while a move (`SpanHeap::move_block`: `grow` /
+    /// `shrink` and the direct `allocator_api2` realign) frees the old
+    /// block, so a refusal there cannot panic after the new block exists
     /// (the caller would then free the old block a second time).
     #[cfg(debug_assertions)]
     quiet_refusals: Cell<bool>,
@@ -163,7 +164,8 @@ pub(crate) struct HeapInner<P: PageSource> {
 impl<P: PageSource> HeapInner<P> {
     /// Report an OS refusal (`decommit` / `release` returned `false`): a
     /// debug assertion, skipped while the thread is already unwinding (a
-    /// second panic would abort) and while `resize` frees a moved block.
+    /// second panic would abort) and while a move frees its old block
+    /// (see [`quietly`](Self::quietly)).
     /// Called only after the heap's bookkeeping is consistent again.
     #[cold]
     #[allow(clippy::unused_self)]
@@ -518,6 +520,10 @@ impl<P: PageSource> HeapInner<P> {
         // SAFETY: forwarded (caller). Every check panics before any change.
         let (seg, m, heap, idx) = unsafe { Self::locate(ptr, c) };
         let addr = ptr.as_ptr().addr();
+        // First: with a wrong `req` (same class, other size) this is the
+        // one change that can overflow, and its debug panic must come
+        // before the run is touched.
+        heap.requested.sub(req);
         // SAFETY: `locate` checked that `ptr` is an object of the class-`c`
         // run headed by `m` in the live segment `seg`, owned by `heap`;
         // every class is >= 16 B, so the 2-byte link write stays inside it.
@@ -530,7 +536,6 @@ impl<P: PageSource> HeapInner<P> {
             let live = (*m).live;
             (*m).live = live - 1;
             heap.in_use.sub(CLASS_SIZE[c] as usize);
-            heap.requested.sub(req);
             let was_full = live == CAPACITY[c];
             if live == 1 {
                 heap.retire_run(m, c, was_full);
@@ -596,23 +601,28 @@ impl<P: PageSource> HeapInner<P> {
     }
 
     /// Make every check freeing `ptr` with layout `size` / `align` would
-    /// make, changing nothing: panics exactly where that free would. A move
+    /// make, changing nothing: panics exactly where that free would (and,
+    /// in debug builds, where its `requested` subtraction would). A move
     /// in `resize` calls this before it allocates, so no check can fire
     /// once the new block exists.
     ///
     /// # Safety: as for [`free`](Self::free) / [`free_large`](Self::free_large).
     pub(crate) unsafe fn check_free(ptr: NonNull<u8>, size: usize, align: usize) {
         // SAFETY: forwarded (caller).
-        unsafe {
+        let heap = unsafe {
             match class_index(size, align) {
-                Some(c) => {
-                    Self::locate(ptr, c);
-                }
-                None => {
-                    Self::large_header(ptr, size, align);
-                }
+                Some(c) => Self::locate(ptr, c).2,
+                None => Self::large_header(ptr, size, align).1,
             }
-        }
+        };
+        // The free's `requested` subtraction (debug overflow check): a
+        // size of the right class but above every live request panics
+        // here, not after a move has allocated. (`requested` only grows
+        // before that free.)
+        debug_assert!(
+            heap.requested.get() >= size,
+            "SpanHeap: deallocate size exceeds the requested bytes (layout mismatch)"
+        );
     }
 
     /// Id of the heap owning `ptr`.
@@ -807,8 +817,9 @@ impl<P: PageSource> HeapInner<P> {
         // SAFETY: forwarded (caller). Every check panics before any change.
         unsafe {
             let (seg, heap) = Self::large_header(ptr, size, align);
-            heap.in_use.sub((*seg).large_size);
+            // First, as in `free`: the one change a wrong size can overflow.
             heap.requested.sub(size);
+            heap.in_use.sub((*seg).large_size);
             // Freed from here on: if the release below is refused (or the
             // source panics) the reservation stays, flagged, and `trim` or
             // the heap's drop releases it later.
@@ -842,11 +853,12 @@ impl<P: PageSource> HeapInner<P> {
             if len != (*seg).large_len {
                 return None;
             }
+            // First, as in `free`: the one change a wrong size can overflow.
+            self.requested.sub(old);
+            self.requested.add(new);
             self.in_use.sub((*seg).large_size);
             self.in_use.add(cls);
             (*seg).large_size = cls;
-            self.requested.sub(old);
-            self.requested.add(new);
             Some(cls)
         }
     }
