@@ -1622,6 +1622,11 @@ impl<P: PageSource> HeapInner<P> {
     ///
     /// Stopping at half the budget makes one pass return many spans, so
     /// adjacent ones share a call instead of each retire paying its own.
+    ///
+    /// The pass ends even when the source refuses: every queued step takes
+    /// at least one span off the FIFO (a refused span stays committed-free,
+    /// unqueued), and every eviction takes a run off the cache list, which
+    /// the pass never refills.
     fn enforce_keep(&self) {
         let keep = self.cfg.keep_committed_spans;
         if self.held() <= keep {
@@ -1644,9 +1649,11 @@ impl<P: PageSource> HeapInner<P> {
 
     /// Evict the cached run `m`: free its spans and queue them (after any
     /// spans of its segment that [`free_run_spans`](Self::free_run_spans)
-    /// queues because the segment became unused). `held` is unchanged; the
-    /// caller's queued pass then decommits them in address order, so the
-    /// run and adjacent queued spans of its segment share a call.
+    /// queues because the segment became unused). `held` is unchanged, or
+    /// grows by those extra spans (each segment empties at most once per
+    /// pass, so the pass still ends); the caller's queued pass then
+    /// decommits them in address order, so the run and adjacent queued
+    /// spans of its segment share a call.
     ///
     /// # Safety: `m` is a cached run.
     unsafe fn evict(&self, m: *mut SpanMeta) {

@@ -3114,3 +3114,150 @@ fn in_place_resize_checks_the_block_before_any_change() {
     assert_eq!((h.stats().in_use, h.stats().requested), (0, 0));
     h.inner.check_invariants(true);
 }
+
+/// A source refusing about one `decommit` / `release` in `every`, on a
+/// pseudo-random schedule; it never panics.
+struct Refusing<'a> {
+    inner: &'a HeapPages,
+    x: Cell<u64>,
+    every: u64,
+}
+
+impl Refusing<'_> {
+    fn refuse(&self) -> bool {
+        let mut x = self.x.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.x.set(x);
+        x % self.every == 0
+    }
+}
+
+// SAFETY: forwards to `HeapPages`, or refuses before doing anything (a
+// refused release leaves the reservation unchanged: clause 7).
+unsafe impl PageSource for Refusing<'_> {
+    fn page_size(&self) -> usize {
+        self.inner.page_size()
+    }
+    fn reserve(&self, len: usize, align: usize) -> Result<NonNull<u8>, AllocError> {
+        self.inner.reserve(len, align)
+    }
+    unsafe fn commit(&self, ptr: NonNull<u8>, len: usize) -> Result<(), AllocError> {
+        unsafe { self.inner.commit(ptr, len) }
+    }
+    unsafe fn decommit(&self, ptr: NonNull<u8>, len: usize) -> bool {
+        !self.refuse() && unsafe { self.inner.decommit(ptr, len) }
+    }
+    unsafe fn release(&self, ptr: NonNull<u8>, len: usize) -> bool {
+        !self.refuse() && unsafe { self.inner.release(ptr, len) }
+    }
+    fn commit_is_implicit(&self) -> bool {
+        self.inner.commit_is_implicit()
+    }
+}
+
+/// The keep budget under refusals (design §4.2, §10 notes 8 and 25): with
+/// a source refusing up to every second `decommit` / `release` (and the
+/// debug refusal assertion silenced, as in a release build), every pass
+/// still terminates and `held <= keep_committed_spans` holds after every
+/// completed operation outside a guard, cached-run evictions included.
+/// `policy_invariants_hold_under_random_ops` skips that check whenever its
+/// source refuses, because there a debug panic cuts the pass short.
+#[cfg(feature = "std")]
+#[test]
+fn keep_budget_holds_after_every_op_despite_refusals() {
+    let n = if cfg!(miri) { 40 } else { 3000 };
+    let keeps: &[usize] = if cfg!(miri) {
+        &[1]
+    } else {
+        &[0, 1, 2, 3, 5, 16]
+    };
+    let pairs: &[(usize, usize)] = if cfg!(miri) {
+        &[(0, 4)]
+    } else {
+        &[(0, 1), (1, 4), (2, 16)]
+    };
+    let everies: &[u64] = if cfg!(miri) { &[2] } else { &[2, 3, 5] };
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    for &keep in keeps {
+        for &(segs, ahead) in pairs {
+            for explicit in [false, true] {
+                if cfg!(miri) && !explicit {
+                    continue;
+                }
+                for &every in everies {
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let hp = if explicit {
+                        HeapPages::new().explicit_commit()
+                    } else {
+                        HeapPages::new()
+                    };
+                    let src = Refusing {
+                        inner: &hp,
+                        x: Cell::new(seed | 1),
+                        every,
+                    };
+                    let h = SpanHeap::with_config(&src, cfg(keep, segs, ahead));
+                    let mut x = seed.rotate_left(17) | 1;
+                    let mut rnd = move || {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        x
+                    };
+                    let mut live: Vec<(NonNull<u8>, NonZeroLayout)> = Vec::new();
+                    let mut guards = Vec::new();
+                    for step in 0..n {
+                        let r = rnd();
+                        let free_bias = if (step / (n / 8).max(1)) % 2 == 0 {
+                            4
+                        } else {
+                            7
+                        };
+                        match r % 32 {
+                            0 if guards.len() < 2 => guards.push(h.bulk_free()),
+                            1 if !guards.is_empty() => {
+                                let g = guards.pop().unwrap();
+                                h.inner.quietly(move || drop(g));
+                            }
+                            2 => h.inner.quietly(|| h.trim()),
+                            _ if !live.is_empty() && r % 10 < free_bias => {
+                                let i = (rnd() % live.len() as u64) as usize;
+                                let (p, l) = live.swap_remove(i);
+                                h.inner.quietly(|| unsafe { h.deallocate(p, l) });
+                            }
+                            _ => {
+                                let size = match r % 8 {
+                                    0..=4 => 1 + (r >> 8) as usize % 1024,
+                                    5 | 6 => 1 + (r >> 8) as usize % (16 << 10),
+                                    _ => 1 + (r >> 8) as usize % (1 << 20),
+                                };
+                                let l = lay(size, 1 << ((r >> 40) % 8));
+                                live.push((alloc(&h, l), l));
+                            }
+                        }
+                        h.inner.check_invariants(true);
+                        check_pages(&h, &hp);
+                    }
+                    for (p, l) in live {
+                        h.inner.quietly(|| unsafe { h.deallocate(p, l) });
+                        h.inner.check_invariants(true);
+                    }
+                    for g in guards {
+                        h.inner.quietly(move || drop(g));
+                        h.inner.check_invariants(true);
+                    }
+                    assert!(h.stats().os_failures > 0, "the source refused nothing");
+                    h.inner.quietly(|| h.trim());
+                    h.inner.check_invariants(true);
+                    check_pages(&h, &hp);
+                    // Drop reports a refused release with a debug assertion.
+                    let _ = catch(move || drop(h));
+                }
+            }
+        }
+    }
+}
