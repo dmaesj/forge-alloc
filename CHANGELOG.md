@@ -83,6 +83,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failures, and, when built with `explicit_commit()`, tracks per-page commit
   state (`committed_bytes`, `is_committed`) so a consumer's own counters can
   be checked against it.
+- **`SpanHeap<P: PageSource>`** (milestone M-B of
+  `docs/design/SPAN_HEAP.md`) — a growable, size-classed, single-threaded
+  heap that returns freed memory to the OS. 60 classes from 16 B to 1 MiB
+  (every power of two exact); 4 MiB segments of 64 KiB spans; per-class
+  non-full run lists with lazy carving and in-object `u16` free-list links
+  (no atomics, locks or searching on the hot path). Emptied runs are
+  retired to a FIFO and decommitted oldest-first above
+  `keep_committed_spans`, one syscall per contiguous range; fully
+  decommitted segments beyond `keep_empty_segments` are released; commits
+  are batched (`commit_ahead_spans`). The policy is count-based, so the
+  same operation sequence gives the same syscalls and counters
+  (`stats() -> SpanHeapStats`: `in_use`, `requested`, `committed`,
+  `reserved`, syscall counts, `os_failures`). Every `PageSource` failure
+  on the allocation path is an `AllocError` with the heap unchanged. A
+  cheap `Clone` handle (`Rc`, `!Send`), `MoveStable`, so
+  `StdCompat<SpanHeap<_>>` is an `allocator_api2` allocator.
+  `SpanHeap::deallocate_unowned(ptr, layout)` frees without a handle (the
+  heap is found from the segment header); `class_size`, `id`, `owner_id`.
+  Segments are advised `PageHint::NoHugePages` by default (measured: under
+  THP `always` it avoids huge-page backing of the unused header spans).
+  `OsSpanHeap` aliases `SpanHeap<OsPages>`. **Not yet:** requests above
+  1 MiB or aligned above 64 KiB (the LARGE path) return `AllocError`;
+  bulk free, `trim` and a direct `allocator_api2` impl come in M-C.
 
 ## [0.3.7] - 2026-06-04
 

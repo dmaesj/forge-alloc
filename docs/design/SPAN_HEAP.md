@@ -1,6 +1,6 @@
 # Design: `PageSource` + `SpanHeap` — a growable, decommitting size-classed heap
 
-Status: **r1: reviewed by Determ 2026-12-29; PageSource (§1) approved** (consumer: Determ / determ-kv per-database heaps).
+Status: **r1: reviewed by Determ 2026-12-29; PageSource (§1) approved; M-A done; M-B (SpanHeap small/medium path, counters, §4.1-4.2 policy) implemented 2026-12-29, pending adversarial review** (consumer: Determ / determ-kv per-database heaps).
 Date: 2026-12-29.
 
 ## 0. Problem and requirements
@@ -374,14 +374,23 @@ determ-kv's faulty-allocator DST).
 ## 8. Milestones
 
 1. **M-A** `PageSource` trait + `OsPages` + `HeapPages` + tests → adversarial review loop.
-2. **M-B** `SpanHeap` small/medium path + counters + policy §4.1-4.2 → review loop.
+2. **M-B** `SpanHeap` small/medium path + counters + policy §4.1-4.2 → review loop. **Implemented** (`crates/forge-alloc/src/layout/span_heap/`); deviations in §10.
 3. **M-C** LARGE path, grow/shrink, bulk free, `trim`, allocator_api2 impl → review loop.
 4. **M-D** bench + RSS proof + docs (ARCHITECTURE, COMPOSITION_RECIPES, CHANGELOG) → release 0.3.8 (publish only with user confirmation).
 5. Then forge-containers `BTreeMap`/`BTreeSet` (separate design).
 ## 8a. Known platform limits (from the M-A review)
 
 - **Linux overcommit**: with demand paging, physical memory arrives on first touch. Under overcommit that touch can hit the OOM killer instead of returning `AllocError`, so R7 holds for every failure the OS *reports* (refused reserve or commit; on Windows the commit charge is taken up front). Documented on `PageSource` and `OsPages`.
-- **Transparent huge pages**: with THP `always`, 4 MiB segments may be backed by 2 MiB huge pages, so residency grows in 2 MiB steps and 64 KiB decommits split them. Resolved in M-A with an optional hint method, `PageSource::advise(ptr, len, PageHint::NoHugePages)` (default no-op; `OsPages` issues `madvise(MADV_NOHUGEPAGE)` on Linux). Open for M-B: whether SpanHeap advises each segment; measure RSS both ways.
+- **Transparent huge pages**: with THP `always`, 4 MiB segments may be backed by 2 MiB huge pages, so residency grows in 2 MiB steps and 64 KiB decommits split them. Resolved in M-A with an optional hint method, `PageSource::advise(ptr, len, PageHint::NoHugePages)` (default no-op; `OsPages` issues `madvise(MADV_NOHUGEPAGE)` on Linux). **Decided in M-B: SpanHeap advises every segment (`SpanHeapConfig::no_huge_pages`, default `true`).** Measured on WSL2 Linux (THP `enabled = madvise`, `defrag = madvise`, `max_ptes_none = 511`), release build, ~256 MiB of 16..=1024 B objects, then ~90% freed in a scattered pattern, then the rest; RSS above the pre-fill baseline, identical over three runs (`tests/span_heap_os.rs`, `thp_rss_*`). THP `always` is emulated without touching the system setting: the page source issues `madvise(MADV_HUGEPAGE)` on each reservation, which makes it eligible exactly as `always` does; the heap's `MADV_NOHUGEPAGE` overrides it as it overrides `always`.
+
+  | mode | advise | full | `AnonHugePages` | after 90% free | all freed |
+  |---|---|---|---|---|---|
+  | `madvise` (system) | no | 267.7 MiB | 0 | 268.9 MiB | 11.6 MiB |
+  | `madvise` (system) | yes | 267.7 MiB | 0 | 268.9 MiB | 11.6 MiB |
+  | `always` (emulated) | no | 272.9 MiB | 262 MiB | 274.1 MiB | 13.0 MiB |
+  | `always` (emulated) | yes | 267.7 MiB | 0 | 268.9 MiB | 11.6 MiB |
+
+  (`committed` was 257 MiB full and 1 MiB after all frees in every row; the ~11.6 MiB floor is the test's own pointer vector.) Under `always` without the advice every segment is huge-page backed, which costs ~2% (the unused 60 KiB of each header span becomes resident) and ~1.4 MiB more after everything is freed; `MADV_DONTNEED` of 64 KiB spans did split the huge pages and return the memory, so the loss is bounded in this run. Not measured: `khugepaged` re-collapsing a range with decommitted holes (with `max_ptes_none = 511` it may refill up to half of a 2 MiB range), which the advice also rules out. The advice costs one `madvise` per 4 MiB segment and never helps RSS, so it is on by default. Also visible in the data: freeing 90% of objects in a scattered pattern returns nothing (25 MiB `in_use`, 257 MiB committed), because almost every run keeps a live object; only empty runs go back to the OS.
 - **macOS**: decommit is lazy (`MADV_FREE`), so `committed` counts what was handed back, not what the OS has reclaimed yet.
 
 
@@ -395,3 +404,25 @@ determ-kv's faulty-allocator DST).
 - Review notes 1-6 are folded in: free-transparency table (§2.2), one-indirection `Rc` handle (§2.2, §6), commit-ahead (§4.1), panicking guard (§6), fallible decommit/release plus `os_failures` (§1, §4.2), LARGE start bound (§3.2, §3.4).
 - Determ will require SpanHeap-backed engine allocators once elements are `KBytes`.
 - r3 (Determ): owned `BulkFree<P>` guard (no lifetime); `class_size(layout)` for per-category accounting and MEMORY USAGE; `id()` / `owner_id(ptr)` for adoption debug asserts; `deallocate_unowned` takes the exact allocation layout (confirmed: determ-kv frees with the same `Layout(len, 1)`, `len > 22`). The B-tree gets `heap_bytes()` (class-rounded node bytes).
+
+## 10. M-B implementation notes and deviations (2026-12-29)
+
+Built in `crates/forge-alloc/src/layout/span_heap/` (`class.rs`, `segment.rs`, `heap.rs`, `mod.rs`, unit tests in `tests.rs`); integration tests `tests/span_heap_model.rs` (proptest vs a model, Miri-safe), `tests/span_heap_std_compat.rs` (allocator_api2 `Vec` / `Box`, Miri-safe), `tests/span_heap_os.rs` (`OsPages`, THP measurement).
+
+Deviations from the text above, and choices where it left room:
+
+1. **No `P = OsPages` default.** `OsPages` exists only with `std` on Unix / Windows, so a default would not compile elsewhere. `pub type OsSpanHeap = SpanHeap<OsPages>` under that cfg instead.
+2. **Gate.** forge-alloc has no `alloc` feature (it always links `alloc`), so `SpanHeap` is compiled wherever `target_has_atomic = "ptr"` holds (the heap id comes from a global atomic counter; `AtomicU64` where available, else `AtomicUsize`). It builds on `thumbv7em-none-eabihf` and `wasm32-unknown-unknown`.
+3. **§3 numbers.** The run rule of §3.1 gives 40 KiB → k = 2 (3 objects, 8 KiB = 6.25% tail), not the k = 5 of the example. Four classes per doubling bound internal waste by 20% (e.g. 2049 B → 2560 B), not the 12.5% "above 2 KiB" of §3; ≤ 12.5% is the run tail bound. The tables follow the rules; the unit tests pin both.
+4. **`SpanMeta` encoding.** The list links are `Option<NonNull<SpanMeta>>` (the "encoding TBD"); a span also stores its own index (`idx`) and a `flags` word (retire-FIFO membership). Still 32 bytes (`align(32)`, const-asserted); the header is 2112 bytes. `SegmentHeader` adds `heap_id` and an `empty` flag; `magic_kind` is a single `SEGMENT` magic until LARGE exists.
+5. **Commit-ahead only with explicit commit.** With an implicit-commit source (Unix) there is no syscall to batch, and counting untouched spans as committed would inflate `committed` and cost `MADV_DONTNEED` calls on memory never touched. So the run alone is counted. If an ahead commit is refused, the heap retries with exactly the run's spans before giving up.
+6. **Prefetched spans when a segment empties.** When a retire leaves every data span of a segment free, its prefetched (committed-ahead, never used) spans are queued in the retire FIFO too, so the keep budget can return them and the segment can be released. Otherwise they would stay committed until the heap drops.
+7. **Which spans a decommit covers.** Each decommit takes the oldest queued span and extends it over queued neighbours in the same segment (right, then left), up to the number of spans over budget: one syscall per contiguous range, never below the budget. A neighbour may be younger than other queued spans.
+8. **Refused decommit.** The spans leave the FIFO and stay committed-free (like prefetched spans; reusable without a commit, re-queued if their segment empties). This keeps the loop finite; the spans stay counted in `committed`.
+9. **Release choice.** When a segment becomes empty and more than `keep_empty_segments` are empty, that segment is released. A refused release leaves it linked, empty and counted.
+10. **Counters.** `commit_calls` / `decommit_calls` / `release_calls` count successful calls only, so a failed allocation leaves `stats()` unchanged. `os_failures` counts refused `decommit` / `release` calls, including the cleanup release of a fresh segment after a refused commit (the only case where a failed allocation changes `stats()`). `SpanHeapStats` is `#[non_exhaustive]`.
+11. **`class_size`** returns `None` for anything this build cannot serve (size above 1 MiB or alignment above 64 KiB) until LARGE exists, rather than the 4096-rounded LARGE size.
+12. **Extra API.** `SpanHeapConfig::no_huge_pages` (§8a), `SpanHeap::config()`, `SpanHeap::page_source()`, a `Debug` impl. A page source with a page size above 64 KiB makes every allocation fail (spans must be page multiples).
+13. **Free path provenance.** `free` and `owner_id` reach the segment header through `with_exposed_provenance` (the segment base is exposed when reserved), so a pointer with narrower provenance (an `allocator_api2::boxed::Box`, which Miri retags) still reaches the header. Miri runs it clean.
+14. **Drop check placement.** The debug "live objects" panic runs in the handle's `Drop` when it is the last one; the `Rc` field is dropped afterwards (also during that panic's unwind), so the segments are still released.
+15. **Not done in M-B:** Kani proofs (§7) and the `fuzz_span_heap` target; the class / pointer properties they cover are checked exhaustively by unit tests instead.
