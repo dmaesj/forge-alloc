@@ -189,12 +189,16 @@ unsafe impl PageSource for HeapPages {
         if len == 0 || len % self.page != 0 || !align.is_power_of_two() || align < self.page {
             return Err(AllocError);
         }
-        if !Self::take_budget(&self.reserve_budget) {
+        let layout = Layout::from_size_align(len, align).map_err(|_| AllocError)?;
+        // Only a call that would otherwise succeed spends the budget, so
+        // `fail_reserve_after(Some(n))` means exactly `n` more reservations.
+        if self.reserve_budget.get() == Some(0) {
             return Err(AllocError);
         }
-        let layout = Layout::from_size_align(len, align).map_err(|_| AllocError)?;
         // SAFETY: `layout` has non-zero size.
         let p = NonNull::new(unsafe { alloc(layout) }).ok_or(AllocError)?;
+        let spent = Self::take_budget(&self.reserve_budget);
+        debug_assert!(spent);
         self.live
             .borrow_mut()
             .push((p.as_ptr() as usize, len, align));
@@ -290,6 +294,20 @@ mod tests {
         }
         hp.fail_reserve_after(None);
         assert!(hp.reserve(4096, 4096).is_ok()); // freed by Drop
+    }
+
+    #[test]
+    fn rejected_reserve_does_not_spend_budget() {
+        let hp = HeapPages::new();
+        hp.fail_reserve_after(Some(1));
+        // Passes the argument checks but its layout exceeds `isize::MAX`.
+        let len = (isize::MAX as usize + 1) - 4096;
+        assert!(hp.reserve(len, 8192).is_err());
+        let p = hp.reserve(4096, 4096).unwrap();
+        assert!(hp.reserve(4096, 4096).is_err());
+        assert_eq!(hp.calls().reserve, 1);
+        // SAFETY: the live reservation just made.
+        assert!(unsafe { hp.release(p, 4096) });
     }
 
     #[test]

@@ -49,11 +49,17 @@ impl OsPages {
 /// Validate `reserve`'s preconditions and return `len + align`, the
 /// over-reservation that is guaranteed to contain an `align`-aligned window
 /// of `len` bytes.
+///
+/// The over-reservation is also capped at `isize::MAX`: Rust requires every
+/// allocation (and so every `ptr.add(offset)` a consumer does inside the
+/// returned window) to stay within `isize::MAX` bytes, and a 32-bit kernel
+/// with a 3 GiB user split could otherwise satisfy a larger request.
 fn reserve_total(len: usize, align: usize, page: usize) -> Option<usize> {
     if len == 0 || len % page != 0 || !align.is_power_of_two() || align < page {
         return None;
     }
     len.checked_add(align)
+        .filter(|&total| total <= isize::MAX as usize)
 }
 
 // SAFETY: see the per-method comments. `reserve` returns an `align`-aligned
@@ -101,24 +107,32 @@ unsafe impl PageSource for OsPages {
         // Trim the unaligned head and tail. Both are page multiples: `raw`
         // and `aligned` are page-aligned (`align >= page`), and `len` and
         // `total` are page multiples.
-        let mut ok = true;
         if head != 0 {
             // SAFETY: `[raw, raw + head)` is part of the mapping just created
             // and nothing references it.
-            ok &= unsafe { libc::munmap(raw, head) } == 0;
+            if unsafe { libc::munmap(raw, head) } != 0 {
+                capture_os_error();
+                // A failed munmap changes nothing, so the whole original
+                // mapping is still ours. Best-effort cleanup.
+                // SAFETY: `[raw, raw + total)` is the mapping just created.
+                unsafe { libc::munmap(raw, total) };
+                return Err(AllocError);
+            }
         }
-        if ok && tail != 0 {
+        if tail != 0 {
             // SAFETY: `[aligned + len, aligned + len + tail)` is the end of the
             // same mapping and nothing references it.
-            ok &= unsafe { libc::munmap((aligned + len) as *mut libc::c_void, tail) } == 0;
-        }
-        if !ok {
-            capture_os_error();
-            // Best effort: drop whatever is still mapped of the original
-            // range. munmap of an already-unmapped sub-range is not an error.
-            // SAFETY: the whole original range belongs to this call.
-            unsafe { libc::munmap(raw, total) };
-            return Err(AllocError);
+            if unsafe { libc::munmap((aligned + len) as *mut libc::c_void, tail) } != 0 {
+                capture_os_error();
+                // The head is already unmapped and another thread may have
+                // mapped something there since, so unmap only what is still
+                // ours: `[aligned, raw + total)`. Unmapping from `raw` would
+                // tear down that other thread's mapping.
+                // SAFETY: `[aligned, aligned + len + tail)` is the remainder
+                // of the mapping just created.
+                unsafe { libc::munmap(aligned as *mut libc::c_void, len + tail) };
+                return Err(AllocError);
+            }
         }
         // SAFETY: `aligned >= raw_addr`, which is non-null.
         Ok(unsafe { NonNull::new_unchecked(aligned as *mut u8) })
@@ -126,9 +140,12 @@ unsafe impl PageSource for OsPages {
 
     #[cfg(windows)]
     fn reserve(&self, len: usize, align: usize) -> Result<NonNull<u8>, AllocError> {
+        use windows_sys::Win32::Foundation::ERROR_INVALID_ADDRESS;
         use windows_sys::Win32::System::Memory::{
             VirtualAlloc, VirtualFree, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
         };
+
+        use super::mmap::mmap_set_last_os_error;
         let Some(total) = reserve_total(len, align, page_size()) else {
             capture_synthetic_einval();
             return Err(AllocError);
@@ -161,17 +178,23 @@ unsafe impl PageSource for OsPages {
             // for smaller `align`, `aligned == raw_addr`, which is itself
             // granularity-aligned. Null means another thread took it.
             let p = unsafe { VirtualAlloc(aligned as *const _, len, MEM_RESERVE, PAGE_READWRITE) };
-            if !p.is_null() {
-                if p as usize == aligned {
-                    // SAFETY: non-null.
-                    return Ok(unsafe { NonNull::new_unchecked(p as *mut u8) });
-                }
-                // Defensive: the OS placed it elsewhere. Give it back, retry.
-                // SAFETY: `p` is the base of a reservation we own.
-                unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+            if p.is_null() {
+                // Capture now: this is the failing call. After the loop the
+                // thread's last error may belong to a later, unrelated call.
+                capture_os_error();
+                continue;
             }
+            if p as usize == aligned {
+                // SAFETY: non-null.
+                return Ok(unsafe { NonNull::new_unchecked(p as *mut u8) });
+            }
+            // Defensive: the OS placed it elsewhere. Give it back, retry.
+            // SAFETY: `p` is the base of a reservation we own.
+            unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+            // No syscall failed, so `GetLastError` holds nothing meaningful;
+            // record "wrong address" explicitly.
+            mmap_set_last_os_error(ERROR_INVALID_ADDRESS as i32);
         }
-        capture_os_error();
         Err(AllocError)
     }
 
@@ -318,6 +341,18 @@ mod tests {
         assert!(os.reserve(page, page * 3).is_err());
         assert!(os.reserve(page, page / 2).is_err());
         assert!(os.reserve(usize::MAX - page + 1, page).is_err());
+    }
+
+    #[test]
+    fn reserve_total_caps_at_isize_max() {
+        let page = 4096;
+        let max = isize::MAX as usize;
+        // `len + align` fits in `usize` but exceeds `isize::MAX`: rejected
+        // before any syscall, so no window can outgrow Rust's allocation limit.
+        let len = (max - page + 1) & !(page - 1);
+        assert_eq!(reserve_total(len, page, page), None);
+        assert_eq!(reserve_total(len - page, page, page), Some(len));
+        assert_eq!(reserve_total(page, page, page), Some(2 * page));
     }
 
     #[test]

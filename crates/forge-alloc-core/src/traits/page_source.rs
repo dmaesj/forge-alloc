@@ -37,7 +37,11 @@ use super::non_zero_layout::AllocError;
 /// 3. After a successful [`commit`](Self::commit) (or, when
 ///    [`commit_is_implicit`](Self::commit_is_implicit) is `true`, at any time
 ///    after `reserve`), the committed range is readable and writable until it
-///    is decommitted or its reservation released.
+///    is decommitted or its reservation released. Its *contents* are not
+///    guaranteed: bytes never written since `reserve` (or since the last
+///    `decommit`) may be uninitialised, so a consumer must write them
+///    before reading them. (`OsPages` happens to hand out zeroed pages;
+///    `HeapPages` hands out uninitialised memory, which MIRI flags if read.)
 /// 4. [`decommit`](Self::decommit) and [`release`](Self::release) never read,
 ///    write, or change the state of any byte outside the range they are
 ///    given.
@@ -65,8 +69,9 @@ pub unsafe trait PageSource {
     /// # Errors
     ///
     /// [`AllocError`] if the OS declines (e.g. the Windows commit limit is
-    /// reached). On `Err` the caller must treat the whole range as *not*
-    /// committed and must not touch it.
+    /// reached). On `Err` the caller must not touch any page of the range it
+    /// had not already committed; pages that were committed before the call
+    /// stay committed and keep their contents.
     ///
     /// # Safety
     ///
@@ -77,7 +82,7 @@ pub unsafe trait PageSource {
 
     /// Give the physical pages of `[ptr, ptr + len)` back to the OS — and on
     /// Windows the commit charge too. The range stays reserved; its contents
-    /// are lost and must be treated as arbitrary bytes until the range is
+    /// are lost and must be treated as uninitialised until the range is
     /// committed again and re-initialised.
     ///
     /// Returns `false` if the OS refused. The caller must then keep treating
