@@ -5,7 +5,8 @@
 //! pointers, so no `&mut` is ever held across a call into the
 //! `PageSource` (which is user code).
 
-use core::cell::Cell;
+use alloc::vec::Vec;
+use core::cell::{Cell, UnsafeCell};
 use core::ptr::{self, NonNull};
 
 use forge_alloc_core::{AllocError, PageHint, PageSource};
@@ -34,6 +35,17 @@ impl Counter {
     fn sub(&self, n: usize) {
         self.0.set(self.0.get() - n);
     }
+}
+
+/// A segment-table entry: the segment and a copy of its `free_spans` /
+/// `committed_free` bitmaps (kept equal to the header's by
+/// [`HeapInner::sync`]), so the run search scans one dense array instead
+/// of loading headers 4 MiB apart.
+#[derive(Clone, Copy)]
+struct SegEntry {
+    seg: NonNull<SegmentHeader>,
+    free: u64,
+    cfree: u64,
 }
 
 /// Report an OS refusal (`decommit` / `release` returned `false`): a debug
@@ -90,8 +102,10 @@ pub(crate) struct HeapInner<P: PageSource> {
     hdr_bytes: usize,
     cfg: SpanHeapConfig,
     pub(crate) id: u64,
-    seg_head: Cell<Option<NonNull<SegmentHeader>>>,
-    seg_tail: Cell<Option<NonNull<SegmentHeader>>>,
+    /// The segment table: every live segment, in creation order, with a
+    /// copy of its span bitmaps (see [`SegEntry`]). Accessed only through
+    /// short borrows that never span a `PageSource` call or another borrow.
+    segs: UnsafeCell<Vec<SegEntry>>,
     /// Retire FIFO (design §4.2): free committed spans, oldest first.
     fifo_head: Cell<Option<NonNull<SpanMeta>>>,
     fifo_tail: Cell<Option<NonNull<SpanMeta>>>,
@@ -123,8 +137,7 @@ impl<P: PageSource> HeapInner<P> {
             hdr_bytes,
             cfg,
             id,
-            seg_head: Cell::new(None),
-            seg_tail: Cell::new(None),
+            segs: UnsafeCell::new(Vec::new()),
             fifo_head: Cell::new(None),
             fifo_tail: Cell::new(None),
             fifo_len: Counter::default(),
@@ -419,33 +432,87 @@ impl<P: PageSource> HeapInner<P> {
             return Err(AllocError);
         }
         let k = RUN_SPANS[c] as usize;
-        // SAFETY: the segment list holds live segments only.
+        // One scan in creation order finds both (1) the first segment with
+        // `k` committed free spans and (2) the first with `k` free spans;
+        // (2) is used only if there is no (1), exactly as two passes would.
+        let (mut committed, mut free) = (None, None);
+        // SAFETY: a short borrow of the table; nothing else borrows it here.
+        for e in unsafe { self.table() }.iter() {
+            if let Some(j) = first_fit(e.free & e.cfree, k) {
+                committed = Some((e.seg.as_ptr(), j));
+                break;
+            }
+            if free.is_none() {
+                free = first_fit(e.free, k).map(|j| (e.seg.as_ptr(), j));
+            }
+        }
+        // SAFETY: the table holds live segments only.
         unsafe {
             // 1. Already committed free spans: no syscall.
-            let mut s = self.seg_head.get();
-            while let Some(seg) = s {
-                let seg = seg.as_ptr();
-                if let Some(j) = first_fit((*seg).free_spans & (*seg).committed_free, k) {
-                    return Ok(self.take_run(seg, j, k, c));
-                }
-                s = (*seg).next;
+            if let Some((seg, j)) = committed {
+                self.debug_check_entry(seg);
+                return Ok(self.take_run(seg, j, k, c));
             }
             // 2. Free spans: commit them (plus commit-ahead).
-            let mut s = self.seg_head.get();
-            while let Some(seg) = s {
-                let seg = seg.as_ptr();
-                if let Some(j) = first_fit((*seg).free_spans, k) {
-                    let n = self.commit_for_run(seg, (*seg).free_spans, j, k)?;
-                    if !self.implicit {
-                        self.commit_calls.add(1);
-                    }
-                    return Ok(self.carve(seg, j, k, n, c));
+            if let Some((seg, j)) = free {
+                self.debug_check_entry(seg);
+                let n = self.commit_for_run(seg, (*seg).free_spans, j, k)?;
+                if !self.implicit {
+                    self.commit_calls.add(1);
                 }
-                s = (*seg).next;
+                return Ok(self.carve(seg, j, k, n, c));
             }
             // 3. A new segment.
             self.new_segment_run(c, k)
         }
+    }
+
+    /// The segment table.
+    ///
+    /// # Safety: no other reference into the table is live, and the
+    /// returned one is dropped before the next call (in particular, it is
+    /// never held across a `PageSource` call).
+    #[allow(clippy::mut_from_ref)]
+    #[inline]
+    unsafe fn table(&self) -> &mut Vec<SegEntry> {
+        // SAFETY: exclusive by the caller's contract; `HeapInner` is not
+        // `Sync`.
+        unsafe { &mut *self.segs.get() }
+    }
+
+    /// Copy `seg`'s span bitmaps into its segment-table entry. Called after
+    /// every change to `free_spans` / `committed_free`.
+    ///
+    /// # Safety: `seg` is live and in the table.
+    #[inline]
+    unsafe fn sync(&self, seg: *mut SegmentHeader) {
+        // SAFETY: `seg` is live (caller); a short borrow of the table.
+        unsafe {
+            let e = &mut self.table()[(*seg).slot as usize];
+            debug_assert_eq!(e.seg.as_ptr(), seg);
+            e.free = (*seg).free_spans;
+            e.cfree = (*seg).committed_free;
+        }
+    }
+
+    /// Debug builds: `seg`'s table entry matches its header.
+    ///
+    /// # Safety: `seg` is live and in the table.
+    #[inline]
+    unsafe fn debug_check_entry(&self, seg: *mut SegmentHeader) {
+        // SAFETY: as in `sync`.
+        #[cfg(debug_assertions)]
+        unsafe {
+            let e = self.table()[(*seg).slot as usize];
+            assert!(
+                e.seg.as_ptr() == seg
+                    && e.free == (*seg).free_spans
+                    && e.cfree == (*seg).committed_free,
+                "SpanHeap: segment table out of sync"
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = seg;
     }
 
     /// How many spans from `j` to commit for a `k`-span run: `k`, or in
@@ -523,8 +590,8 @@ impl<P: PageSource> HeapInner<P> {
     /// Turn free committed spans `j .. j + k` of `seg` into a class-`c`
     /// run on `nonfull[c]`.
     ///
-    /// # Safety: `seg` is live; spans `j .. j + k` are free and committed
-    /// (or about to be counted so by the caller).
+    /// # Safety: `seg` is live and in the segment table; spans `j .. j + k`
+    /// are free and committed (or about to be counted so by the caller).
     unsafe fn take_run(
         &self,
         seg: *mut SegmentHeader,
@@ -545,6 +612,7 @@ impl<P: PageSource> HeapInner<P> {
             let mask = range_mask(j, k);
             (*seg).free_spans &= !mask;
             (*seg).committed_free &= !mask;
+            self.sync(seg);
             let m = meta(seg, j);
             (*m).run_spans = k as u8;
             (*m).live = 0;
@@ -560,6 +628,12 @@ impl<P: PageSource> HeapInner<P> {
     /// the reservation leaks and `os_failures` counts it).
     #[cold]
     fn new_segment_run(&self, c: usize, k: usize) -> Result<NonNull<SpanMeta>, AllocError> {
+        // Room for the table entry first, so nothing below can fail after
+        // the segment is reserved for want of it.
+        // SAFETY: a short borrow of the table.
+        unsafe { self.table() }
+            .try_reserve(1)
+            .map_err(|_| AllocError)?;
         let base = self.src().reserve(SEG, SEG)?;
         debug_assert_eq!(base.as_ptr().addr() % SEG, 0);
         let seg = base.as_ptr().cast::<SegmentHeader>();
@@ -589,7 +663,8 @@ impl<P: PageSource> HeapInner<P> {
             // SAFETY: the whole live reservation.
             unsafe { self.src().advise(base, SEG, PageHint::NoHugePages) };
         }
-        let prev = self.seg_tail.get();
+        // SAFETY: a short borrow of the table.
+        let slot = unsafe { self.table().len() };
         // SAFETY: the header pages are committed and writable; nothing else
         // refers to this memory yet.
         unsafe {
@@ -598,8 +673,7 @@ impl<P: PageSource> HeapInner<P> {
                 empty: false,
                 heap: (self as *const Self).cast(),
                 heap_id: self.id,
-                next: None,
-                prev,
+                slot: slot as u32,
                 free_spans: DATA_MASK,
                 committed_free: 0,
                 span: [const {
@@ -620,12 +694,13 @@ impl<P: PageSource> HeapInner<P> {
             for i in 0..SPANS {
                 (*meta(seg, i)).idx = i as u8;
             }
-            match prev {
-                Some(p) => (*p.as_ptr()).next = NonNull::new(seg),
-                None => self.seg_head.set(NonNull::new(seg)),
-            }
+            // Capacity reserved above: this push does not allocate.
+            self.table().push(SegEntry {
+                seg: NonNull::new_unchecked(seg),
+                free: DATA_MASK,
+                cfree: 0,
+            });
         }
-        self.seg_tail.set(NonNull::new(seg));
         self.segments.add(1);
         self.reserved.add(SEG);
         self.committed.add(self.hdr_bytes);
@@ -681,6 +756,7 @@ impl<P: PageSource> HeapInner<P> {
                     }
                 }
             }
+            self.sync(seg);
         }
         self.enforce_keep();
     }
@@ -721,6 +797,7 @@ impl<P: PageSource> HeapInner<P> {
                     self.decommit_calls.add(1);
                     self.committed.sub(n * SPAN);
                     (*seg).committed_free &= !range_mask(lo, n);
+                    self.sync(seg);
                     self.maybe_release(seg);
                 } else {
                     // Still committed: the spans stay committed-free (as if
@@ -758,20 +835,19 @@ impl<P: PageSource> HeapInner<P> {
         // SAFETY: `seg` is live and linked (caller); after `release` it is
         // not touched again.
         unsafe {
-            let (next, prev) = ((*seg).next, (*seg).prev);
+            let slot = (*seg).slot as usize;
             let base = NonNull::new_unchecked(seg.cast::<u8>());
             if !self.src().release(base, SEG) {
                 self.os_failures.add(1);
                 os_refused("release");
                 return;
             }
-            match prev {
-                Some(p) => (*p.as_ptr()).next = next,
-                None => self.seg_head.set(next),
-            }
-            match next {
-                Some(n) => (*n.as_ptr()).prev = prev,
-                None => self.seg_tail.set(prev),
+            // Keep creation order: shift the later segments down and
+            // renumber them (O(segments), once per release syscall).
+            let segs = self.table();
+            segs.remove(slot);
+            for (i, e) in segs.iter().enumerate().skip(slot) {
+                (*e.seg.as_ptr()).slot = i as u32;
             }
         }
         self.release_calls.add(1);
@@ -787,13 +863,12 @@ impl<P: PageSource> Drop for HeapInner<P> {
     /// drop contract).
     fn drop(&mut self) {
         let mut refused = false;
-        let mut s = self.seg_head.get();
-        while let Some(seg) = s {
-            // SAFETY: linked segments are live; `next` is read before the
-            // release.
+        let segs = core::mem::take(self.segs.get_mut());
+        for e in segs {
+            // SAFETY: table segments are live; each is released once and
+            // not touched after.
             unsafe {
-                s = (*seg.as_ptr()).next;
-                if self.src().release(seg.cast(), SEG) {
+                if self.src().release(e.seg.cast(), SEG) {
                     self.release_calls.add(1);
                 } else {
                     self.os_failures.add(1);

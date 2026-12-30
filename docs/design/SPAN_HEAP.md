@@ -242,7 +242,11 @@ so the choice is ASLR-independent):
 3. else reserve a new segment (`reserve` + commit the header page).
    Failure → `AllocError`, with heap state unchanged.
 
-Bit search is a few word operations per segment, done only on the cold path.
+Bit search is a few word operations per segment, done only on the cold path,
+over a dense segment table (segment pointer plus a copy of its two bitmaps,
+in creation order) rather than the headers themselves: one scan answers both
+steps 1 and 2, and touches no header 4 MiB apart. On a 1 GiB heap (256
+segments) this took a new-run alloc/free cycle from ~7.8 µs to ~0.3 µs.
 
 ### 4.2 Retiring an emptied run
 

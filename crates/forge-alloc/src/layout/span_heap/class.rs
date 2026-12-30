@@ -61,6 +61,27 @@ const _: () = assert!(1 << (5 + ALIGN_COLS - 1) == SPAN);
 /// alignment is at least `align` (design §3.2).
 const ALIGN_UP: [[u8; ALIGN_COLS]; NUM_CLASSES] = build_align_up();
 
+/// Every class the lookup tables can return is in range; `class_index`
+/// relies on this to drop the bounds checks of the per-class tables.
+const _: () = {
+    let mut i = 0;
+    while i < SMALL_LOOKUP.len() {
+        assert!((SMALL_LOOKUP[i] as usize) < NUM_CLASSES);
+        i += 1;
+    }
+    let mut c = 0;
+    while c < NUM_CLASSES {
+        let mut col = 0;
+        while col < ALIGN_COLS {
+            assert!((ALIGN_UP[c][col] as usize) < NUM_CLASSES);
+            col += 1;
+        }
+        c += 1;
+    }
+    // The computed branch: n <= 19, quarter step <= 3.
+    assert!(SMALL_CLASSES + (19 - 10) * 4 + 3 < NUM_CLASSES);
+};
+
 const fn build_sizes() -> [u32; NUM_CLASSES] {
     let mut t = [0u32; NUM_CLASSES];
     let mut i = 0;
@@ -190,13 +211,21 @@ pub(crate) fn class_index(size: usize, align: usize) -> Option<usize> {
     } else {
         return None;
     };
-    if align <= MIN_ALIGN {
-        Some(c)
+    // SAFETY: see the same assertion below (the `ALIGN_UP` row index).
+    unsafe { core::hint::assert_unchecked(c < NUM_CLASSES) };
+    let c = if align <= MIN_ALIGN {
+        c
     } else if align <= SPAN {
-        Some(ALIGN_UP[c][align.trailing_zeros() as usize - 5] as usize)
+        ALIGN_UP[c][align.trailing_zeros() as usize - 5] as usize
     } else {
-        None
-    }
+        return None;
+    };
+    // SAFETY: every value either lookup table holds, and the largest the
+    // computed branch can give (size <= 2^20 → n <= 19), is below
+    // NUM_CLASSES (checked at compile time above). Lets the callers index
+    // `[_; NUM_CLASSES]` tables without a bounds check.
+    unsafe { core::hint::assert_unchecked(c < NUM_CLASSES) };
+    Some(c)
 }
 
 /// Index of the object at byte offset `off` of a class-`c` run. Exact for

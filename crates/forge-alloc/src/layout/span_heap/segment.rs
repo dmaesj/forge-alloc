@@ -79,9 +79,9 @@ pub(crate) struct SegmentHeader {
     pub heap: *const (),
     /// The owning heap's [`id`](super::SpanHeap::id).
     pub heap_id: u64,
-    /// The heap's segment list, in creation order.
-    pub next: Option<NonNull<SegmentHeader>>,
-    pub prev: Option<NonNull<SegmentHeader>>,
+    /// This segment's index in the heap's segment table (creation order;
+    /// renumbered when an earlier segment is released).
+    pub slot: u32,
     /// Bit `i`: span `i` is not part of a run.
     pub free_spans: u64,
     /// Bit `i`: span `i` is free *and* committed.
