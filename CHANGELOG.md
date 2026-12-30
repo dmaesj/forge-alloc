@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — `forge-alloc-core`
+- **`PageSource`** — a new Layer-1 trait for providers of aligned
+  virtual-memory reservations with page-granular `commit` / `decommit` /
+  `release`. Unlike `OsBacked` (one region, monotonic commit watermark) it
+  supports committing and decommitting arbitrary ranges inside many
+  reservations — the foundation for a growable heap that returns memory to
+  the OS. `decommit` / `release` report OS refusal as `false`.
+
+### Added — `forge-alloc`
+- **`OsPages`** — the OS `PageSource`. Linux: `mmap(MAP_NORESERVE)` aligned
+  reservations, `MADV_DONTNEED` decommit (no `mprotect`, so no VMA
+  splitting). Windows: aligned `MEM_RESERVE`, `MEM_COMMIT`, and a real
+  `MEM_DECOMMIT` that drops the commit charge (unlike `MEM_RESET`).
+- **`HeapPages`** — a `PageSource` over the global allocator for MIRI, tests
+  and `no_std + alloc`: poisons decommitted ranges, checks every range
+  against live reservations, counts calls (`PageCalls`), and injects
+  `reserve` / `commit` failures.
+
 ## [0.3.7] - 2026-06-04
 
 `forge-alloc` 0.3.7 (`forge-alloc-core` unchanged at `0.2.3`). An additive

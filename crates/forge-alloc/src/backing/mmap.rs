@@ -39,7 +39,7 @@ std::thread_local! {
 /// called *immediately* after the failing syscall, before any other libc /
 /// Win32 call can clobber the underlying thread-local.
 #[inline]
-fn capture_os_error() {
+pub(super) fn capture_os_error() {
     let raw = std::io::Error::last_os_error().raw_os_error();
     LAST_OS_ERROR.with(|c| c.set(raw));
 }

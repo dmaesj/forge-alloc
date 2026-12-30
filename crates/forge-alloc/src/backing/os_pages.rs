@@ -1,0 +1,335 @@
+//! `OsPages` — the OS implementation of `PageSource`. See [`OsPages`].
+
+use core::ptr::NonNull;
+
+use forge_alloc_core::{AllocError, PageSource};
+
+use super::mmap::{capture_os_error, capture_synthetic_einval, page_size};
+
+/// The OS [`PageSource`]: aligned reservations with real commit / decommit.
+///
+/// Stateless and zero-sized, so it is `Copy`, `Send` and `Sync`; every call
+/// is one or a few syscalls.
+///
+/// | op | Linux / other Unix | Windows |
+/// |---|---|---|
+/// | `reserve` | `mmap(PROT_READ\|PROT_WRITE, MAP_PRIVATE\|MAP_ANONYMOUS[\|MAP_NORESERVE])` of `len + align`, then `munmap` the unaligned head and tail | `VirtualAlloc(MEM_RESERVE)` of `len + align`, `VirtualFree(MEM_RELEASE)`, then `VirtualAlloc(MEM_RESERVE)` of exactly `len` at the aligned address; retried if another thread takes the address in between |
+/// | `commit` | no-op (demand paging; [`commit_is_implicit`](PageSource::commit_is_implicit) is `true`) | `VirtualAlloc(MEM_COMMIT, PAGE_READWRITE)` |
+/// | `decommit` | Linux: `madvise(MADV_DONTNEED)`, RSS drops at once. Other Unix: `madvise(MADV_FREE)`, reclaimed lazily | `VirtualFree(MEM_DECOMMIT)`: drops the commit charge, unlike `MEM_RESET` |
+/// | `release` | `munmap` | `VirtualFree(MEM_RELEASE)` |
+///
+/// # Why not `PROT_NONE` + `mprotect` on Unix
+///
+/// Toggling protection per committed range splits the mapping into one VMA
+/// per range. A heap with tens of thousands of 64 KiB spans would approach
+/// Linux's `vm.max_map_count` (65530 by default). `MADV_DONTNEED` keeps one
+/// VMA per reservation. The cost: a decommitted range is still readable and
+/// writable (it reads as zeros on Linux) instead of faulting.
+///
+/// # Commit charge on Linux
+///
+/// `MAP_NORESERVE` keeps the reservation out of the commit charge under the
+/// default heuristic overcommit mode. Under `vm.overcommit_memory = 2` the
+/// kernel ignores the flag and charges the whole reservation.
+///
+/// OS errors are recorded in the same per-thread slot as
+/// [`MmapBacked`](crate::MmapBacked)'s; read them with
+/// [`mmap_last_os_error`](crate::mmap_last_os_error).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OsPages;
+
+impl OsPages {
+    /// The OS page source.
+    #[inline]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+/// Validate `reserve`'s preconditions and return `len + align`, the
+/// over-reservation that is guaranteed to contain an `align`-aligned window
+/// of `len` bytes.
+fn reserve_total(len: usize, align: usize, page: usize) -> Option<usize> {
+    if len == 0 || len % page != 0 || !align.is_power_of_two() || align < page {
+        return None;
+    }
+    len.checked_add(align)
+}
+
+// SAFETY: see the per-method comments. `reserve` returns an `align`-aligned
+// range of exactly `len` bytes that the kernel will not hand out again until
+// it is unmapped; commit/decommit/release act only on the ranges given.
+unsafe impl PageSource for OsPages {
+    #[inline]
+    fn page_size(&self) -> usize {
+        page_size()
+    }
+
+    #[cfg(unix)]
+    fn reserve(&self, len: usize, align: usize) -> Result<NonNull<u8>, AllocError> {
+        let Some(total) = reserve_total(len, align, page_size()) else {
+            capture_synthetic_einval();
+            return Err(AllocError);
+        };
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        // SAFETY: anonymous private mapping with a null hint and non-zero
+        // length; the result is checked against MAP_FAILED.
+        let raw = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                total,
+                libc::PROT_READ | libc::PROT_WRITE,
+                flags,
+                -1,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            capture_os_error();
+            return Err(AllocError);
+        }
+        let raw_addr = raw as usize;
+        // `raw` is page-aligned and `total = len + align`, so the aligned
+        // window `[aligned, aligned + len)` lies inside `[raw, raw + total)`:
+        // `aligned - raw_addr < align`, hence `head + len < total`.
+        let aligned = (raw_addr + (align - 1)) & !(align - 1);
+        let head = aligned - raw_addr;
+        let tail = total - head - len;
+        // Trim the unaligned head and tail. Both are page multiples: `raw`
+        // and `aligned` are page-aligned (`align >= page`), and `len` and
+        // `total` are page multiples.
+        let mut ok = true;
+        if head != 0 {
+            // SAFETY: `[raw, raw + head)` is part of the mapping just created
+            // and nothing references it.
+            ok &= unsafe { libc::munmap(raw, head) } == 0;
+        }
+        if ok && tail != 0 {
+            // SAFETY: `[aligned + len, aligned + len + tail)` is the end of the
+            // same mapping and nothing references it.
+            ok &= unsafe { libc::munmap((aligned + len) as *mut libc::c_void, tail) } == 0;
+        }
+        if !ok {
+            capture_os_error();
+            // Best effort: drop whatever is still mapped of the original
+            // range. munmap of an already-unmapped sub-range is not an error.
+            // SAFETY: the whole original range belongs to this call.
+            unsafe { libc::munmap(raw, total) };
+            return Err(AllocError);
+        }
+        // SAFETY: `aligned >= raw_addr`, which is non-null.
+        Ok(unsafe { NonNull::new_unchecked(aligned as *mut u8) })
+    }
+
+    #[cfg(windows)]
+    fn reserve(&self, len: usize, align: usize) -> Result<NonNull<u8>, AllocError> {
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+        };
+        let Some(total) = reserve_total(len, align, page_size()) else {
+            capture_synthetic_einval();
+            return Err(AllocError);
+        };
+        // Windows cannot trim a reservation, so find an aligned address by
+        // over-reserving, release it, and re-reserve exactly `len` there.
+        // Another thread can take the address in between; retry a bounded
+        // number of times.
+        const ATTEMPTS: usize = 8;
+        for _ in 0..ATTEMPTS {
+            // SAFETY: a null base with MEM_RESERVE picks a fresh range; the
+            // result is checked for null.
+            let raw =
+                unsafe { VirtualAlloc(core::ptr::null(), total, MEM_RESERVE, PAGE_READWRITE) };
+            if raw.is_null() {
+                capture_os_error();
+                return Err(AllocError);
+            }
+            let raw_addr = raw as usize;
+            let aligned = (raw_addr + (align - 1)) & !(align - 1);
+            // Even when `raw` is already aligned, re-reserve exactly `len` so
+            // the reservation's size matches what `release` is given.
+            // SAFETY: `raw` is the base of the reservation just made.
+            if unsafe { VirtualFree(raw, 0, MEM_RELEASE) } == 0 {
+                capture_os_error();
+                return Err(AllocError);
+            }
+            // SAFETY: re-reserve inside the range just released. Allocation
+            // granularity (64 KiB) divides `aligned` whenever `align >= 64 KiB`;
+            // for smaller `align`, `aligned == raw_addr`, which is itself
+            // granularity-aligned. Null means another thread took it.
+            let p = unsafe { VirtualAlloc(aligned as *const _, len, MEM_RESERVE, PAGE_READWRITE) };
+            if !p.is_null() {
+                if p as usize == aligned {
+                    // SAFETY: non-null.
+                    return Ok(unsafe { NonNull::new_unchecked(p as *mut u8) });
+                }
+                // Defensive: the OS placed it elsewhere. Give it back, retry.
+                // SAFETY: `p` is the base of a reservation we own.
+                unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+            }
+        }
+        capture_os_error();
+        Err(AllocError)
+    }
+
+    #[cfg(unix)]
+    #[inline]
+    unsafe fn commit(&self, ptr: NonNull<u8>, len: usize) -> Result<(), AllocError> {
+        // Demand paging: the first touch commits. Nothing to do.
+        debug_assert_eq!(ptr.as_ptr() as usize % page_size(), 0);
+        debug_assert!(len != 0 && len % page_size() == 0);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    unsafe fn commit(&self, ptr: NonNull<u8>, len: usize) -> Result<(), AllocError> {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, PAGE_READWRITE};
+        debug_assert_eq!(ptr.as_ptr() as usize % page_size(), 0);
+        debug_assert!(len != 0 && len % page_size() == 0);
+        // SAFETY: the caller guarantees the range lies in a live reservation;
+        // MEM_COMMIT is idempotent on already-committed pages.
+        let p = unsafe { VirtualAlloc(ptr.as_ptr() as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
+        if p.is_null() {
+            capture_os_error();
+            return Err(AllocError);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    unsafe fn decommit(&self, ptr: NonNull<u8>, len: usize) -> bool {
+        debug_assert_eq!(ptr.as_ptr() as usize % page_size(), 0);
+        debug_assert!(len != 0 && len % page_size() == 0);
+        // Linux: MADV_DONTNEED on a private anonymous mapping frees the pages
+        // at once; later reads see zero-filled pages. Elsewhere MADV_DONTNEED
+        // is only a hint, and MADV_FREE is the "contents no longer needed"
+        // advice (reclaimed lazily under memory pressure).
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let advice = libc::MADV_DONTNEED;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let advice = libc::MADV_FREE;
+        // SAFETY: the caller guarantees the range lies in a live reservation
+        // and holds no live objects.
+        let rc = unsafe { libc::madvise(ptr.as_ptr() as *mut libc::c_void, len, advice) };
+        if rc != 0 {
+            capture_os_error();
+            return false;
+        }
+        true
+    }
+
+    #[cfg(windows)]
+    unsafe fn decommit(&self, ptr: NonNull<u8>, len: usize) -> bool {
+        use windows_sys::Win32::System::Memory::{VirtualFree, MEM_DECOMMIT};
+        debug_assert_eq!(ptr.as_ptr() as usize % page_size(), 0);
+        debug_assert!(len != 0 && len % page_size() == 0);
+        // SAFETY: the caller guarantees the range lies in a live reservation
+        // and holds no live objects. MEM_DECOMMIT of uncommitted pages in the
+        // range is permitted.
+        if unsafe { VirtualFree(ptr.as_ptr() as *mut _, len, MEM_DECOMMIT) } == 0 {
+            capture_os_error();
+            return false;
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    unsafe fn release(&self, ptr: NonNull<u8>, len: usize) -> bool {
+        // SAFETY: the caller passes back exactly a live reservation.
+        if unsafe { libc::munmap(ptr.as_ptr() as *mut libc::c_void, len) } != 0 {
+            capture_os_error();
+            return false;
+        }
+        true
+    }
+
+    #[cfg(windows)]
+    unsafe fn release(&self, ptr: NonNull<u8>, _len: usize) -> bool {
+        use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
+        // SAFETY: the caller passes back the base of a live reservation; with
+        // MEM_RELEASE the size must be 0 and the whole reservation is freed.
+        if unsafe { VirtualFree(ptr.as_ptr() as *mut _, 0, MEM_RELEASE) } == 0 {
+            capture_os_error();
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    fn commit_is_implicit(&self) -> bool {
+        cfg!(unix)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SEG: usize = 4 << 20;
+
+    #[test]
+    fn reserve_is_aligned_and_releasable() {
+        let os = OsPages::new();
+        for _ in 0..8 {
+            let p = os.reserve(SEG, SEG).unwrap();
+            assert_eq!(p.as_ptr() as usize % SEG, 0);
+            // SAFETY: (p, SEG) is the live reservation just made.
+            assert!(unsafe { os.release(p, SEG) });
+        }
+    }
+
+    #[test]
+    fn commit_write_decommit_recommit() {
+        let os = OsPages::new();
+        let page = os.page_size();
+        let p = os.reserve(SEG, SEG).unwrap();
+        let span = 64 << 10;
+        // SAFETY: page-aligned sub-range of the live reservation.
+        let r = unsafe { NonNull::new_unchecked(p.as_ptr().add(span)) };
+        unsafe {
+            os.commit(r, span).unwrap();
+            core::ptr::write_bytes(r.as_ptr(), 0xAB, span);
+            assert_eq!(*r.as_ptr().add(span - 1), 0xAB);
+            assert!(os.decommit(r, span));
+            // Recommit and the range is usable again (contents arbitrary).
+            os.commit(r, span).unwrap();
+            core::ptr::write_bytes(r.as_ptr(), 0xCD, span);
+            assert_eq!(*r.as_ptr(), 0xCD);
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                // MADV_DONTNEED zero-fills on Linux.
+                assert!(os.decommit(r, page));
+                assert_eq!(*r.as_ptr(), 0);
+            }
+            let _ = page;
+            assert!(os.release(p, SEG));
+        }
+    }
+
+    #[test]
+    fn reserve_rejects_bad_arguments() {
+        let os = OsPages::new();
+        let page = os.page_size();
+        assert!(os.reserve(0, page).is_err());
+        assert!(os.reserve(page + 1, page).is_err());
+        assert!(os.reserve(page, page * 3).is_err());
+        assert!(os.reserve(page, page / 2).is_err());
+        assert!(os.reserve(usize::MAX - page + 1, page).is_err());
+    }
+
+    #[test]
+    fn small_align_reservation_works() {
+        let os = OsPages::new();
+        let page = os.page_size();
+        let p = os.reserve(page * 3, page).unwrap();
+        assert_eq!(p.as_ptr() as usize % page, 0);
+        unsafe {
+            os.commit(p, page * 3).unwrap();
+            *p.as_ptr().add(page * 3 - 1) = 7;
+            assert!(os.release(p, page * 3));
+        }
+    }
+}

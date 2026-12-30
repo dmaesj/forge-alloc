@@ -32,13 +32,20 @@
 //! - [`HeapBytes`] — `FixedRange`-only owner of a single global-allocator
 //!   block. The heap twin of `MmapBacked` for cases where mmap-level
 //!   isolation isn't worth the syscall cost.
+//! - [`OsPages`] — the OS [`PageSource`](forge_alloc_core::PageSource):
+//!   aligned reservations with real commit / decommit (`MADV_DONTNEED`,
+//!   Windows `MEM_DECOMMIT`). Same gating as `MmapBacked`.
+//! - [`HeapPages`] — a `PageSource` over the global allocator, for MIRI,
+//!   tests (call counts, fault injection) and `no_std + alloc` targets.
 //! - [`System`] — thin newtype over [`std::alloc::System`] for use as a
 //!   fallback backing in `WithFallback<Inner, System>`.
 
 mod heap;
+mod heap_pages;
 mod inline;
 mod static_buf;
 pub use heap::HeapBytes;
+pub use heap_pages::{HeapPages, PageCalls};
 pub use inline::{InlineBacked, MAX_ALIGN};
 pub use static_buf::StaticBacked;
 
@@ -59,6 +66,11 @@ pub use mmap::{
     mmap_clear_last_os_error, mmap_last_os_error, mmap_record_os_error, page_size, MmapBacked,
     MmapFlags,
 };
+
+#[cfg(all(feature = "std", any(unix, windows)))]
+mod os_pages;
+#[cfg(all(feature = "std", any(unix, windows)))]
+pub use os_pages::OsPages;
 
 #[cfg(all(feature = "std", any(unix, windows)))]
 mod huge_page_backed;

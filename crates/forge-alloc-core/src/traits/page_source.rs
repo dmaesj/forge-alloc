@@ -1,0 +1,143 @@
+//! `PageSource` — a provider of aligned virtual-memory reservations with
+//! page-granular commit / decommit.
+//!
+//! [`OsBacked`](super::OsBacked) models *one* fixed region with a monotonic
+//! commit watermark. A growable heap that commits and decommits arbitrary
+//! page ranges inside many aligned reservations needs a different
+//! capability, so `PageSource` is a separate trait. Like
+//! [`FixedRange`](super::FixedRange) it is decoupled from
+//! [`Allocator`](super::Allocator): a page source owns no allocator state, it
+//! only talks to the OS (or, for tests, to the global allocator).
+//!
+//! The protocol for one reservation is:
+//!
+//! ```text
+//! reserve(len, align) ──► [ commit(r) ─► use r ─► decommit(r) ]* ──► release(base, len)
+//! ```
+//!
+//! where every `r` is a page-aligned sub-range of the reservation.
+
+use core::ptr::NonNull;
+
+use super::non_zero_layout::AllocError;
+
+/// Hands out aligned virtual-memory reservations and commits / decommits
+/// pages inside them.
+///
+/// # Safety
+///
+/// Implementors guarantee:
+///
+/// 1. [`page_size`](Self::page_size) returns a non-zero power of two that
+///    never changes for the lifetime of `self`.
+/// 2. A successful [`reserve(len, align)`](Self::reserve) returns a pointer
+///    aligned to `align` such that `[ptr, ptr + len)` is address space owned
+///    exclusively by the caller and disjoint from every other live
+///    reservation, until it is passed to [`release`](Self::release).
+/// 3. After a successful [`commit`](Self::commit) (or, when
+///    [`commit_is_implicit`](Self::commit_is_implicit) is `true`, at any time
+///    after `reserve`), the committed range is readable and writable until it
+///    is decommitted or its reservation released.
+/// 4. [`decommit`](Self::decommit) and [`release`](Self::release) never read,
+///    write, or change the state of any byte outside the range they are
+///    given.
+pub unsafe trait PageSource {
+    /// Commit granularity in bytes — the OS page size for an OS-backed
+    /// source. A non-zero power of two, constant for the lifetime of `self`.
+    fn page_size(&self) -> usize;
+
+    /// Reserve `len` bytes of address space aligned to `align`, *not*
+    /// necessarily committed.
+    ///
+    /// Preconditions (an implementation returns `Err` if they fail):
+    /// `align` is a power of two and `>= page_size()`; `len` is a non-zero
+    /// multiple of `page_size()`.
+    ///
+    /// # Errors
+    ///
+    /// [`AllocError`] if the preconditions fail or the address space cannot
+    /// be reserved. Nothing is reserved in that case.
+    fn reserve(&self, len: usize, align: usize) -> Result<NonNull<u8>, AllocError>;
+
+    /// Commit `[ptr, ptr + len)` so it can be read and written. Idempotent:
+    /// committing an already-committed page succeeds.
+    ///
+    /// # Errors
+    ///
+    /// [`AllocError`] if the OS declines (e.g. the Windows commit limit is
+    /// reached). On `Err` the caller must treat the whole range as *not*
+    /// committed and must not touch it.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` and `len` must be multiples of `page_size()`, `len > 0`, and
+    /// `[ptr, ptr + len)` must lie inside one live reservation returned by
+    /// this source.
+    unsafe fn commit(&self, ptr: NonNull<u8>, len: usize) -> Result<(), AllocError>;
+
+    /// Give the physical pages of `[ptr, ptr + len)` back to the OS — and on
+    /// Windows the commit charge too. The range stays reserved; its contents
+    /// are lost and must be treated as arbitrary bytes until the range is
+    /// committed again and re-initialised.
+    ///
+    /// Returns `false` if the OS refused. The caller must then keep treating
+    /// the range as committed (it still is).
+    ///
+    /// # Safety
+    ///
+    /// Same range preconditions as [`commit`](Self::commit). No live object
+    /// may overlap the range: its contents are destroyed.
+    unsafe fn decommit(&self, ptr: NonNull<u8>, len: usize) -> bool;
+
+    /// Release a whole reservation, committed or not.
+    ///
+    /// Returns `false` if the OS refused; the address space is then leaked
+    /// (it is never handed out again).
+    ///
+    /// # Safety
+    ///
+    /// `(ptr, len)` must be exactly a pair previously returned by / passed to
+    /// a successful [`reserve`](Self::reserve) on this source, not yet
+    /// released. No live object may lie inside it.
+    unsafe fn release(&self, ptr: NonNull<u8>, len: usize) -> bool;
+
+    /// `true` if [`commit`](Self::commit) is a no-op because pages are
+    /// committed on first touch (demand paging on Unix, or a heap-backed
+    /// test source). Lets a consumer skip the call on its hot path. The
+    /// default is the conservative `false`.
+    #[inline]
+    fn commit_is_implicit(&self) -> bool {
+        false
+    }
+}
+
+// SAFETY: every method forwards to `P`, which upholds the contract.
+unsafe impl<P: PageSource + ?Sized> PageSource for &P {
+    #[inline]
+    fn page_size(&self) -> usize {
+        (**self).page_size()
+    }
+    #[inline]
+    fn reserve(&self, len: usize, align: usize) -> Result<NonNull<u8>, AllocError> {
+        (**self).reserve(len, align)
+    }
+    #[inline]
+    unsafe fn commit(&self, ptr: NonNull<u8>, len: usize) -> Result<(), AllocError> {
+        // SAFETY: forwarded; the caller upholds `commit`'s contract.
+        unsafe { (**self).commit(ptr, len) }
+    }
+    #[inline]
+    unsafe fn decommit(&self, ptr: NonNull<u8>, len: usize) -> bool {
+        // SAFETY: forwarded; the caller upholds `decommit`'s contract.
+        unsafe { (**self).decommit(ptr, len) }
+    }
+    #[inline]
+    unsafe fn release(&self, ptr: NonNull<u8>, len: usize) -> bool {
+        // SAFETY: forwarded; the caller upholds `release`'s contract.
+        unsafe { (**self).release(ptr, len) }
+    }
+    #[inline]
+    fn commit_is_implicit(&self) -> bool {
+        (**self).commit_is_implicit()
+    }
+}

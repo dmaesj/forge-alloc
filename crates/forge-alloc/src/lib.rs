@@ -63,7 +63,7 @@ pub use forge_alloc_core::*;
 pub use forge_alloc_core::testing;
 
 #[doc(inline)]
-pub use backing::{HeapBytes, InlineBacked, StaticBacked, MAX_ALIGN};
+pub use backing::{HeapBytes, HeapPages, InlineBacked, PageCalls, StaticBacked, MAX_ALIGN};
 
 #[cfg(feature = "std")]
 #[doc(inline)]
@@ -73,7 +73,7 @@ pub use backing::System;
 #[doc(inline)]
 pub use backing::{
     mmap_clear_last_os_error, mmap_last_os_error, mmap_record_os_error, page_size, HugePageBacked,
-    LockedMmapBacked, MmapBacked, MmapFlags,
+    LockedMmapBacked, MmapBacked, MmapFlags, OsPages,
 };
 
 #[doc(inline)]

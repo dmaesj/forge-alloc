@@ -186,6 +186,12 @@ jobs:
         # thread tests are gated `#[cfg_attr(miri, ignore)]`.
         run: cargo +nightly miri test -p forge-alloc --test miri_targets --test nrvo_defeat
 
+      - name: miri test forge-alloc (HeapPages page source)
+        # HeapPages is the syscall-free PageSource used to test SpanHeap; its
+        # own unit tests are pure `alloc` and miri-safe, unlike the rest of
+        # the lib's unit tests.
+        run: cargo +nightly miri test -p forge-alloc --lib -- heap_pages
+
       - name: miri test forge-containers
         # Unlike forge-alloc, forge-containers' own unit tests are miri-safe
         # (pure `alloc`, no mmap/syscalls), so run the lib tests directly —

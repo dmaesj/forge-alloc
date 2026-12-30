@@ -1,0 +1,325 @@
+//! `HeapPages` — a `PageSource` over the global allocator. See [`HeapPages`].
+
+use alloc::alloc::{alloc, dealloc, Layout};
+use alloc::vec::Vec;
+use core::cell::{Cell, RefCell};
+use core::ptr::NonNull;
+
+use forge_alloc_core::{AllocError, PageSource};
+
+/// Call counts recorded by a [`HeapPages`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageCalls {
+    /// Successful `reserve` calls.
+    pub reserve: usize,
+    /// Successful `commit` calls.
+    pub commit: usize,
+    /// `decommit` calls.
+    pub decommit: usize,
+    /// `release` calls.
+    pub release: usize,
+}
+
+/// A [`PageSource`] over the global allocator, for MIRI, tests and
+/// `no_std + alloc` targets.
+///
+/// - `reserve` allocates an aligned block from the global allocator.
+/// - `commit` is a no-op that only checks and counts (by default [`commit_is_implicit`](PageSource::commit_is_implicit)
+///   is `true`): the block is always accessible.
+/// - `decommit` overwrites the range with [`HeapPages::POISON`], so a consumer
+///   that reads decommitted memory sees obvious garbage in tests.
+/// - `release` frees the block.
+///
+/// It also checks the trait contract (every range must lie inside a live
+/// reservation, page-aligned) and panics on a violation, counts every call,
+/// and can inject failures into `reserve` and `commit`, which makes it the
+/// backing for consumer tests (e.g. proving a heap batches its decommits, or
+/// surfaces `AllocError` with its state unchanged).
+///
+/// `!Sync` (interior `Cell`/`RefCell` bookkeeping); share it between several
+/// consumers on one thread through `&HeapPages`, which is also a
+/// `PageSource`.
+#[derive(Debug)]
+pub struct HeapPages {
+    page: usize,
+    /// Live reservations: `(base address, len, align)`.
+    live: RefCell<Vec<(usize, usize, usize)>>,
+    calls: Cell<PageCalls>,
+    /// Remaining successful `reserve` calls before every call fails;
+    /// `None` = never fail.
+    reserve_budget: Cell<Option<usize>>,
+    /// Same for `commit`.
+    commit_budget: Cell<Option<usize>>,
+    /// What `commit_is_implicit` reports (default `true`).
+    implicit_commit: Cell<bool>,
+}
+
+impl HeapPages {
+    /// Byte written over decommitted ranges.
+    pub const POISON: u8 = 0xD7;
+
+    /// A source with a 4 KiB page size.
+    pub fn new() -> Self {
+        Self::with_page_size(4096)
+    }
+
+    /// A source with the given page size.
+    ///
+    /// # Panics
+    ///
+    /// If `page` is not a non-zero power of two.
+    pub fn with_page_size(page: usize) -> Self {
+        assert!(
+            page.is_power_of_two(),
+            "HeapPages: page size must be a power of two"
+        );
+        Self {
+            page,
+            live: RefCell::new(Vec::new()),
+            calls: Cell::new(PageCalls::default()),
+            reserve_budget: Cell::new(None),
+            commit_budget: Cell::new(None),
+            implicit_commit: Cell::new(true),
+        }
+    }
+
+    /// Call counts so far.
+    pub fn calls(&self) -> PageCalls {
+        self.calls.get()
+    }
+
+    /// Number of reservations not yet released (leak check).
+    pub fn live_reservations(&self) -> usize {
+        self.live.borrow().len()
+    }
+
+    /// Let the next `n` `reserve` calls succeed and every later one fail;
+    /// `None` removes the limit.
+    pub fn fail_reserve_after(&self, n: Option<usize>) {
+        self.reserve_budget.set(n);
+    }
+
+    /// Let the next `n` `commit` calls succeed and every later one fail;
+    /// `None` removes the limit. A consumer that honours
+    /// [`commit_is_implicit`](PageSource::commit_is_implicit) skips `commit`
+    /// while it reports `true`; call
+    /// [`set_commit_implicit(false)`](Self::set_commit_implicit) to exercise it.
+    pub fn fail_commit_after(&self, n: Option<usize>) {
+        self.commit_budget.set(n);
+    }
+
+    /// Choose what [`commit_is_implicit`](PageSource::commit_is_implicit)
+    /// reports. `false` emulates a Windows-style source, so a consumer's
+    /// explicit `commit` calls can be counted and failed in tests.
+    pub fn set_commit_implicit(&self, implicit: bool) {
+        self.implicit_commit.set(implicit);
+    }
+
+    fn take_budget(budget: &Cell<Option<usize>>) -> bool {
+        match budget.get() {
+            None => true,
+            Some(0) => false,
+            Some(n) => {
+                budget.set(Some(n - 1));
+                true
+            }
+        }
+    }
+
+    fn bump(&self, f: impl FnOnce(&mut PageCalls)) {
+        let mut c = self.calls.get();
+        f(&mut c);
+        self.calls.set(c);
+    }
+
+    /// Panic unless `[ptr, ptr + len)` is a non-empty page-aligned sub-range
+    /// of one live reservation.
+    fn check_range(&self, op: &str, ptr: NonNull<u8>, len: usize) {
+        let p = ptr.as_ptr() as usize;
+        assert!(
+            len != 0 && p % self.page == 0 && len % self.page == 0,
+            "HeapPages::{op}: range {p:#x}+{len:#x} is empty or not page-aligned"
+        );
+        let inside = self
+            .live
+            .borrow()
+            .iter()
+            .any(|&(base, rlen, _)| p >= base && p - base <= rlen && len <= rlen - (p - base));
+        assert!(
+            inside,
+            "HeapPages::{op}: range {p:#x}+{len:#x} is not inside a live reservation"
+        );
+    }
+}
+
+impl Default for HeapPages {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for HeapPages {
+    fn drop(&mut self) {
+        // Free anything the consumer leaked, so tests under MIRI report the
+        // consumer's leak through `live_reservations` rather than as a
+        // MIRI leak error here.
+        for (base, len, align) in self.live.get_mut().drain(..) {
+            // SAFETY: allocated in `reserve` with exactly this layout.
+            unsafe {
+                dealloc(
+                    base as *mut u8,
+                    Layout::from_size_align_unchecked(len, align),
+                )
+            };
+        }
+    }
+}
+
+// SAFETY: `reserve` hands out fresh global-allocator blocks of the requested
+// size and alignment, disjoint by the allocator's contract, and always
+// accessible until `release`; `decommit` writes only inside the given range
+// (checked); `release` frees exactly the block named.
+unsafe impl PageSource for HeapPages {
+    #[inline]
+    fn page_size(&self) -> usize {
+        self.page
+    }
+
+    fn reserve(&self, len: usize, align: usize) -> Result<NonNull<u8>, AllocError> {
+        if len == 0 || len % self.page != 0 || !align.is_power_of_two() || align < self.page {
+            return Err(AllocError);
+        }
+        if !Self::take_budget(&self.reserve_budget) {
+            return Err(AllocError);
+        }
+        let layout = Layout::from_size_align(len, align).map_err(|_| AllocError)?;
+        // SAFETY: `layout` has non-zero size.
+        let p = NonNull::new(unsafe { alloc(layout) }).ok_or(AllocError)?;
+        self.live
+            .borrow_mut()
+            .push((p.as_ptr() as usize, len, align));
+        self.bump(|c| c.reserve += 1);
+        Ok(p)
+    }
+
+    unsafe fn commit(&self, ptr: NonNull<u8>, len: usize) -> Result<(), AllocError> {
+        self.check_range("commit", ptr, len);
+        if !Self::take_budget(&self.commit_budget) {
+            return Err(AllocError);
+        }
+        self.bump(|c| c.commit += 1);
+        Ok(())
+    }
+
+    unsafe fn decommit(&self, ptr: NonNull<u8>, len: usize) -> bool {
+        self.check_range("decommit", ptr, len);
+        // SAFETY: checked to lie inside a live block we own; the caller
+        // guarantees no live object overlaps it.
+        unsafe { core::ptr::write_bytes(ptr.as_ptr(), Self::POISON, len) };
+        self.bump(|c| c.decommit += 1);
+        true
+    }
+
+    unsafe fn release(&self, ptr: NonNull<u8>, len: usize) -> bool {
+        let p = ptr.as_ptr() as usize;
+        let mut live = self.live.borrow_mut();
+        let idx = live
+            .iter()
+            .position(|&(base, rlen, _)| base == p && rlen == len)
+            .unwrap_or_else(|| {
+                panic!("HeapPages::release: {p:#x}+{len:#x} is not a live reservation")
+            });
+        let (_, _, align) = live.swap_remove(idx);
+        drop(live);
+        // SAFETY: allocated in `reserve` with exactly this size and alignment.
+        unsafe { dealloc(ptr.as_ptr(), Layout::from_size_align_unchecked(len, align)) };
+        self.bump(|c| c.release += 1);
+        true
+    }
+
+    #[inline]
+    fn commit_is_implicit(&self) -> bool {
+        self.implicit_commit.get()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserve_aligned_decommit_poisons_release_frees() {
+        let hp = HeapPages::new();
+        let p = hp.reserve(64 << 10, 64 << 10).unwrap();
+        assert_eq!(p.as_ptr() as usize % (64 << 10), 0);
+        unsafe {
+            core::ptr::write_bytes(p.as_ptr(), 1, 64 << 10);
+            let q = NonNull::new_unchecked(p.as_ptr().add(4096));
+            assert!(hp.decommit(q, 8192));
+            assert_eq!(*p.as_ptr(), 1);
+            assert_eq!(*q.as_ptr(), HeapPages::POISON);
+            assert_eq!(*q.as_ptr().add(8191), HeapPages::POISON);
+            assert_eq!(*q.as_ptr().add(8192), 1);
+            assert_eq!(hp.live_reservations(), 1);
+            assert!(hp.release(p, 64 << 10));
+        }
+        assert_eq!(hp.live_reservations(), 0);
+        assert_eq!(
+            hp.calls(),
+            PageCalls {
+                reserve: 1,
+                commit: 0,
+                decommit: 1,
+                release: 1
+            }
+        );
+    }
+
+    #[test]
+    fn fault_injection_budgets() {
+        let hp = HeapPages::new();
+        hp.fail_reserve_after(Some(1));
+        let p = hp.reserve(4096, 4096).unwrap();
+        assert!(hp.reserve(4096, 4096).is_err());
+        hp.fail_commit_after(Some(0));
+        unsafe {
+            assert!(hp.commit(p, 4096).is_err());
+            hp.fail_commit_after(None);
+            assert!(hp.commit(p, 4096).is_ok());
+            assert!(hp.release(p, 4096));
+        }
+        hp.fail_reserve_after(None);
+        assert!(hp.reserve(4096, 4096).is_ok()); // freed by Drop
+    }
+
+    #[test]
+    fn rejects_bad_reserve_arguments() {
+        let hp = HeapPages::new();
+        assert!(hp.reserve(0, 4096).is_err());
+        assert!(hp.reserve(4097, 4096).is_err());
+        assert!(hp.reserve(4096, 2048).is_err());
+        assert!(hp.reserve(4096, 3 * 4096).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "not inside a live reservation")]
+    fn decommit_outside_reservation_panics() {
+        let hp = HeapPages::new();
+        let p = hp.reserve(4096, 4096).unwrap();
+        unsafe {
+            let q = NonNull::new_unchecked(p.as_ptr().add(4096));
+            hp.decommit(q, 4096);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "not a live reservation")]
+    fn double_release_panics() {
+        let hp = HeapPages::new();
+        let p = hp.reserve(4096, 4096).unwrap();
+        unsafe {
+            hp.release(p, 4096);
+            hp.release(p, 4096);
+        }
+    }
+}
