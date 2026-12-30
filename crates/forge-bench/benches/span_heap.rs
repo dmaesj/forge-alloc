@@ -15,9 +15,32 @@
 //!   otherwise empty allocator and on one
 //!   pre-filled with `PREFILL` 1 KiB blocks (1 GiB, 256 full segments: the
 //!   run search walks every segment).
-//! - `fill`: from a fresh allocator, allocate `FILL` 1 KiB blocks (512 MiB,
-//!   128 segments), then free them; measures the run-creation path as the
-//!   heap grows.
+//! - `fill`: allocate `FILL` 1 KiB blocks (512 MiB, 128 segments), then
+//!   free them, in two memory states. The first touch of a fresh page
+//!   dominates this workload (about 2 µs per 4 KiB page on WSL2, so about
+//!   500 ns per 1 KiB block, whatever the allocator), so the two
+//!   allocators must start in the same state:
+//!   - `fresh`: no free memory resident at the start. `SpanHeap` gets a new
+//!     heap per iteration; `System` starts after `malloc_trim(0)` on Linux
+//!     glibc (elsewhere it starts as the previous iteration left it; the
+//!     Windows heap decommits large free ranges by itself).
+//!   - `retained`: the allocator still holds the memory of an earlier
+//!     fill. `System` keeps it because one block allocated after that fill
+//!     stays live and pins the top of the heap, as any long-lived later
+//!     allocation does in a real program. `SpanHeap` keeps it only with
+//!     `keep_committed_spans = usize::MAX` (`span_heap_keep_all`). The
+//!     default `SpanHeap` returns the memory as it is freed, so its refill
+//!     pays the faults again (`span_heap_default`): that is the RSS policy
+//!     at work, not allocator overhead.
+//!
+//!   Before M-D this bench timed a new `SpanHeap` per iteration against a
+//!   `System` still warm from the 1 GiB `pingpong` prefill, which compared
+//!   a faulting fill with a non-faulting one (605 vs 99 ns on WSL2).
+//! - `flush`: the design's flush measurement (§7). A heap holding 1400 MiB
+//!   of mixed 16..=1024 B blocks frees them all inside a bulk-free guard
+//!   (`span_heap`), against `System` freeing the same blocks (`system`).
+//!   Only the frees and the guard's end are timed; the refill is not. The
+//!   heap's decommit and release calls for one flush are printed once.
 //! - `release`: a heap of `RELEASE_SEGS` full segments of 64 KiB blocks;
 //!   inside a bulk-free guard, free every block of the `RELEASE_K` oldest
 //!   segments (the front of the segment table), then end the guard, which
@@ -27,8 +50,12 @@
 //!
 //! Every block gets one byte written, as a real caller would.
 
-use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion, Throughput};
-use forge_alloc::{Allocator, Deallocator, NonZeroLayout, OsPages, SpanHeap, System};
+use criterion::{
+    black_box, criterion_group, criterion_main, BatchSize, Criterion, SamplingMode, Throughput,
+};
+use forge_alloc::{
+    Allocator, Deallocator, NonZeroLayout, OsPages, SpanHeap, SpanHeapConfig, System,
+};
 use std::collections::VecDeque;
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
@@ -241,20 +268,151 @@ fn fill<A: Allocator>(a: &A, ptrs: &mut Vec<NonNull<u8>>) {
     }
 }
 
+/// Give glibc's free memory back to the OS, so the next `System` fill
+/// starts with no resident free memory, as a fresh `SpanHeap` does.
+fn system_release_free() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: a plain libc call with no pointer arguments.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 fn bench_fill(c: &mut Criterion) {
     let mut g = c.benchmark_group("span_heap_fill_512mib");
     g.sample_size(10);
     // One element = one allocate (plus its later deallocate).
     g.throughput(Throughput::Elements(FILL as u64));
     let mut ptrs = Vec::with_capacity(FILL);
-    g.bench_function("span_heap", |b| {
+    g.bench_function("fresh/span_heap", |b| {
         b.iter_batched(
             || SpanHeap::new(OsPages::new()),
             |heap| fill(&heap, &mut ptrs),
             BatchSize::PerIteration,
         )
     });
-    g.bench_function("system", |b| b.iter(|| fill(&System, &mut ptrs)));
+    g.bench_function("fresh/system", |b| {
+        b.iter_batched(
+            system_release_free,
+            |()| fill(&System, &mut ptrs),
+            BatchSize::PerIteration,
+        )
+    });
+    // Retained: each allocator starts from one earlier fill.
+    let heap = SpanHeap::new(OsPages::new());
+    fill(&heap, &mut ptrs);
+    g.bench_function("retained/span_heap_default", |b| {
+        b.iter(|| fill(&heap, &mut ptrs))
+    });
+    drop(heap);
+    let heap = SpanHeap::with_config(
+        OsPages::new(),
+        SpanHeapConfig {
+            keep_committed_spans: usize::MAX,
+            ..SpanHeapConfig::default()
+        },
+    );
+    fill(&heap, &mut ptrs);
+    g.bench_function("retained/span_heap_keep_all", |b| {
+        b.iter(|| fill(&heap, &mut ptrs))
+    });
+    drop(heap);
+    let l = NonZeroLayout::from_size_align(1024, 8).unwrap();
+    let pin_l = NonZeroLayout::from_size_align(16, 8).unwrap();
+    for _ in 0..FILL {
+        ptrs.push(alloc(&System, l));
+    }
+    // Allocated after the fill, so it sits above it and the freed fill
+    // cannot be trimmed from the top of the heap.
+    let pin = alloc(&System, pin_l);
+    for p in ptrs.drain(..) {
+        // SAFETY: allocated above with `l`.
+        unsafe { System.deallocate(p, l) };
+    }
+    g.bench_function("retained/system", |b| b.iter(|| fill(&System, &mut ptrs)));
+    // SAFETY: allocated above with `pin_l`.
+    unsafe { System.deallocate(pin, pin_l) };
+    system_release_free();
+    g.finish();
+}
+
+const FLUSH_BYTES: usize = 1400 << 20;
+
+/// Allocate mixed 16..=1024 B blocks (cycling through `ls`) until their
+/// requested sizes sum to `FLUSH_BYTES`.
+fn flush_fill<A: Allocator>(
+    a: &A,
+    ls: &[NonZeroLayout],
+    out: &mut Vec<(NonNull<u8>, NonZeroLayout)>,
+) {
+    let mut bytes = 0;
+    for &l in ls.iter().cycle() {
+        if bytes >= FLUSH_BYTES {
+            break;
+        }
+        bytes += l.size().get();
+        out.push((alloc(a, l), l));
+    }
+}
+
+fn bench_flush(c: &mut Criterion) {
+    let mut g = c.benchmark_group("span_heap_flush_1400mib");
+    g.sample_size(10);
+    g.sampling_mode(SamplingMode::Flat);
+    g.warm_up_time(Duration::from_millis(1));
+    let mut rng = Rng(0x5851_F42D_4C95_7F2D);
+    let ls = layouts(&mut rng, 1 << 16);
+    let mut live = Vec::with_capacity(3 << 20);
+    let heap = SpanHeap::new(OsPages::new());
+    let mut reported = false;
+    g.bench_function("span_heap", |b| {
+        b.iter_custom(|iters| {
+            let mut total = Duration::ZERO;
+            for _ in 0..iters {
+                flush_fill(&heap, &ls, &mut live);
+                let before = heap.stats();
+                let t = Instant::now();
+                {
+                    let _guard = heap.bulk_free();
+                    for (p, l) in live.drain(..) {
+                        // SAFETY: allocated by `flush_fill` with `l`.
+                        unsafe { heap.deallocate(p, l) };
+                    }
+                }
+                total += t.elapsed();
+                if !reported {
+                    reported = true;
+                    let s = heap.stats();
+                    eprintln!(
+                        "flush 1400 MiB: {} segments, {} decommit calls, {} release calls, \
+                         {} KiB still committed",
+                        before.segments,
+                        s.decommit_calls - before.decommit_calls,
+                        s.release_calls - before.release_calls,
+                        s.committed >> 10,
+                    );
+                }
+            }
+            total
+        })
+    });
+    drop(heap);
+    g.bench_function("system", |b| {
+        b.iter_custom(|iters| {
+            let mut total = Duration::ZERO;
+            for _ in 0..iters {
+                flush_fill(&System, &ls, &mut live);
+                let t = Instant::now();
+                for (p, l) in live.drain(..) {
+                    // SAFETY: allocated by `flush_fill` with `l`.
+                    unsafe { System.deallocate(p, l) };
+                }
+                total += t.elapsed();
+            }
+            total
+        })
+    });
+    system_release_free();
     g.finish();
 }
 
@@ -325,6 +483,7 @@ criterion_group!(
     bench_churn,
     bench_pingpong,
     bench_fill,
+    bench_flush,
     bench_release
 );
 criterion_main!(benches);

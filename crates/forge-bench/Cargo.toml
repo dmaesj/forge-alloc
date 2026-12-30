@@ -30,6 +30,11 @@ forge-alloc = { version = "0.4.0", path = "../forge-alloc" }
 # HTML reports). See .github/workflows/codspeed.yml.
 criterion = { package = "codspeed-criterion-compat", version = "4", features = ["html_reports"] }
 
+# `malloc_trim` in the `span_heap` bench, so `System` fills start with no
+# resident free memory, as a fresh `SpanHeap` does.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dev-dependencies]
+libc = "0.2"
+
 [[bench]]
 name    = "alloc_throughput"
 harness = false
