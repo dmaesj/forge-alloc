@@ -56,7 +56,8 @@ pub(crate) const LARGE_GRAIN: usize = 4096;
 ///
 /// The `next` / `prev` links serve two lists that never overlap: a run
 /// head with a free object sits in its class's non-full list; a free span
-/// sits in the retire FIFO. A cached empty run is on no list.
+/// sits in the retire FIFO. A cached empty run is on no list, or stays the
+/// tail of its class's non-full list (cached in place, design §10 note 30).
 #[repr(C, align(32))]
 pub(crate) struct SpanMeta {
     /// Class index of the run ([`FREE_CLASS`] for a free span).
@@ -77,9 +78,9 @@ pub(crate) struct SpanMeta {
     /// stalled every carve from a fresh run (~16 ns per cycle in the
     /// transient-object case, design §11).
     pub live: u32,
-    /// Objects ever carved (lazy carving; head only). For a cached empty
-    /// run (its `class` is then [`FREE_CLASS`], so a free into it fails
-    /// the free path's class check), the run's class index instead.
+    /// Objects ever carved (lazy carving; head only). A cached empty run
+    /// (its `class` is then [`FREE_CLASS`], so a free into it fails the
+    /// free path's class check) is reset: `bump` and `free_head` are 0.
     pub bump: u32,
     /// 1-based index of the first free object, 0 = none (head only).
     pub free_head: u32,

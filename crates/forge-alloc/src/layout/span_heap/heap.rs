@@ -157,7 +157,9 @@ pub(crate) struct HeapInner<P: PageSource> {
     fifo_tail: Cell<Option<NonNull<SpanMeta>>>,
     fifo_len: Counter,
     /// Per class, the cached empty run (design §4.2): kept whole when its
-    /// last object is freed, reused by the next `new_run` of the class.
+    /// last object is freed, reused by the next `new_run` of the class or,
+    /// if cached in place as the tail of `nonfull[c]`, by the allocation
+    /// that reaches it (see [`revive`](Self::revive)).
     cached: [Cell<Option<NonNull<SpanMeta>>>; NUM_CLASSES],
     /// Per class, when its cached run was cached (`next_cache_age` at that
     /// moment); meaningful only while `cached[c]` is set. The smallest age
@@ -433,8 +435,9 @@ impl<P: PageSource> HeapInner<P> {
             assert_eq!(self.fifo_tail.get(), prev, "FIFO tail");
             assert_eq!(n, queued_total, "FIFO length vs queued bitmaps");
             assert_eq!(n, self.fifo_len.get(), "fifo_len");
-            // Cached runs: one per class at most, on no list, with
-            // distinct ages below `next_cache_age`.
+            // Cached runs: one per class at most, on no list or the tail
+            // of `nonfull[c]` (in place), with distinct ages below
+            // `next_cache_age`.
             let mut spans = 0usize;
             let mut ages = Vec::new();
             for (c, slot) in self.cached.iter().enumerate() {
