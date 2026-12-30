@@ -223,7 +223,7 @@ largest page is 1 MiB, which is a segment class. No large-object cache in v1.
 
 ### 3.5 `grow` / `shrink`
 
-- If the new size maps to the same class, the change is in place (only `requested` changes).
+- If the new size maps to the same class, the change is in place (only `requested` changes), after the free path's checks on the old block and layout (§4.4).
 - If a LARGE object's new size fits in its committed mapping, it is in place.
 - Otherwise allocate, copy `min(old, new)`, free. On allocation failure the
   original stays valid and the call returns `AllocError`.
@@ -360,6 +360,17 @@ A layout that maps to no class is a LARGE layout (§3.4): its free checks the
 LARGE header instead (note 19), and a LARGE layout for a size-class block, or
 one no block can have, panics with the mismatch message too.
 The magic, object-start and live-count checks stay debug-only.
+
+`grow` / `shrink` make the same checks on `(ptr, old)` before any change,
+on every path: an in-place resize within a class runs the free path's
+lookup (class check in every build; re-entry, magic, object start and live
+count in debug builds), an in-place LARGE resize the LARGE header check,
+and a move runs all of the free's checks before it allocates (so none can
+fire once the new block exists). A wrong `old` layout, a block of another
+heap (debug builds) or a double-freed last object therefore panics with
+nothing changed, as it would in a free. The in-place check adds one
+header lookup and a compare to a path that otherwise only updates a
+counter.
 
 ## 5. Counters (R4): plain `Cell<usize>`, exact
 

@@ -39,7 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   heap is found from the segment header); it panics in every build if the
   layout's size class differs from the block's (a LARGE layout for a
   size-class block and the reverse included, or the run is already empty)
-  instead of corrupting the counters. `class_size`, `id` (identity
+  instead of corrupting the counters; `grow` / `shrink` make the same
+  checks on the old block before any change, in place or not.
+  `class_size`, `id` (identity
   only: it follows cross-thread creation order, so it must not feed
   hashing, ordering or replayed state), `owner_id`.
   Segments are advised `PageHint::NoHugePages` by default (measured: under

@@ -455,9 +455,31 @@ impl<P: PageSource> HeapInner<P> {
         }
     }
 
-    /// In-place resize inside one class: only `requested` changes.
+    /// In-place resize of the class-`c` object `ptr` from `old` to `new`
+    /// requested bytes: only `requested` changes. Makes the free path's
+    /// checks first ([`locate`](Self::locate): the class check in every
+    /// build, re-entry, magic, object start and live count in debug
+    /// builds), so a wrong `old` layout, a foreign block or a double-freed
+    /// last object panics before any change, as a free would (design §4.4).
+    ///
+    /// # Safety: `ptr` is a live block of this heap (as for
+    /// [`free`](Self::free)); `old` is its requested size.
     #[inline]
-    pub(crate) fn resize_in_place(&self, old: usize, new: usize) {
+    pub(crate) unsafe fn resize_in_place(
+        &self,
+        ptr: NonNull<u8>,
+        c: usize,
+        old: usize,
+        new: usize,
+    ) {
+        // SAFETY: forwarded (caller). Panics before any change.
+        let heap = unsafe { Self::locate(ptr, c).2 };
+        debug_assert!(
+            ptr::eq(heap, self),
+            "SpanHeap: block resized through another heap"
+        );
+        // First: with a wrong `old` (same class, other size) this is the
+        // change that can overflow, and its debug panic comes before any.
         self.requested.sub(old);
         self.requested.add(new);
     }
@@ -848,7 +870,11 @@ impl<P: PageSource> HeapInner<P> {
         self.check_not_in_source();
         // SAFETY: forwarded (caller); checks panic before any change.
         unsafe {
-            let (seg, _) = Self::large_header(ptr, old, align);
+            let (seg, heap) = Self::large_header(ptr, old, align);
+            debug_assert!(
+                ptr::eq(heap, self),
+                "SpanHeap: block resized through another heap"
+            );
             let (_, len, cls) = self.large_geometry(new, align)?;
             if len != (*seg).large_len {
                 return None;

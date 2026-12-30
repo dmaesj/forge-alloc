@@ -2792,3 +2792,78 @@ fn move_with_a_wrong_size_panics_before_allocating() {
     }
     check_pages(&h, &hp);
 }
+
+/// An in-place resize within a class makes the free path's checks first
+/// (design §4.4): a wrong `old` class, a LARGE block, a double-freed last
+/// object, an interior pointer or a block of another heap (the last two in
+/// debug builds) panic with nothing changed. Before the fix the in-place
+/// path only adjusted `requested`, so each of these silently drifted it.
+#[cfg(feature = "std")]
+#[test]
+fn in_place_resize_checks_the_block_before_any_change() {
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::new(&hp);
+    let (l500, l100, l110) = (lay(500, 8), lay(100, 8), lay(110, 8));
+    let big = lay(2 << 20, 8);
+    let p500 = alloc(&h, l500);
+    let pl = alloc(&h, big);
+    // A run whose only object is freed: cached, recorded `FREE_CLASS`.
+    let freed = alloc(&h, l100);
+    unsafe { h.deallocate(freed, l100) };
+    let mut cases = std::vec![
+        // 100 and 110 share the 112 B class; the block is in the 512 B one.
+        (p500, l100, l110, "does not match"),
+        (p500, l110, l100, "does not match"),
+        // A size-class layout for a LARGE block.
+        (pl, l100, l110, "does not match"),
+        // The last object of its run, already freed.
+        (freed, l100, l110, "double free"),
+    ];
+    #[cfg(debug_assertions)]
+    {
+        let interior = unsafe { NonNull::new_unchecked(p500.as_ptr().add(16)) };
+        cases.push((interior, l500, lay(510, 8), "not an object start"));
+    }
+    for (i, &(p, old, new, want)) in cases.iter().enumerate() {
+        let before = (h.stats(), hp.calls());
+        let r = catch(|| unsafe {
+            if new.size() >= old.size() {
+                Allocator::grow(&h, p, old, new)
+            } else {
+                Allocator::shrink(&h, p, old, new)
+            }
+        });
+        let msg = panic_msg(r.unwrap_err());
+        assert!(msg.contains(want), "case {i}: {msg}");
+        assert_eq!((h.stats(), hp.calls()), before, "case {i}");
+        h.inner.check_invariants(true);
+    }
+    #[cfg(debug_assertions)]
+    {
+        let h2 = SpanHeap::new(&hp);
+        let other = alloc(&h2, l100);
+        let (s1, s2) = (h.stats(), h2.stats());
+        let r = catch(|| unsafe { Allocator::grow(&h, other, l100, l110) });
+        assert!(panic_msg(r.unwrap_err()).contains("another heap"));
+        assert_eq!((h.stats(), h2.stats()), (s1, s2));
+        let pl2 = alloc(&h2, big);
+        let (s1b, s2b) = (h.stats(), h2.stats());
+        let r = catch(|| unsafe { Allocator::grow(&h, pl2, big, lay((2 << 20) + 1, 8)) });
+        assert!(panic_msg(r.unwrap_err()).contains("another heap"));
+        assert_eq!((h.stats(), h2.stats()), (s1b, s2b));
+        unsafe {
+            h2.deallocate(other, l100);
+            h2.deallocate(pl2, big);
+        }
+        assert_eq!(h2.stats().in_use, 0);
+    }
+    // The right layouts still resize in place and free.
+    let g = unsafe { Allocator::grow(&h, p500, l500, lay(510, 8)) }.unwrap();
+    assert_eq!(g.cast::<u8>(), p500);
+    unsafe {
+        h.deallocate(p500, lay(510, 8));
+        h.deallocate(pl, big);
+    }
+    assert_eq!((h.stats().in_use, h.stats().requested), (0, 0));
+    h.inner.check_invariants(true);
+}

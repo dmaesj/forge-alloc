@@ -413,7 +413,9 @@ impl<P: PageSource> SpanHeap<P> {
     /// double free is undefined behaviour like any other). A double free
     /// of a LARGE block is caught only while its reservation is kept
     /// (its release was refused); once released it is undefined behaviour.
-    /// All of these are checked before any counter changes.
+    /// All of these are checked before any counter changes. `grow` /
+    /// `shrink` make the same checks on the old block and layout before any
+    /// change, also when they resize in place.
     /// Debug builds also check the segment header's magic, the object
     /// start and the live count, and panic (before any change) on a size
     /// above the bytes still requested, so most other violations panic in tests
@@ -438,7 +440,9 @@ impl<P: PageSource> SpanHeap<P> {
 
     /// Resize `ptr` from `old` to `new` (same alignment): in place when both
     /// map to the same class, or are LARGE and need the same reservation
-    /// length; else allocate, copy, free.
+    /// length; else allocate, copy, free. Every path makes the free path's
+    /// checks on `(ptr, old)` first, so a wrong `old` layout or a freed or
+    /// foreign block panics before any change (design §4.4).
     ///
     /// # Safety: `ptr` is live from `self` with layout `old`.
     #[inline]
@@ -453,7 +457,9 @@ impl<P: PageSource> SpanHeap<P> {
         let align = new.align().get();
         match (class_index(os, align), class_index(ns, align)) {
             (Some(a), Some(c)) if a == c => {
-                self.inner.resize_in_place(os, ns);
+                // SAFETY: `ptr` is live from this heap (caller); checked
+                // like a free of class `c` before anything changes.
+                unsafe { self.inner.resize_in_place(ptr, c, os, ns) };
                 return Ok(NonNull::slice_from_raw_parts(ptr, CLASS_SIZE[c] as usize));
             }
             (None, None) => {
@@ -602,8 +608,8 @@ unsafe impl<P: PageSource> Deallocator for SpanHeap<P> {
 // of one heap never overlap and an object is handed out at most once until
 // freed; the heap writes an object's bytes only after `deallocate` (the
 // free-list link). `grow` / `shrink` stay in place only within the same
-// class and otherwise allocate before freeing, so on `Err` the original
-// is untouched.
+// class (or a LARGE block's same reservation length) and otherwise
+// allocate before freeing, so on `Err` the original is untouched.
 unsafe impl<P: PageSource> Allocator for SpanHeap<P> {
     #[inline]
     fn allocate(&self, layout: NonZeroLayout) -> Result<NonNull<[u8]>, AllocError> {
