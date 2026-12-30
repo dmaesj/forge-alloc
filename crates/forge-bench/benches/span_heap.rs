@@ -14,7 +14,9 @@
 //!   the class's cached run and reuses it), for 64 B and 64 KiB, on an
 //!   otherwise empty allocator and on one
 //!   pre-filled with `PREFILL` 1 KiB blocks (1 GiB, 256 full segments: the
-//!   run search walks every segment).
+//!   run search walks every segment). `64k_pair` allocates two 64 KiB
+//!   blocks and frees both: the second needs a new run every cycle, so
+//!   it measures the segment search itself.
 //! - `fill`: allocate `FILL` 1 KiB blocks (512 MiB, 128 segments), then
 //!   free them, in two memory states. The first touch of a fresh page
 //!   dominates this workload (about 2 µs per 4 KiB page on WSL2, so about
@@ -233,6 +235,22 @@ fn pingpong<A: Allocator>(a: &A, l: NonZeroLayout) {
     }
 }
 
+/// Allocate two blocks of `l` and free both. For a class with one object
+/// per run (64 KiB), the first takes the class's cached run and the second
+/// needs a new run: `SpanHeap` searches its segments for free spans every
+/// cycle (the retired span of the previous cycle, in the newest segment).
+fn pair<A: Allocator>(a: &A, l: NonZeroLayout) {
+    for _ in 0..PINGPONG / 2 {
+        let p = alloc(a, black_box(l));
+        let q = alloc(a, black_box(l));
+        // SAFETY: allocated just above with `l`.
+        unsafe {
+            a.deallocate(p, l);
+            a.deallocate(q, l);
+        }
+    }
+}
+
 fn bench_pingpong(c: &mut Criterion) {
     let mut g = c.benchmark_group("span_heap_pingpong");
     // One element = one allocate + one deallocate.
@@ -259,6 +277,9 @@ fn bench_pingpong(c: &mut Criterion) {
                 b.iter(|| pingpong(&heap, l))
             });
         }
+        g.bench_function(format!("{tag}/64k_pair/span_heap"), |b| {
+            b.iter(|| pair(&heap, big))
+        });
         for p in held {
             // SAFETY: allocated above with `fill_l`.
             unsafe { heap.deallocate(p, fill_l) };
@@ -270,6 +291,9 @@ fn bench_pingpong(c: &mut Criterion) {
                 b.iter(|| pingpong(&System, l))
             });
         }
+        g.bench_function(format!("{tag}/64k_pair/system"), |b| {
+            b.iter(|| pair(&System, big))
+        });
         for p in held {
             // SAFETY: allocated above with `fill_l`.
             unsafe { System.deallocate(p, fill_l) };

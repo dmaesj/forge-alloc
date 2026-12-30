@@ -1485,15 +1485,10 @@ fn layout_mismatch_and_last_object_double_free_panic_cleanly() {
 /// the class's cached run, cached in place as the list's tail. Returns
 /// (heap state built over `hp`, A's objects with the freed one's index,
 /// `b0`).
-fn two_runs_tail_cached<'a>(
-    hp: &'a HeapPages,
+fn two_runs_tail_cached(
+    hp: &HeapPages,
     config: SpanHeapConfig,
-) -> (
-    SpanHeap<&'a HeapPages>,
-    Vec<NonNull<u8>>,
-    usize,
-    NonNull<u8>,
-) {
+) -> (SpanHeap<&HeapPages>, Vec<NonNull<u8>>, usize, NonNull<u8>) {
     let l = lay(64, 8);
     let h = SpanHeap::with_config(hp, config);
     let cap = CAPACITY[class_index(64, 8).unwrap()] as usize;
@@ -3390,4 +3385,92 @@ fn keep_budget_holds_after_every_op_despite_refusals() {
             }
         }
     }
+}
+
+/// The run search index (design §4.1, note 32) picks the segment the
+/// linear creation-order scan picked, at every `new_run`: test builds
+/// compare the two inside `new_run`, and `check_invariants` recomputes the
+/// index from the table. The sequence grows past 64 and 128 segments (so
+/// the summary level and multi-word shifts are used), then releases
+/// segments at the front, in the middle, at word boundaries and at random
+/// while it keeps allocating and freeing runs of 1, 2 and 16 spans.
+/// Under Miri it stays just past 64 segments.
+#[test]
+fn segment_search_index_matches_linear_scan() {
+    let (target, steps) = if cfg!(miri) { (66, 300) } else { (140, 6000) };
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::with_config(&hp, cfg(8, 0, 4));
+    let sizes = [1 << 20, 1 << 20, K64, 2 * K64, 40 << 10, 3000, 64];
+    let mut live: Vec<(NonNull<u8>, NonZeroLayout)> = Vec::new();
+    let mut x = 0x5851_F42D_4C95_7F2Du64;
+    let mut rnd = |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % n as u64) as usize
+    };
+    let base = |p: NonNull<u8>| p.as_ptr() as usize & !(SEG - 1);
+    // Free every live block of the segment holding `live[i]`.
+    let empty_segment = |live: &mut Vec<(NonNull<u8>, NonZeroLayout)>, i: usize| {
+        let b = base(live[i].0);
+        live.retain(|&(p, l)| {
+            let keep = base(p) != b;
+            if !keep {
+                unsafe { h.deallocate(p, l) };
+            }
+            keep
+        });
+    };
+    while h.stats().segments < target {
+        let l = lay(
+            if rnd(8) == 0 {
+                sizes[rnd(sizes.len())]
+            } else {
+                1 << 20
+            },
+            8,
+        );
+        live.push((alloc(&h, l), l));
+    }
+    h.inner.check_invariants(true);
+    // Releases at the front, at and around word boundaries, in the middle.
+    let mut order: Vec<usize> = live.iter().map(|&(p, _)| base(p)).collect();
+    order.dedup();
+    for pick in [0, 63, 64, 1, order.len() / 2] {
+        if let Some(&b) = order.get(pick) {
+            if let Some(i) = live.iter().position(|&(p, _)| base(p) == b) {
+                empty_segment(&mut live, i);
+            }
+        }
+    }
+    h.inner.check_invariants(true);
+    let built = h.inner.runs_built();
+    for step in 0..steps {
+        match rnd(20) {
+            0..=8 => {
+                let l = lay(sizes[rnd(sizes.len())], 8);
+                live.push((alloc(&h, l), l));
+            }
+            9..=16 if !live.is_empty() => {
+                let (p, l) = live.swap_remove(rnd(live.len()));
+                unsafe { h.deallocate(p, l) };
+            }
+            17 | 18 if !live.is_empty() => {
+                let i = rnd(live.len());
+                empty_segment(&mut live, i);
+            }
+            19 => h.trim(),
+            _ => {}
+        }
+        if step % 50 == 0 {
+            h.inner.check_invariants(true);
+        }
+    }
+    assert!(h.inner.runs_built() > built + steps / 10);
+    for (p, l) in live {
+        unsafe { h.deallocate(p, l) };
+    }
+    h.trim();
+    h.inner.check_invariants(true);
+    assert_eq!(h.stats().segments, 0);
 }

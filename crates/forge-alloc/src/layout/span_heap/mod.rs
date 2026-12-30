@@ -26,6 +26,7 @@
 //!   header.
 
 mod class;
+mod fit;
 mod heap;
 mod segment;
 #[cfg(test)]

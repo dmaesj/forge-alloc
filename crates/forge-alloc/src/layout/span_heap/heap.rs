@@ -13,6 +13,7 @@ use core::ptr::{self, NonNull};
 use forge_alloc_core::{AllocError, PageHint, PageSource};
 
 use super::class::{class_index, object_index, CAPACITY, CLASS_SIZE, NUM_CLASSES, RUN_SPANS};
+use super::fit::{self, FitIndex};
 use super::segment::{
     first_fit, meta, range_mask, run_base, seg_of, span_base, SegmentHeader, SpanMeta, DATA_MASK,
     FREE_CLASS, LARGE_CLASS, LARGE_GRAIN, MAGIC_LARGE, MAGIC_SEGMENT, SEG, SPAN, SPANS, SPAN_SHIFT,
@@ -38,17 +39,26 @@ impl Counter {
     }
 }
 
+/// Up to this many segments `new_run` scans the segment table; above it,
+/// it refreshes and reads the search index (design §4.1, note 32). Both
+/// pick the same segment; the threshold only chooses the cheaper way. A
+/// scan costs about ten instructions per segment, the refresh plus the
+/// two-level lookup about 160 more than a one-segment scan (callgrind,
+/// 64 KiB run cycle), so they break even near 16 segments (64 MiB).
+const LINEAR_SCAN_MAX: usize = 16;
+
 /// A segment-table entry: the segment, its creation sequence number (the
 /// table's sort key, equal to the header's `seq`) and a copy of its
 /// `free_spans` / `committed_free` bitmaps (kept equal to the header's by
-/// [`HeapInner::sync`]), so the run search scans one dense array instead
-/// of loading headers 4 MiB apart.
+/// [`HeapInner::sync`]), and the run lengths the search index holds for
+/// it: `fit::lens(free, cfree)` unless the entry is dirty in the index.
 #[derive(Clone, Copy)]
 struct SegEntry {
     seg: NonNull<SegmentHeader>,
     seq: u64,
     free: u64,
     cfree: u64,
+    lens: fit::Lens,
 }
 
 /// The free path's class check failed: `found` is the class recorded for
@@ -136,6 +146,10 @@ pub(crate) struct HeapInner<P: PageSource> {
     /// only through short borrows that never span a `PageSource` call or
     /// another borrow.
     segs: UnsafeCell<Vec<SegEntry>>,
+    /// The run search index over `segs` (design §4.1, note 32): which
+    /// table entries have `k` contiguous free / committed free spans.
+    /// Accessed like `segs`, through short borrows.
+    fits: UnsafeCell<FitIndex>,
     /// The `seq` the next segment gets.
     next_seq: Cell<u64>,
     /// Retire FIFO (design §4.2): free committed spans, oldest first.
@@ -229,6 +243,7 @@ impl<P: PageSource> HeapInner<P> {
             cfg,
             id,
             segs: UnsafeCell::new(Vec::new()),
+            fits: UnsafeCell::new(FitIndex::default()),
             next_seq: Cell::new(0),
             fifo_head: Cell::new(None),
             fifo_tail: Cell::new(None),
@@ -386,6 +401,17 @@ impl<P: PageSource> HeapInner<P> {
                 "reserved counter"
             );
             assert_eq!(self.segments.get(), self.table().len(), "segments");
+            assert!(
+                self.table()
+                    .iter()
+                    .enumerate()
+                    .all(|(i, e)| self.fits().is_dirty(i) || e.lens == fit::lens(e.free, e.cfree)),
+                "table run lengths (non-dirty entries)"
+            );
+            assert!(
+                self.fits().matches(self.table().iter().map(|e| e.lens)),
+                "run search index vs table run lengths"
+            );
             assert!(self.in_use.get() >= large_live, "in_use below LARGE");
             assert_eq!(empty, self.empty_segments.get(), "empty_segments");
             // FIFO: links, membership = queued bitmaps, length.
@@ -1179,22 +1205,47 @@ impl<P: PageSource> HeapInner<P> {
             return Err(AllocError);
         }
         let k = RUN_SPANS[c] as usize;
-        // One scan in creation order finds both (1) the first segment with
-        // `k` committed free spans and (2) the first with `k` free spans;
-        // (2) is used only if there is no (1), exactly as two passes would.
-        let (mut committed, mut free) = (None, None);
+        // (1) the first segment, in creation order, with `k` committed free
+        // spans, else (2) the first with `k` free spans. Up to
+        // `LINEAR_SCAN_MAX` segments a scan of the table finds them; above
+        // that, the lowest set bits of the search index (design §4.1, note
+        // 32), which are the entries the scan would pick. Test builds always
+        // take both and compare them.
         // SAFETY: the table holds live segments only.
         unsafe { self.debug_check_table() };
-        // SAFETY: a short borrow of the table; nothing else borrows it here.
-        for e in unsafe { self.table() }.iter() {
-            if let Some(j) = first_fit(e.free & e.cfree, k) {
-                committed = Some((e.seg.as_ptr(), j));
-                break;
-            }
-            if free.is_none() {
-                free = first_fit(e.free, k).map(|j| (e.seg.as_ptr(), j));
-            }
-        }
+        // SAFETY: short borrows of the index and the table; nothing else
+        // borrows them here.
+        let (committed, free) = unsafe {
+            let (ci, fi) = if !cfg!(test) && self.table().len() <= LINEAR_SCAN_MAX {
+                self.linear_scan(k)
+            } else {
+                self.refresh_fits();
+                let f = self.fits();
+                let ci = f.first(fit::COMMITTED, k);
+                let fi = if ci.is_none() {
+                    f.first(fit::FREE, k)
+                } else {
+                    None
+                };
+                #[cfg(test)]
+                assert_eq!(
+                    (ci, fi),
+                    self.linear_scan(k),
+                    "SpanHeap: run search index differs from the linear scan (k {k})"
+                );
+                (ci, fi)
+            };
+            let t = self.table();
+            let pick = |i: Option<usize>, mask: fn(&SegEntry) -> u64| {
+                i.map(|i| {
+                    let e = &t[i];
+                    let j = first_fit(mask(e), k)
+                        .expect("SpanHeap: run search picked a segment without the run");
+                    (e.seg.as_ptr(), j)
+                })
+            };
+            (pick(ci, |e| e.free & e.cfree), pick(fi, |e| e.free))
+        };
         // SAFETY: the table holds live segments only.
         unsafe {
             // 1. Already committed free spans: no syscall.
@@ -1227,19 +1278,84 @@ impl<P: PageSource> HeapInner<P> {
         unsafe { &mut *self.segs.get() }
     }
 
-    /// Copy `seg`'s span bitmaps into its segment-table entry. Called after
-    /// every change to `free_spans` / `committed_free`.
+    /// The run search index.
+    ///
+    /// # Safety: as for [`table`](Self::table).
+    #[allow(clippy::mut_from_ref)]
+    #[inline]
+    unsafe fn fits(&self) -> &mut FitIndex {
+        // SAFETY: exclusive by the caller's contract; `HeapInner` is not
+        // `Sync`.
+        unsafe { &mut *self.fits.get() }
+    }
+
+    /// Bring the search index up to date: recompute the run lengths of
+    /// every entry `sync` marked dirty and flip the bits that changed.
+    /// O(segments / 64) plus the dirty entries; entries changed several
+    /// times since the last search (the take and the retire of a run, or a
+    /// decommit pass) are recomputed once.
+    ///
+    /// # Safety: as for [`table`](Self::table) and [`fits`](Self::fits).
+    #[inline]
+    unsafe fn refresh_fits(&self) {
+        // SAFETY: short borrows of the index and the table (caller); they
+        // are distinct cells.
+        unsafe {
+            let f = self.fits();
+            let t = self.table();
+            for w in 0..f.dirty_words() {
+                let mut d = f.take_dirty(w);
+                while d != 0 {
+                    let i = w * 64 + d.trailing_zeros() as usize;
+                    d &= d - 1;
+                    let e = &mut t[i];
+                    let new = fit::lens(e.free, e.cfree);
+                    if new != e.lens {
+                        f.update(i, e.lens, new);
+                        e.lens = new;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The run search as a scan of the table in creation order (design
+    /// §4.1): the index of the first entry with `k` committed free spans,
+    /// else of the first with `k` free spans. Used up to `LINEAR_SCAN_MAX`
+    /// segments, and in test builds as the reference for the index.
+    ///
+    /// # Safety: as for [`table`](Self::table).
+    unsafe fn linear_scan(&self, k: usize) -> (Option<usize>, Option<usize>) {
+        let (mut committed, mut free) = (None, None);
+        // SAFETY: a short borrow of the table (caller).
+        for (i, e) in unsafe { self.table() }.iter().enumerate() {
+            if first_fit(e.free & e.cfree, k).is_some() {
+                committed = Some(i);
+                break;
+            }
+            if free.is_none() && first_fit(e.free, k).is_some() {
+                free = Some(i);
+            }
+        }
+        (committed, if committed.is_none() { free } else { None })
+    }
+
+    /// Copy `seg`'s span bitmaps into its segment-table entry and mark the
+    /// entry dirty in the search index. Called after every change to
+    /// `free_spans` / `committed_free`.
     ///
     /// # Safety: `seg` is live and in the table.
     #[inline]
     unsafe fn sync(&self, seg: *mut SegmentHeader) {
-        // SAFETY: `seg` is live and in the table (caller); a short borrow
-        // of the table.
+        // SAFETY: `seg` is live and in the table (caller); short borrows
+        // of the table and the index.
         unsafe {
             let i = self.seg_index(seg);
             let e = &mut self.table()[i];
             e.free = (*seg).free_spans;
             e.cfree = (*seg).committed_free;
+            // The search refreshes the entry's run lengths (`refresh_fits`).
+            self.fits().mark(i);
         }
     }
 
@@ -1282,11 +1398,16 @@ impl<P: PageSource> HeapInner<P> {
                     (*seg).seq == e.seq
                         && (i == 0 || t[i - 1].seq < e.seq)
                         && e.free == (*seg).free_spans
-                        && e.cfree == (*seg).committed_free,
+                        && e.cfree == (*seg).committed_free
+                        && (self.fits().is_dirty(i) || e.lens == fit::lens(e.free, e.cfree)),
                     "SpanHeap: segment table out of sync (index {i}, seq {})",
                     e.seq
                 );
             }
+            assert!(
+                self.fits().matches(t.iter().map(|e| e.lens)),
+                "SpanHeap: run search index out of sync with the segment table"
+            );
         }
     }
 
@@ -1414,6 +1535,12 @@ impl<P: PageSource> HeapInner<P> {
         unsafe { self.table() }
             .try_reserve(1)
             .map_err(|_| AllocError)?;
+        // SAFETY: a short borrow of the table.
+        let n = unsafe { self.table() }.len();
+        // SAFETY: a short borrow of the index.
+        unsafe { self.fits() }
+            .try_reserve(n + 1)
+            .map_err(|_| AllocError)?;
         let base = self.src().reserve(SEG, SEG)?;
         debug_assert_eq!(base.as_ptr().addr() % SEG, 0);
         let seg = base.as_ptr().cast::<SegmentHeader>();
@@ -1485,7 +1612,11 @@ impl<P: PageSource> HeapInner<P> {
                 seq,
                 free: DATA_MASK,
                 cfree: 0,
+                lens: fit::lens(DATA_MASK, 0),
             });
+            // Capacity reserved above: this does not allocate either.
+            let n = self.table().len();
+            self.fits().push(n - 1, fit::lens(DATA_MASK, 0));
         }
         self.segments.add(1);
         self.reserved.add(SEG);
@@ -1877,7 +2008,10 @@ impl<P: PageSource> HeapInner<P> {
             // Keep creation order: the later entries shift down one (a
             // contiguous move); their `seq`, and so every header, is
             // unchanged.
+            let n = self.table().len();
             self.table().remove(i);
+            // The index shifts the same way: O(segments / 64) word moves.
+            self.fits().remove(i, n);
         }
         self.release_calls.add(1);
         self.segments.sub(1);
