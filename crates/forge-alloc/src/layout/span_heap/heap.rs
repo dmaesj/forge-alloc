@@ -14,7 +14,7 @@ use forge_alloc_core::{AllocError, PageHint, PageSource};
 use super::class::{object_index, CAPACITY, CLASS_SIZE, NUM_CLASSES, RUN_SPANS};
 use super::segment::{
     first_fit, meta, range_mask, run_base, seg_of, span_base, SegmentHeader, SpanMeta, DATA_MASK,
-    FLAG_FIFO, FREE_CLASS, MAGIC_SEGMENT, SEG, SPAN, SPANS, SPAN_SHIFT,
+    FLAG_CACHED, FREE_CLASS, MAGIC_SEGMENT, SEG, SPAN, SPANS, SPAN_SHIFT,
 };
 use super::{SpanHeapConfig, SpanHeapStats};
 
@@ -110,6 +110,18 @@ pub(crate) struct HeapInner<P: PageSource> {
     fifo_head: Cell<Option<NonNull<SpanMeta>>>,
     fifo_tail: Cell<Option<NonNull<SpanMeta>>>,
     fifo_len: Counter,
+    /// Per class, the cached empty run (design §4.2): kept whole when its
+    /// last object is freed, reused by the next `new_run` of the class.
+    cached: [Cell<Option<NonNull<SpanMeta>>>; NUM_CLASSES],
+    /// Every cached run, oldest first (eviction order), linked through the
+    /// run heads' `next` / `prev`.
+    cache_head: Cell<Option<NonNull<SpanMeta>>>,
+    cache_tail: Cell<Option<NonNull<SpanMeta>>>,
+    /// Spans held by cached runs (they count toward `keep_committed_spans`).
+    cached_spans: Counter,
+    /// Runs built by `take_run` (a cache hit builds none). Test diagnostics.
+    #[cfg(test)]
+    runs_built: Counter,
     /// Segments with every data span free and decommitted.
     empty_segments: Counter,
     committed: Counter,
@@ -141,6 +153,12 @@ impl<P: PageSource> HeapInner<P> {
             fifo_head: Cell::new(None),
             fifo_tail: Cell::new(None),
             fifo_len: Counter::default(),
+            cached: [const { Cell::new(None) }; NUM_CLASSES],
+            cache_head: Cell::new(None),
+            cache_tail: Cell::new(None),
+            cached_spans: Counter::default(),
+            #[cfg(test)]
+            runs_built: Counter::default(),
             empty_segments: Counter::default(),
             committed: Counter::default(),
             reserved: Counter::default(),
@@ -194,6 +212,18 @@ impl<P: PageSource> HeapInner<P> {
             release_calls: self.release_calls.get(),
             os_failures: self.os_failures.get(),
         }
+    }
+
+    /// Runs built so far (cache hits excluded).
+    #[cfg(test)]
+    pub(crate) fn runs_built(&self) -> usize {
+        self.runs_built.get()
+    }
+
+    /// Spans held by cached empty runs.
+    #[cfg(test)]
+    pub(crate) fn cached_spans(&self) -> usize {
+        self.cached_spans.get()
     }
 
     /// In-place resize inside one class: only `requested` changes.
@@ -381,12 +411,15 @@ impl<P: PageSource> HeapInner<P> {
 
     /// Append a free committed span to the retire FIFO.
     ///
-    /// # Safety: `s` is a free span not in the FIFO.
+    /// # Safety: `s` is a free committed span of a live segment, not in
+    /// the FIFO.
     unsafe fn fifo_push(&self, s: *mut SpanMeta) {
         // SAFETY: live span metadata (caller, list invariant).
         unsafe {
-            debug_assert!((*s).flags & FLAG_FIFO == 0);
-            (*s).flags |= FLAG_FIFO;
+            let (seg, bit) = (seg_of(s), 1u64 << (*s).idx);
+            debug_assert!((*seg).queued & bit == 0);
+            debug_assert!((*seg).committed_free & bit != 0);
+            (*seg).queued |= bit;
             (*s).next = None;
             (*s).prev = self.fifo_tail.get();
             match self.fifo_tail.get() {
@@ -402,7 +435,8 @@ impl<P: PageSource> HeapInner<P> {
     unsafe fn fifo_unlink(&self, s: *mut SpanMeta) {
         // SAFETY: as in `fifo_push`.
         unsafe {
-            debug_assert!((*s).flags & FLAG_FIFO != 0);
+            let (seg, bit) = (seg_of(s), 1u64 << (*s).idx);
+            debug_assert!((*seg).queued & bit != 0);
             let (next, prev) = ((*s).next, (*s).prev);
             match prev {
                 Some(p) => (*p.as_ptr()).next = next,
@@ -414,9 +448,61 @@ impl<P: PageSource> HeapInner<P> {
             }
             (*s).next = None;
             (*s).prev = None;
-            (*s).flags &= !FLAG_FIFO;
+            (*seg).queued &= !bit;
         }
         self.fifo_len.sub(1);
+    }
+
+    /// Make the empty run headed by `m` (class `c`) its class's cached
+    /// run, the youngest in the cache list.
+    ///
+    /// # Safety: `m` heads a live run of class `c` with `live == 0`, on no
+    /// list, and class `c` has no cached run.
+    unsafe fn cache_push(&self, m: *mut SpanMeta, c: usize) {
+        // SAFETY: live span metadata (caller, list invariant).
+        unsafe {
+            debug_assert!(self.cached[c].get().is_none() && (*m).live == 0);
+            (*m).class = FREE_CLASS;
+            (*m).bump = c as u16;
+            (*m).flags |= FLAG_CACHED;
+            (*m).next = None;
+            (*m).prev = self.cache_tail.get();
+            match self.cache_tail.get() {
+                Some(t) => (*t.as_ptr()).next = NonNull::new(m),
+                None => self.cache_head.set(NonNull::new(m)),
+            }
+            self.cache_tail.set(NonNull::new(m));
+            self.cached[c].set(NonNull::new(m));
+            self.cached_spans.add((*m).run_spans as usize);
+        }
+    }
+
+    /// Take the cached run `m` off the cache; returns its class. The run
+    /// still records `FREE_CLASS`: the caller either revives or frees it.
+    ///
+    /// # Safety: `m` is a cached run.
+    unsafe fn cache_unlink(&self, m: *mut SpanMeta) -> usize {
+        // SAFETY: as in `cache_push`.
+        unsafe {
+            debug_assert!((*m).flags & FLAG_CACHED != 0);
+            let c = (*m).bump as usize;
+            debug_assert_eq!(self.cached[c].get(), NonNull::new(m));
+            let (next, prev) = ((*m).next, (*m).prev);
+            match prev {
+                Some(p) => (*p.as_ptr()).next = next,
+                None => self.cache_head.set(next),
+            }
+            match next {
+                Some(n) => (*n.as_ptr()).prev = prev,
+                None => self.cache_tail.set(prev),
+            }
+            (*m).next = None;
+            (*m).prev = None;
+            (*m).flags &= !FLAG_CACHED;
+            self.cached[c].set(None);
+            self.cached_spans.sub((*m).run_spans as usize);
+            c
+        }
     }
 
     // ------------------------------------------------------------------
@@ -428,6 +514,19 @@ impl<P: PageSource> HeapInner<P> {
     #[cold]
     #[inline(never)]
     fn new_run(&self, c: usize) -> Result<NonNull<SpanMeta>, AllocError> {
+        // 0. The class's cached empty run: no search, no syscall.
+        if let Some(m) = self.cached[c].get() {
+            let m = m.as_ptr();
+            // SAFETY: a cached run heads a live, empty run of class `c`.
+            unsafe {
+                self.cache_unlink(m);
+                (*m).class = c as u8;
+                (*m).bump = 0;
+                (*m).free_head = 0;
+                self.push_nonfull(c, m);
+                return Ok(NonNull::new_unchecked(m));
+            }
+        }
         if self.hdr_bytes == 0 {
             return Err(AllocError);
         }
@@ -604,15 +703,20 @@ impl<P: PageSource> HeapInner<P> {
     ) -> NonNull<SpanMeta> {
         // SAFETY: `seg` is live and `j + k <= SPANS` (first-fit result).
         unsafe {
+            let mask = range_mask(j, k);
+            let mut q = (*seg).queued & mask;
+            while q != 0 {
+                let i = q.trailing_zeros() as usize;
+                q &= q - 1;
+                self.fifo_unlink(meta(seg, i));
+            }
             for i in j..j + k {
                 let s = meta(seg, i);
-                if (*s).flags & FLAG_FIFO != 0 {
-                    self.fifo_unlink(s);
-                }
                 (*s).class = c as u8;
                 (*s).head_offset = (i - j) as u8;
             }
-            let mask = range_mask(j, k);
+            #[cfg(test)]
+            self.runs_built.add(1);
             (*seg).free_spans &= !mask;
             (*seg).committed_free &= !mask;
             self.sync(seg);
@@ -679,6 +783,7 @@ impl<P: PageSource> HeapInner<P> {
                 slot: slot as u32,
                 free_spans: DATA_MASK,
                 committed_free: 0,
+                queued: 0,
                 span: [const {
                     SpanMeta {
                         class: FREE_CLASS,
@@ -721,7 +826,9 @@ impl<P: PageSource> HeapInner<P> {
     // Retire and release (design §4.2)
     // ------------------------------------------------------------------
 
-    /// The run headed by `m` (class `c`) just lost its last object.
+    /// The run headed by `m` (class `c`) just lost its last object. If the
+    /// class has no cached run, `m` becomes it; otherwise its spans are
+    /// freed and queued in the retire FIFO. Then the keep budget applies.
     ///
     /// # Safety: `m` heads a live run with `live == 0`; `was_full` says
     /// whether it was full before the last free (then it is not on
@@ -734,80 +841,182 @@ impl<P: PageSource> HeapInner<P> {
             if !was_full {
                 self.unlink_nonfull(c, m);
             }
+            if self.cached[c].get().is_none() {
+                self.cache_push(m, c);
+            } else {
+                let (seg, h, k) = self.free_run_spans(m);
+                for i in h..h + k {
+                    self.fifo_push(meta(seg, i));
+                }
+                self.sync(seg);
+            }
+        }
+        self.enforce_keep();
+    }
+
+    /// Return the spans of the empty run headed by `m` (on no list) to the
+    /// segment as free and committed, not yet queued. If that leaves the
+    /// segment unused, queue its other committed free spans (prefetched, or
+    /// left by a refused decommit), so the keep budget can return them and
+    /// the segment can be released. The caller queues or decommits the
+    /// run's own spans and then calls `sync`.
+    ///
+    /// # Safety: `m` heads a live run with `live == 0`, on no list.
+    unsafe fn free_run_spans(&self, m: *mut SpanMeta) -> (*mut SegmentHeader, usize, usize) {
+        // SAFETY: `m` is live span metadata of a live segment (caller).
+        unsafe {
             let seg = seg_of(m);
             let (h, k) = ((*m).idx as usize, (*m).run_spans as usize);
             for i in h..h + k {
                 let s = meta(seg, i);
                 (*s).class = FREE_CLASS;
                 (*s).head_offset = 0;
-                self.fifo_push(s);
             }
             let mask = range_mask(h, k);
             (*seg).free_spans |= mask;
-            (*seg).committed_free |= mask;
             if (*seg).free_spans == DATA_MASK {
-                // The segment is now unused: queue its prefetched spans
-                // too, so the keep budget can return them and the segment
-                // can be released.
-                let mut pre = (*seg).committed_free;
+                let mut pre = (*seg).committed_free & !(*seg).queued;
                 while pre != 0 {
                     let i = pre.trailing_zeros() as usize;
                     pre &= pre - 1;
-                    let s = meta(seg, i);
-                    if (*s).flags & FLAG_FIFO == 0 {
-                        self.fifo_push(s);
-                    }
+                    self.fifo_push(meta(seg, i));
                 }
             }
-            self.sync(seg);
+            (*seg).committed_free |= mask;
+            (seg, h, k)
         }
-        self.enforce_keep();
     }
 
-    /// Decommit the oldest retired spans while more than
-    /// `keep_committed_spans` are queued. Each decommit takes the oldest
-    /// queued span and extends it over queued neighbours in the same
-    /// segment (right, then left) as far as the excess allows: one syscall
-    /// per contiguous range.
+    /// Committed free spans the keep budget governs: queued in the FIFO or
+    /// held by cached runs.
+    #[inline]
+    fn held(&self) -> usize {
+        self.fifo_len.get() + self.cached_spans.get()
+    }
+
+    /// The keep budget (design §4.2). Once more than `keep_committed_spans`
+    /// spans are held, decommit down to `keep_committed_spans / 2`:
+    ///
+    /// 1. cached runs first, oldest cached first: each is freed and its
+    ///    lowest spans, as many as are still over the target, decommitted
+    ///    in one call (the rest are queued); once the last cached run goes
+    ///    whole, that call extends over adjacent queued spans (see
+    ///    [`evict`](Self::evict));
+    /// 2. then queued spans: take the segment of the oldest queued span and
+    ///    decommit its queued spans in address order, one call per
+    ///    contiguous range, until the target is reached or the segment has
+    ///    none left; repeat with the next oldest.
+    ///
+    /// Stopping at half the budget makes one pass return many spans, so
+    /// adjacent ones share a call instead of each retire paying its own.
     fn enforce_keep(&self) {
         let keep = self.cfg.keep_committed_spans;
-        while self.fifo_len.get() > keep {
-            let mut excess = self.fifo_len.get() - keep;
-            let Some(first) = self.fifo_head.get() else {
-                break;
-            };
-            // SAFETY: FIFO members are free spans of live segments.
+        if self.held() <= keep {
+            return;
+        }
+        let target = keep / 2;
+        while self.held() > target {
+            // SAFETY: cached runs and FIFO members belong to live segments.
             unsafe {
-                let first = first.as_ptr();
-                let seg = seg_of(first);
-                let i = (*first).idx as usize;
-                self.fifo_unlink(first);
-                excess -= 1;
-                let (mut lo, mut hi) = (i, i + 1);
-                while excess > 0 && hi < SPANS && (*meta(seg, hi)).flags & FLAG_FIFO != 0 {
-                    self.fifo_unlink(meta(seg, hi));
-                    hi += 1;
-                    excess -= 1;
+                if let Some(m) = self.cache_head.get() {
+                    self.evict(m.as_ptr(), target);
+                } else if let Some(s) = self.fifo_head.get() {
+                    self.decommit_queued(seg_of(s.as_ptr()), self.held() - target);
+                } else {
+                    break;
                 }
-                while excess > 0 && lo > 1 && (*meta(seg, lo - 1)).flags & FLAG_FIFO != 0 {
+            }
+        }
+    }
+
+    /// Evict the cached run `m` while more than `target` spans are held:
+    /// free its spans and decommit the lowest of them, as many as are over
+    /// the target, in one call; queue the rest. If the whole run goes and
+    /// no other cached run is left, the same call also covers queued spans
+    /// adjacent to the run (lower addresses first, then higher), while the
+    /// heap is still over the target.
+    ///
+    /// # Safety: `m` is a cached run and more than `target` spans are held.
+    unsafe fn evict(&self, m: *mut SpanMeta, target: usize) {
+        // SAFETY: `m` heads a live, empty, cached run (caller); the spans
+        // around it are spans of the same live segment.
+        unsafe {
+            self.cache_unlink(m);
+            // May queue the segment's prefetched spans.
+            let (seg, h, k) = self.free_run_spans(m);
+            // The run's own spans are neither cached nor queued now.
+            let mut need = self.held() + k - target;
+            let take = need.min(k);
+            need -= take;
+            let (mut lo, mut hi) = (h, h + take);
+            if take == k && self.cache_head.get().is_none() {
+                while need > 0 && lo > 1 && (*seg).queued & (1 << (lo - 1)) != 0 {
                     lo -= 1;
                     self.fifo_unlink(meta(seg, lo));
-                    excess -= 1;
+                    need -= 1;
                 }
-                let n = hi - lo;
-                let base = NonNull::new_unchecked(span_base(seg, lo));
-                if self.src().decommit(base, n * SPAN) {
-                    self.decommit_calls.add(1);
-                    self.committed.sub(n * SPAN);
-                    (*seg).committed_free &= !range_mask(lo, n);
-                    self.sync(seg);
-                    self.maybe_release(seg);
-                } else {
-                    // Still committed: the spans stay committed-free (as if
-                    // prefetched) and count toward `committed`.
-                    self.os_failures.add(1);
-                    os_refused("decommit");
+                while need > 0 && hi < SPANS && (*seg).queued & (1 << hi) != 0 {
+                    self.fifo_unlink(meta(seg, hi));
+                    hi += 1;
+                    need -= 1;
                 }
+            }
+            for i in h + take..h + k {
+                self.fifo_push(meta(seg, i));
+            }
+            self.sync(seg);
+            // Last: a refusal panics in debug builds, with the heap
+            // consistent.
+            self.decommit_range(seg, lo, hi - lo);
+            self.maybe_release(seg);
+        }
+    }
+
+    /// Decommit up to `need` queued spans of `seg`, lowest address first,
+    /// one call per contiguous range.
+    ///
+    /// # Safety: `seg` is live and has a queued span; `need >= 1`.
+    unsafe fn decommit_queued(&self, seg: *mut SegmentHeader, mut need: usize) {
+        // SAFETY: `seg` is live (caller); queued spans are its free,
+        // committed spans.
+        unsafe {
+            let mut q = (*seg).queued;
+            debug_assert!(q != 0);
+            while need > 0 && q != 0 {
+                let lo = q.trailing_zeros() as usize;
+                let len = (q >> lo).trailing_ones() as usize;
+                let n = len.min(need);
+                for i in lo..lo + n {
+                    self.fifo_unlink(meta(seg, i));
+                }
+                q &= !range_mask(lo, len);
+                need -= n;
+                self.decommit_range(seg, lo, n);
+            }
+            self.maybe_release(seg);
+        }
+    }
+
+    /// Decommit spans `lo .. lo + n` of `seg` (free, committed, not
+    /// queued) in one call. If the source refuses, they stay committed-free
+    /// (like prefetched spans: reusable without a commit) and count toward
+    /// `committed`.
+    ///
+    /// # Safety: `seg` is live; the spans are free, committed and not
+    /// queued; `n >= 1`.
+    unsafe fn decommit_range(&self, seg: *mut SegmentHeader, lo: usize, n: usize) {
+        // SAFETY: the range lies in the live reservation (caller), and
+        // `SPAN` is a multiple of the page size.
+        unsafe {
+            let base = NonNull::new_unchecked(span_base(seg, lo));
+            if self.src().decommit(base, n * SPAN) {
+                self.decommit_calls.add(1);
+                self.committed.sub(n * SPAN);
+                (*seg).committed_free &= !range_mask(lo, n);
+                self.sync(seg);
+            } else {
+                self.os_failures.add(1);
+                os_refused("decommit");
             }
         }
     }

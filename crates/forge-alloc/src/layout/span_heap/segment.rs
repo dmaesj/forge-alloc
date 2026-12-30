@@ -33,18 +33,19 @@ pub(crate) const MAGIC_SEGMENT: u32 = 0x5350_4E31; // "SPN1"
 /// `SpanMeta::class` of a span that is not part of a run.
 pub(crate) const FREE_CLASS: u8 = 0xFF;
 
-/// `SpanMeta::flags`: the span is free, committed, and queued in the
-/// heap's retire FIFO (design §4.2). A free committed span *without* this
-/// flag was committed ahead of need (design §4.1, "prefetched").
-pub(crate) const FLAG_FIFO: u16 = 1;
+/// `SpanMeta::flags` of a run head: the run is empty and is its class's
+/// cached run (design §4.2). While cached, the head's `class` is
+/// [`FREE_CLASS`] (so a free into it fails the free path's class check)
+/// and its `bump` holds the class index.
+pub(crate) const FLAG_CACHED: u16 = 1;
 
 /// Per-span metadata. Only a run's head span carries the run fields; a
 /// continuation span carries `head_offset` (and `idx`); a free span
-/// carries `idx`, `flags` and, while queued in the retire FIFO, the links.
+/// carries `idx` and, while queued in the retire FIFO, the links.
 ///
-/// The `next` / `prev` links serve two lists that never overlap: a run
-/// head sits in its class's non-full list, a free span sits in the retire
-/// FIFO.
+/// The `next` / `prev` links serve three lists that never overlap: a run
+/// head sits in its class's non-full list or, when it is a cached empty
+/// run, in the heap's cache list; a free span sits in the retire FIFO.
 #[repr(C, align(32))]
 pub(crate) struct SpanMeta {
     /// Class index of the run ([`FREE_CLASS`] for a free span).
@@ -86,6 +87,10 @@ pub(crate) struct SegmentHeader {
     pub free_spans: u64,
     /// Bit `i`: span `i` is free *and* committed.
     pub committed_free: u64,
+    /// Bit `i`: span `i` is queued in the heap's retire FIFO (a subset of
+    /// `committed_free`; the rest of `committed_free` was committed ahead
+    /// of need, design §4.1, or had its decommit refused).
+    pub queued: u64,
     pub span: [SpanMeta; SPANS],
 }
 const _: () = assert!(size_of::<SegmentHeader>() <= 4096);

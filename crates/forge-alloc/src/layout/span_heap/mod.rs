@@ -39,8 +39,12 @@ use heap::HeapInner;
 /// Tuning for a [`SpanHeap`]. The defaults are the design's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpanHeapConfig {
-    /// Retired (free, still committed) spans kept before the oldest are
-    /// decommitted. Default 16 (1 MiB).
+    /// Free but still committed spans the heap may hold: retired spans in
+    /// the retire FIFO plus the spans of each class's cached empty run.
+    /// Once more than this many are held, the heap decommits down to half
+    /// of it in one pass (cached runs first, then the oldest retired
+    /// spans, merged by address). Default 64 (4 MiB), so a free burst of
+    /// up to 4 MiB makes no syscall.
     pub keep_committed_spans: usize,
     /// Fully decommitted segments kept reserved before further ones are
     /// released. Default 1.
@@ -63,7 +67,7 @@ pub struct SpanHeapConfig {
 impl Default for SpanHeapConfig {
     fn default() -> Self {
         Self {
-            keep_committed_spans: 16,
+            keep_committed_spans: 64,
             keep_empty_segments: 1,
             commit_ahead_spans: 16,
             no_huge_pages: true,
@@ -119,10 +123,14 @@ pub struct SpanHeapStats {
 /// atomics, and a free finds the run and the heap from the pointer alone
 /// ([`deallocate_unowned`](Self::deallocate_unowned)).
 ///
-/// A run that empties is *retired*: its spans stay committed in a FIFO,
-/// and once more than [`keep_committed_spans`](SpanHeapConfig::keep_committed_spans)
-/// are queued the oldest are decommitted (Linux `MADV_DONTNEED`, Windows
-/// `MEM_DECOMMIT`), so freed memory goes back to the OS. A segment that
+/// A run that empties stays whole as its class's *cached* run if the class
+/// has none (the next run of that class reuses it with no search or
+/// syscall); otherwise it is *retired*: its spans stay committed in a FIFO.
+/// Once more than [`keep_committed_spans`](SpanHeapConfig::keep_committed_spans)
+/// spans are held this way, the heap decommits down to half that, cached
+/// runs first and then the oldest retired spans, merging adjacent spans
+/// into one call (Linux `MADV_DONTNEED`, Windows `MEM_DECOMMIT`), so freed
+/// memory goes back to the OS. A segment that
 /// ends up fully decommitted is released once more than
 /// [`keep_empty_segments`](SpanHeapConfig::keep_empty_segments) such
 /// segments exist. The policy counts operations, never time, so one

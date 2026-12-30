@@ -10,8 +10,9 @@
 //! - `churn`: a working set of `LIVE` blocks; each op frees a random slot
 //!   and refills it with a new size.
 //! - `pingpong`: allocate and free one block in a class that holds no
-//!   other live block (`SpanHeap` creates and retires a run every cycle),
-//!   for 64 B and 64 KiB, on an otherwise empty allocator and on one
+//!   other live block (the run empties every cycle; `SpanHeap` keeps it as
+//!   the class's cached run and reuses it), for 64 B and 64 KiB, on an
+//!   otherwise empty allocator and on one
 //!   pre-filled with `PREFILL` 1 KiB blocks (1 GiB, 256 full segments: the
 //!   run search walks every segment).
 //! - `fill`: from a fresh allocator, allocate `FILL` 1 KiB blocks (512 MiB,
