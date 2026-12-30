@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the new alignment, which is UB reachable from safe code. `StdCompat` now
   relocates (allocate, copy, free) when the alignment changes. A same-alignment
   call is still forwarded, so in-place growth is unaffected.
+- **`StdCompat` reports exactly the requested size.** allocator-api2 lets a
+  caller free or resize with any size up to the length the allocator
+  reported; forge requires the exact issuing layout. `StdCompat` passed an
+  inner allocator's larger length (a `Slab` stride, a size class) through,
+  so a conforming caller could hand back an inexact layout. Every returned
+  block now reports `layout.size()`. `StdCompat::allocate_zeroed` now
+  forwards to the inner allocator's `allocate_zeroed`.
 
 ### Added — `forge-alloc-core`
 - **`PageSource`** — a new Layer-1 trait for providers of aligned

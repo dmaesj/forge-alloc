@@ -300,6 +300,20 @@ unsafe impl<A: crate::Allocator> allocator_api2::alloc::Allocator for StdCompat<
         }
     }
 
+    /// Forwarded (rather than the allocator-api2 default of allocate + zero)
+    /// so the inner allocator's own `allocate_zeroed` runs: it may skip the
+    /// zeroing for memory it knows is already zero.
+    #[inline]
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        match NonZeroLayout::try_from(layout) {
+            Ok(nzl) => self.inner.allocate_zeroed(nzl).map(|b| exact(b, nzl)),
+            Err(_) => Ok(NonNull::slice_from_raw_parts(
+                dangling_for_align(layout.align()),
+                0,
+            )),
+        }
+    }
+
     #[inline]
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         if let Ok(nzl) = NonZeroLayout::try_from(layout) {
@@ -630,5 +644,54 @@ mod tests {
         assert!(result.is_ok(), "ZST → ZST shrink should succeed");
         let slice = result.unwrap();
         assert_eq!(slice.len(), 0);
+    }
+
+    /// `StdCompat::allocate_zeroed` must reach the inner allocator's own
+    /// `allocate_zeroed` (not allocate + memset), and report the exact size.
+    #[test]
+    fn stdcompat_forwards_allocate_zeroed() {
+        use allocator_api2::alloc::Allocator as A2;
+        use core::cell::Cell;
+
+        #[derive(Default)]
+        struct CountZeroed {
+            zeroed: Cell<usize>,
+        }
+        unsafe impl crate::Deallocator for CountZeroed {
+            unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: NonZeroLayout) {
+                // SAFETY: issued by `allocate*` below with this layout.
+                unsafe { alloc::alloc::dealloc(ptr.as_ptr(), layout.to_layout()) }
+            }
+        }
+        unsafe impl crate::Allocator for CountZeroed {
+            fn allocate(&self, layout: NonZeroLayout) -> Result<NonNull<[u8]>, AllocError> {
+                // SAFETY: non-zero size.
+                let p = NonNull::new(unsafe { alloc::alloc::alloc(layout.to_layout()) })
+                    .ok_or(AllocError)?;
+                Ok(NonNull::slice_from_raw_parts(p, layout.size().get()))
+            }
+            fn allocate_zeroed(&self, layout: NonZeroLayout) -> Result<NonNull<[u8]>, AllocError> {
+                self.zeroed.set(self.zeroed.get() + 1);
+                // SAFETY: non-zero size.
+                let p = NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout.to_layout()) })
+                    .ok_or(AllocError)?;
+                Ok(NonNull::slice_from_raw_parts(p, layout.size().get()))
+            }
+        }
+
+        let a = StdCompat::new(CountZeroed::default());
+        let l = Layout::from_size_align(32, 8).unwrap();
+        let b = a.allocate_zeroed(l).unwrap();
+        assert_eq!(b.len(), 32);
+        assert_eq!(a.inner().zeroed.get(), 1);
+        let s = unsafe { core::slice::from_raw_parts(b.cast::<u8>().as_ptr(), 32) };
+        assert!(s.iter().all(|&x| x == 0));
+        unsafe { a.deallocate(b.cast(), l) };
+        // ZST: no inner call.
+        let z = a
+            .allocate_zeroed(Layout::from_size_align(0, 16).unwrap())
+            .unwrap();
+        assert_eq!(z.len(), 0);
+        assert_eq!(a.inner().zeroed.get(), 1);
     }
 }
