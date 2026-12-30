@@ -76,7 +76,7 @@ pub const MAX_ALIGN: usize = 16;
 /// nothing built on it can sit behind an owned [`StdCompat`](crate::StdCompat)
 /// (a `Vec` that owned the arena would dangle when moved). Borrow it instead:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// use forge_alloc::{BumpArena, InlineBacked, StdCompat};
 /// let a = StdCompat::new(BumpArena::new(InlineBacked::<256>::new()).unwrap());
 /// let v: allocator_api2::vec::Vec<u64, _> = allocator_api2::vec::Vec::new_in(a);

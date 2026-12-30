@@ -204,9 +204,10 @@ impl<I: OsBacked> FixedRange for GuardPage<I> {
 // Send when I: Send. !Sync via UnsafeCell.
 unsafe impl<I: OsBacked + Send> Send for GuardPage<I> {}
 
-// SAFETY: every block comes from the inner allocator, stored by value; moving
-// the wrapper moves only that handle and the wrapper's own bookkeeping, so the
-// inner allocator's move-stability carries over. Not `Clone`.
+// SAFETY: every block is carved from the inner region, stored by value. The
+// wrapper caches `base` (an absolute address inside that region, computed at
+// construction); a move of a move-stable inner leaves the region where it is,
+// so the cached `base` stays valid. Not `Clone`.
 unsafe impl<I: OsBacked + forge_alloc_core::MoveStable> forge_alloc_core::MoveStable
     for GuardPage<I>
 {

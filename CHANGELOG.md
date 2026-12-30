@@ -23,8 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `StaticBacked`, `SlabOwner`, `ExtendableSlab`, `BumpDeallocator`, and for
   every layout and hardening wrapper whose inner allocator / backing is
   `MoveStable`. Not for `InlineBacked`.
-- **Migrating:** `StdCompat::new(inline_arena)` no longer compiles; use
-  `StdCompat::new(&inline_arena)`. A custom allocator used through
+- **Migrating:** an owned `StdCompat::new(inline_arena)` is no longer an
+  allocator-api2 allocator (`Vec::new_in` and friends reject it at compile
+  time); use `StdCompat::new(&inline_arena)`. A custom allocator used through
   `StdCompat` needs `unsafe impl MoveStable` if it meets the clauses.
 
 ### Fixed — `forge-alloc-core`

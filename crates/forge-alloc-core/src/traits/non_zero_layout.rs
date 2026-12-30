@@ -217,7 +217,7 @@ impl std::error::Error for LayoutError {}
 /// `InlineBacked` arena) would leave those blocks dangling. For such an
 /// allocator, wrap a reference instead: `StdCompat::new(&arena)`.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// use core::ptr::NonNull;
 /// use forge_alloc_core::{AllocError, Allocator, Deallocator, NonZeroLayout, StdCompat};
 ///
