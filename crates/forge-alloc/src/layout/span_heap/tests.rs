@@ -139,11 +139,12 @@ fn implicit_mode_never_commits() {
     check_pages(&h, &hp);
 }
 
-/// Above the keep budget the heap decommits down to half of it: the cached
-/// run first, then queued spans of the oldest one's segment in address
-/// order, one syscall per contiguous range.
+/// Above the keep budget the heap decommits down to half of it: queued
+/// spans first (the oldest one's segment, in address order, one syscall
+/// per contiguous range), and cached runs, oldest first, only when the
+/// queued spans are not enough.
 #[test]
-fn keep_budget_decommits_cached_then_oldest_down_to_half() {
+fn keep_budget_decommits_queued_then_cached_down_to_half() {
     let hp = HeapPages::new().explicit_commit();
     let h = SpanHeap::with_config(&hp, cfg(2, 1, 1));
     let l = lay(K64, 1);
@@ -157,36 +158,53 @@ fn keep_budget_decommits_cached_then_oldest_down_to_half() {
     assert_eq!(h.stats().decommit_calls, 0);
     assert_eq!(h.inner.cached_spans(), 1);
     unsafe { h.deallocate(ps[2], l) };
-    // Three held, keep 2, target 1: the cached run (span 1) goes, and
-    // being the last cached run its call extends over the adjacent queued
-    // span 2. Span 3 (the youngest) stays.
-    assert_eq!(h.stats().decommit_calls, 1);
-    assert_eq!(h.inner.cached_spans(), 0);
-    assert!(!hp.is_committed(ps[0], SPAN) && !hp.is_committed(ps[1], SPAN));
-    assert!(hp.is_committed(ps[2], SPAN));
-    check_pages(&h, &hp);
-    // The class cache is free again: span 4 is cached, two held, no call.
-    unsafe { h.deallocate(ps[3], l) };
+    // Three held, keep 2, target 1: the queued spans 2 and 3 go, in one
+    // call; the cached run (span 1) stays.
     assert_eq!(h.stats().decommit_calls, 1);
     assert_eq!(h.inner.cached_spans(), 1);
+    assert!(hp.is_committed(ps[0], SPAN));
+    assert!(!hp.is_committed(ps[1], SPAN) && !hp.is_committed(ps[2], SPAN));
+    check_pages(&h, &hp);
+    // Span 4 is queued: two held, no call.
+    unsafe { h.deallocate(ps[3], l) };
+    assert_eq!(h.stats().decommit_calls, 1);
     // Reuse takes the cached run (no commit call, no new run).
     let (before, built) = (h.stats().commit_calls, h.inner.runs_built());
     let q = alloc(&h, l);
-    assert_eq!(q, ps[3]);
+    assert_eq!(q, ps[0]);
     assert_eq!(h.stats().commit_calls, before);
     assert_eq!(h.inner.runs_built(), built);
     unsafe {
         h.deallocate(q, l); // cached again
-        h.deallocate(ps[4], l); // queued: spans 3 and 5 queued, 4 cached
+        h.deallocate(ps[4], l); // queued: spans 4 and 5 queued, 1 cached
     }
-    // Three held, target 1: the cached run (span 4) goes and its call
-    // covers span 3 to its left (lower addresses first); span 5 stays.
+    // Three held, target 1: queued spans 4 and 5, one call; span 1 stays.
     assert_eq!(h.stats().decommit_calls, 2);
-    assert!(!hp.is_committed(ps[2], SPAN) && !hp.is_committed(ps[3], SPAN));
-    assert!(hp.is_committed(ps[4], SPAN));
+    assert!(!hp.is_committed(ps[3], SPAN) && !hp.is_committed(ps[4], SPAN));
+    assert!(hp.is_committed(ps[0], SPAN));
     check_pages(&h, &hp);
-    unsafe { h.deallocate(ps[5], l) }; // cached: two held, no call
+    unsafe { h.deallocate(ps[5], l) }; // queued: two held, no call
     assert_eq!(h.stats().decommit_calls, 2);
+    check_pages(&h, &hp);
+    // Class C (16 B) takes the committed span 6 and caches it when freed;
+    // class D (32 B) commits span 2 and caches it: three cached runs,
+    // nothing queued, three held.
+    let (c, d) = (lay(16, 1), lay(32, 1));
+    let pc = alloc(&h, c);
+    assert_eq!(pc, ps[5]);
+    unsafe { h.deallocate(pc, c) };
+    assert_eq!(h.stats().decommit_calls, 2);
+    let pd = alloc(&h, d);
+    assert_eq!(pd, ps[1]);
+    unsafe { h.deallocate(pd, d) };
+    // Target 1 and nothing queued: the oldest cached runs go, A's (span 1)
+    // then C's (span 6), one call each; D's, the youngest, stays.
+    let s = h.stats();
+    assert_eq!(s.decommit_calls, 4);
+    assert_eq!(h.inner.cached_spans(), 1);
+    assert!(!hp.is_committed(ps[0], SPAN) && !hp.is_committed(ps[5], SPAN));
+    assert!(hp.is_committed(ps[1], SPAN));
+    assert_eq!((s.segments, s.committed), (1, HDR + SPAN));
     check_pages(&h, &hp);
 }
 
@@ -210,9 +228,9 @@ fn retired_run_decommits_in_one_call() {
 }
 
 /// Prefetched spans of a segment that empties are queued too, so the
-/// whole segment decommits (one call: the evicted cached run's decommit
-/// extends over the adjacent queued spans) and, past the empty-segment
-/// budget, is released.
+/// whole segment decommits (one call: the evicted cached run is queued
+/// after them and the queued pass merges the contiguous range) and, past
+/// the empty-segment budget, is released.
 #[test]
 fn empty_segment_is_released_past_budget() {
     let hp = HeapPages::new().explicit_commit();
@@ -305,18 +323,21 @@ fn committed_span_in_later_segment_beats_free_span_in_earlier() {
     unsafe {
         h.deallocate(ps[0], l); // segment 1, span 1: cached
         h.deallocate(ps[1], l); // segment 1, span 2: queued
-        h.deallocate(ps[63], l); // segment 2: queued; over budget
+        h.deallocate(ps[2], l); // segment 1, span 3: queued; over budget
     }
-    // Target 1: the cached run and the queued span next to it go in one
-    // call; segment 2's span stays committed.
+    // Target 1: the two queued spans go in one call; the cached run stays.
+    assert_eq!(h.stats().decommit_calls, 1);
+    unsafe { h.deallocate(ps[63], l) }; // segment 2: queued, two held
     assert_eq!(h.stats().decommit_calls, 1);
     let before = h.stats().commit_calls;
+    // The cached run, then segment 2's committed span, with no commit.
+    assert_eq!(alloc(&h, l), ps[0]);
     assert_eq!(alloc(&h, l), ps[63]);
     assert_eq!(h.stats().commit_calls, before);
     // Only decommitted spans are left: they are committed again.
-    assert_eq!(alloc(&h, l), ps[0]);
-    assert_eq!(h.stats().commit_calls, before + 1);
     assert_eq!(alloc(&h, l), ps[1]);
+    assert_eq!(h.stats().commit_calls, before + 1);
+    assert_eq!(alloc(&h, l), ps[2]);
     assert_eq!(h.stats().commit_calls, before + 2);
     check_pages(&h, &hp);
     for p in ps {
@@ -1188,17 +1209,17 @@ fn queued_spans_decommit_in_address_order() {
             h.deallocate(ps[i], l);
         }
     }
-    // 7 held, keep 6, target 3: the cached run (span 12, no queued
-    // neighbour) goes in one call; then the segment of the oldest queued
-    // span (span 8) gives up its three lowest queued spans, 2..=4, in one
-    // call. Span 8 itself, the oldest, stays.
+    // 7 held, keep 6, target 3: the segment of the oldest queued span
+    // (span 8) gives up its four lowest queued spans: 2..=4 in one call,
+    // then 7 in another. Spans 8 and 9 stay queued, and the cached run
+    // (span 12), queued spans being enough, stays.
     let s = h.stats();
     assert_eq!(s.decommit_calls, 2);
-    assert!(!hp.is_committed(ps[11], SPAN));
-    for i in [1, 2, 3] {
+    assert!(hp.is_committed(ps[11], SPAN));
+    for i in [1, 2, 3, 6] {
         assert!(!hp.is_committed(ps[i], SPAN), "span {}", i + 1);
     }
-    for i in [6, 7, 8] {
+    for i in [7, 8] {
         assert!(hp.is_committed(ps[i], SPAN), "span {}", i + 1);
     }
     check_pages(&h, &hp);
@@ -1233,37 +1254,93 @@ fn single_object_cycle_in_empty_class_is_free_after_warmup() {
     }
 }
 
-/// Over budget, cached runs are evicted (and decommitted) before any
-/// queued span, even queued spans retired earlier.
+/// Over budget, queued spans are decommitted before any cached run, even
+/// cached runs older than every queued span: with enough queued spans to
+/// reach the target, both classes keep their cached runs.
 #[test]
-fn cached_runs_are_evicted_before_queued_spans() {
+fn queued_spans_are_decommitted_before_cached_runs() {
     let hp = HeapPages::new().explicit_commit();
-    let h = SpanHeap::with_config(&hp, cfg(4, 1, 1));
+    let h = SpanHeap::with_config(&hp, cfg(6, 1, 1));
     let a = lay(K64, 1);
     let b = lay(2 * K64, 1);
     assert_eq!(RUN_SPANS[class_index(2 * K64, 1).unwrap()], 2);
-    // Spans 1, 2, 3 (class A), then 4..=5 (class B).
-    let pa: Vec<_> = (0..3).map(|_| alloc(&h, a)).collect();
+    // Spans 1..=5 (class A), then 6..=7 (class B).
+    let pa: Vec<_> = (0..5).map(|_| alloc(&h, a)).collect();
     let pb = alloc(&h, b);
     unsafe {
         h.deallocate(pa[0], a); // A cached
-        h.deallocate(pa[1], a); // queued
-        h.deallocate(pa[2], a); // queued
+        h.deallocate(pb, b); // B cached: 3 held
+        for p in &pa[1..] {
+            h.deallocate(*p, a); // queued: spans 2..=5
+        }
     }
-    assert_eq!(h.stats().decommit_calls, 0);
-    unsafe { h.deallocate(pb, b) }; // B cached: 5 held, keep 4, target 2
-                                    // A's run goes first (one call: B is still cached, so no merging with
-                                    // the queued span next to it), then B's (one call). The queued spans,
-                                    // older than B's caching, stay committed.
+    // 7 held, keep 6, target 3: the four queued spans go in one call; both
+    // cached runs (3 spans) stay.
     let s = h.stats();
-    assert_eq!(s.decommit_calls, 2);
-    assert_eq!(h.inner.cached_spans(), 0);
-    assert!(!hp.is_committed(pa[0], SPAN));
-    assert!(!hp.is_committed(pb, SPAN));
-    let pb2 = unsafe { NonNull::new_unchecked(pb.as_ptr().add(SPAN)) };
-    assert!(!hp.is_committed(pb2, SPAN));
-    assert!(hp.is_committed(pa[1], 2 * SPAN));
-    assert_eq!(s.committed, HDR + 2 * SPAN);
+    assert_eq!(s.decommit_calls, 1);
+    assert_eq!(h.inner.cached_spans(), 3);
+    assert!(hp.is_committed(pa[0], SPAN));
+    assert!(hp.is_committed(pb, 2 * SPAN));
+    assert!(pa[1..].iter().all(|p| !hp.is_committed(*p, SPAN)));
+    assert_eq!(s.committed, HDR + 3 * SPAN);
+    check_pages(&h, &hp);
+    // Both classes reuse their cached run: no run built, no call.
+    let (calls, built) = (hp.calls(), h.inner.runs_built());
+    assert_eq!(alloc(&h, a), pa[0]);
+    assert_eq!(alloc(&h, b), pb);
+    assert_eq!((hp.calls(), h.inner.runs_built()), (calls, built));
+    unsafe {
+        h.deallocate(pa[0], a);
+        h.deallocate(pb, b);
+    }
+    check_pages(&h, &hp);
+}
+
+/// A free burst in one class that tips the default budget pays for itself
+/// out of its own retired spans: the cached runs of two other classes,
+/// cached before the burst, stay intact, and their next allocation builds
+/// no run and makes no syscall.
+#[test]
+fn burst_in_one_class_keeps_other_classes_cached_runs() {
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::new(&hp); // keep 64, target 32, commit-ahead 16
+    let (a, b, c) = (lay(64, 8), lay(2 * K64, 8), lay(K64, 8));
+    // Span 1 (A; spans 2..=16 committed ahead), spans 2..=3 (B).
+    let pa = alloc(&h, a);
+    let pb = alloc(&h, b);
+    unsafe {
+        h.deallocate(pa, a);
+        h.deallocate(pb, b);
+    }
+    assert_eq!(h.inner.cached_spans(), 3);
+    // Class C: segment 1 spans 4..=63, then segment 2 spans 1..=20.
+    let pc: Vec<_> = (0..80).map(|_| alloc(&h, c)).collect();
+    for p in &pc {
+        unsafe { h.deallocate(*p, c) };
+        h.inner.check_invariants(true);
+    }
+    // The first C run is cached, the other 79 queued. With 61 queued, 65
+    // are held: one pass decommits the 33 lowest queued spans of segment 1
+    // (spans 5..=37) in one call. The last 18 frees stay within budget.
+    let s = h.stats();
+    assert_eq!(s.decommit_calls, 1);
+    assert_eq!(h.inner.cached_spans(), 1 + 2 + 1);
+    assert!(pc[1..=33].iter().all(|p| !hp.is_committed(*p, SPAN)));
+    assert!(hp.is_committed(pc[34], SPAN));
+    assert!(hp.is_committed(pa, SPAN) && hp.is_committed(pb, 2 * SPAN));
+    check_pages(&h, &hp);
+    // A and B reuse their cached runs: no run built, no syscall.
+    let (calls, built) = (hp.calls(), h.inner.runs_built());
+    let qa = alloc(&h, a);
+    let qb = alloc(&h, b);
+    assert_eq!((qa, qb), (pa, pb));
+    assert_eq!(hp.calls(), calls);
+    assert_eq!(h.inner.runs_built(), built);
+    unsafe {
+        h.deallocate(qa, a);
+        h.deallocate(qb, b);
+    }
+    h.inner.check_invariants(true);
     check_pages(&h, &hp);
 }
 
@@ -2081,9 +2158,10 @@ fn large_grow_and_shrink() {
 
 /// Inside a guard, freeing makes no decommit or release call; when the
 /// guard ends, the budget is applied once with one call per segment. At
-/// keep 0 that returns everything: three segments, three calls (the
-/// cached run's call covers its whole segment), two releases. Without a
-/// guard, keep 0 costs one call per span.
+/// keep 0 that returns everything: three segments, one call each for the
+/// queued spans, then one for the class's cached run (span 1 of the first
+/// segment, evicted last, after its neighbours are gone), and two
+/// releases. Without a guard, keep 0 costs one call per span.
 #[test]
 fn bulk_free_defers_to_one_call_per_segment() {
     let l = lay(K64, 1);
@@ -2113,7 +2191,7 @@ fn bulk_free_defers_to_one_call_per_segment() {
         assert_eq!(h.inner.bulk_depth(), 0);
         assert_eq!(
             s.decommit_calls,
-            if guarded { nseg } else { nseg * 63 },
+            if guarded { nseg + 1 } else { nseg * 63 },
             "guarded {guarded}"
         );
         assert_eq!(
@@ -2126,8 +2204,11 @@ fn bulk_free_defers_to_one_call_per_segment() {
 }
 
 /// With the default budget (64, target 32) the end-of-guard pass keeps 32
-/// spans committed: cached run plus its segment in one call, the next
-/// segment in one call (then released), half of the third in one call.
+/// spans committed, all from queued spans: the first segment's queued
+/// spans in one call (its cached run stays, so it is not empty), the
+/// second segment in one call (empty, kept: `keep_empty_segments` 1), the
+/// lowest 32 spans of the third in one call. The cached run is not
+/// touched.
 #[test]
 fn bulk_free_default_budget_keeps_half() {
     let hp = HeapPages::new().explicit_commit();
@@ -2141,11 +2222,15 @@ fn bulk_free_default_budget_keeps_half() {
     assert_eq!(h.stats().decommit_calls, 0);
     drop(guard);
     let s = h.stats();
-    assert_eq!((s.decommit_calls, s.release_calls), (3, 1));
-    assert_eq!(s.committed, 2 * HDR + 32 * SPAN);
+    assert_eq!((s.decommit_calls, s.release_calls), (3, 0));
+    assert_eq!(s.committed, 3 * HDR + 32 * SPAN);
+    assert_eq!(h.inner.cached_spans(), 1);
+    assert!(hp.is_committed(ps[0], SPAN));
     // The youngest retired spans stay: the top of the third segment.
-    assert!(hp.is_committed(ps[3 * 63 - 1], SPAN));
-    assert!(!hp.is_committed(ps[2 * 63], SPAN));
+    assert!(hp.is_committed(ps[2 * 63 + 32], 31 * SPAN));
+    assert!(ps[1..2 * 63 + 32]
+        .iter()
+        .all(|p| !hp.is_committed(*p, SPAN)));
     check_pages(&h, &hp);
     h.inner.check_invariants(true);
     // And `trim` right after the guard returns the rest.
@@ -2180,7 +2265,8 @@ fn bulk_free_nests_and_is_free_when_idle() {
     }
     drop(outer);
     let s = h.stats();
-    assert_eq!(s.decommit_calls, 1);
+    // Queued spans 2..=10 in one call, then the cached run (span 1).
+    assert_eq!(s.decommit_calls, 2);
     assert_eq!(s.committed, HDR);
     h.inner.check_invariants(true);
 }
@@ -2217,7 +2303,8 @@ fn bulk_free_pass_runs_during_unwinding() {
     assert!(r.is_err());
     assert_eq!(h.inner.bulk_depth(), 0);
     let s = h.stats();
-    assert_eq!((s.decommit_calls, s.committed), (1, HDR));
+    // Queued spans 2..=63 in one call, then the cached run (span 1).
+    assert_eq!((s.decommit_calls, s.committed), (2, HDR));
     h.inner.check_invariants(true);
 }
 

@@ -1432,9 +1432,9 @@ impl<P: PageSource> HeapInner<P> {
     }
 
     /// End a bulk-free scope; when the last one ends, apply the keep budget
-    /// once (cached runs first, then queued spans per segment, merged by
-    /// address). Costs one branch when nothing was retired beyond the
-    /// budget.
+    /// once (queued spans per segment, merged by address, then cached runs
+    /// only if still over the target). Costs one branch when nothing was
+    /// retired beyond the budget.
     pub(crate) fn end_bulk(&self) {
         let d = self.bulk_depth.get();
         debug_assert!(d > 0);
@@ -1565,15 +1565,20 @@ impl<P: PageSource> HeapInner<P> {
     /// The keep budget (design §4.2). Once more than `keep_committed_spans`
     /// spans are held, decommit down to `keep_committed_spans / 2`:
     ///
-    /// 1. cached runs first, oldest cached first: each is freed and its
-    ///    lowest spans, as many as are still over the target, decommitted
-    ///    in one call (the rest are queued); once the last cached run goes
-    ///    whole, that call extends over adjacent queued spans (see
-    ///    [`evict`](Self::evict));
-    /// 2. then queued spans: take the segment of the oldest queued span and
-    ///    decommit its queued spans in address order, one call per
+    /// 1. queued spans first: take the segment of the oldest queued span
+    ///    and decommit its queued spans in address order, one call per
     ///    contiguous range, until the target is reached or the segment has
-    ///    none left; repeat with the next oldest.
+    ///    none left; repeat with the next oldest;
+    /// 2. only once nothing is queued, cached runs, oldest cached first:
+    ///    each is [evicted](Self::evict) into queued spans, which step 1
+    ///    then decommits (merged with any adjacent queued span of its
+    ///    segment).
+    ///
+    /// So a burst that retires many runs in one class pays for itself out
+    /// of its own retired spans, and the other classes keep their cached
+    /// runs (and skip the next `new_run`) unless the queued spans alone
+    /// cannot bring the heap down to the target. Cached runs still count
+    /// toward `held`, so the bound on committed free memory is the same.
     ///
     /// Stopping at half the budget makes one pass return many spans, so
     /// adjacent ones share a call instead of each retire paying its own.
@@ -1586,10 +1591,10 @@ impl<P: PageSource> HeapInner<P> {
         while self.held() > target {
             // SAFETY: cached runs and FIFO members belong to live segments.
             unsafe {
-                if let Some(m) = self.cache_head.get() {
-                    self.evict(m.as_ptr(), target);
-                } else if let Some(s) = self.fifo_head.get() {
+                if let Some(s) = self.fifo_head.get() {
                     self.decommit_queued(seg_of(s.as_ptr()), self.held() - target);
+                } else if let Some(m) = self.cache_head.get() {
+                    self.evict(m.as_ptr());
                 } else {
                     break;
                 }
@@ -1597,46 +1602,23 @@ impl<P: PageSource> HeapInner<P> {
         }
     }
 
-    /// Evict the cached run `m` while more than `target` spans are held:
-    /// free its spans and decommit the lowest of them, as many as are over
-    /// the target, in one call; queue the rest. If the whole run goes and
-    /// no other cached run is left, the same call also covers queued spans
-    /// adjacent to the run (lower addresses first, then higher), while the
-    /// heap is still over the target.
+    /// Evict the cached run `m`: free its spans and queue them (after any
+    /// spans of its segment that [`free_run_spans`](Self::free_run_spans)
+    /// queues because the segment became unused). `held` is unchanged; the
+    /// caller's queued pass then decommits them in address order, so the
+    /// run and adjacent queued spans of its segment share a call.
     ///
-    /// # Safety: `m` is a cached run and more than `target` spans are held.
-    unsafe fn evict(&self, m: *mut SpanMeta, target: usize) {
-        // SAFETY: `m` heads a live, empty, cached run (caller); the spans
-        // around it are spans of the same live segment.
+    /// # Safety: `m` is a cached run.
+    unsafe fn evict(&self, m: *mut SpanMeta) {
+        // SAFETY: `m` heads a live, empty, cached run (caller).
         unsafe {
             self.cache_unlink(m);
             // May queue the segment's prefetched spans.
             let (seg, h, k) = self.free_run_spans(m);
-            // The run's own spans are neither cached nor queued now.
-            let mut need = self.held() + k - target;
-            let take = need.min(k);
-            need -= take;
-            let (mut lo, mut hi) = (h, h + take);
-            if take == k && self.cache_head.get().is_none() {
-                while need > 0 && lo > 1 && (*seg).queued & (1 << (lo - 1)) != 0 {
-                    lo -= 1;
-                    self.fifo_unlink(meta(seg, lo));
-                    need -= 1;
-                }
-                while need > 0 && hi < SPANS && (*seg).queued & (1 << hi) != 0 {
-                    self.fifo_unlink(meta(seg, hi));
-                    hi += 1;
-                    need -= 1;
-                }
-            }
-            for i in h + take..h + k {
+            for i in h..h + k {
                 self.fifo_push(meta(seg, i));
             }
             self.sync(seg);
-            // Last: a refusal panics in debug builds, with the heap
-            // consistent.
-            self.decommit_range(seg, lo, hi - lo);
-            self.maybe_release(seg);
         }
     }
 

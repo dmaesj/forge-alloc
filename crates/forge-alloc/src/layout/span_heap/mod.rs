@@ -50,9 +50,11 @@ pub struct SpanHeapConfig {
     /// Free but still committed spans the heap may hold: retired spans in
     /// the retire FIFO plus the spans of each class's cached empty run.
     /// Once more than this many are held, the heap decommits down to half
-    /// of it in one pass (cached runs first, then the oldest retired
-    /// spans, merged by address). Default 64 (4 MiB), so a free burst of
-    /// up to 4 MiB makes no syscall.
+    /// of it in one pass: retired spans first, segment by segment from the
+    /// oldest, merged by address; cached runs, oldest first, only if that
+    /// is not enough (so a burst in one class leaves the other classes'
+    /// cached runs alone). Default 64 (4 MiB), so a free burst of up to
+    /// 4 MiB makes no syscall.
     pub keep_committed_spans: usize,
     /// Fully decommitted segments kept reserved before further ones are
     /// released. Default 1.
@@ -146,9 +148,9 @@ pub struct SpanHeapStats {
 /// has none (the next run of that class reuses it with no search or
 /// syscall); otherwise it is *retired*: its spans stay committed in a FIFO.
 /// Once more than [`keep_committed_spans`](SpanHeapConfig::keep_committed_spans)
-/// spans are held this way, the heap decommits down to half that, cached
-/// runs first and then the oldest retired spans, merging adjacent spans
-/// into one call (Linux `MADV_DONTNEED`, Windows `MEM_DECOMMIT`), so freed
+/// spans are held this way, the heap decommits down to half that, the
+/// oldest retired spans first and cached runs only if still over, merging
+/// adjacent spans into one call (Linux `MADV_DONTNEED`, Windows `MEM_DECOMMIT`), so freed
 /// memory goes back to the OS. A segment that
 /// ends up fully decommitted is released once more than
 /// [`keep_empty_segments`](SpanHeapConfig::keep_empty_segments) such
@@ -305,8 +307,8 @@ impl<P: PageSource> SpanHeap<P> {
     /// release call for size-class blocks (an emptied run is still cached
     /// or queued, as usual, but the keep budget is not applied). When the
     /// last active guard drops, the budget is applied once:
-    /// cached runs first, then queued spans segment by segment, adjacent
-    /// spans merged, so the teardown costs about one decommit call per
+    /// queued spans segment by segment, adjacent spans merged (cached runs
+    /// only if that is not enough), so the teardown costs about one decommit call per
     /// segment instead of one per budget overflow; segments left fully
     /// decommitted are released beyond
     /// [`keep_empty_segments`](SpanHeapConfig::keep_empty_segments).
