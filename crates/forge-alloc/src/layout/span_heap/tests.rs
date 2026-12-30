@@ -2471,13 +2471,135 @@ fn trim_completes_despite_refusals() {
     assert_eq!(hp.live_reservations(), 0);
 }
 
+/// `trim` with live objects: survivors in several classes (one span,
+/// two-span and sixteen-span runs) and a live LARGE block. Afterwards
+/// every survivor's run is committed with its contents intact (sampled
+/// bytes), every other data span of the segment is decommitted (cached
+/// runs, retired spans, spans committed ahead), the freed LARGE block's
+/// reservation is gone, and `committed` is exactly the header, the live
+/// runs and the LARGE reservation.
+#[test]
+fn trim_with_survivors_keeps_live_runs_and_returns_the_rest() {
+    use super::segment::{seg_of, SegmentHeader};
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::new(&hp); // keep 64, commit-ahead 16
+    let (small, mid, big) = (lay(1024, 8), lay(40 << 10, 8), lay(1 << 20, 8));
+    let (cs, cm, cb) = (
+        class_index(1024, 8).unwrap(),
+        class_index(40 << 10, 8).unwrap(),
+        class_index(1 << 20, 8).unwrap(),
+    );
+    assert_eq!((RUN_SPANS[cs], CAPACITY[cs]), (1, 64));
+    assert_eq!((RUN_SPANS[cm], CAPACITY[cm]), (2, 3));
+    assert_eq!((RUN_SPANS[cb], CAPACITY[cb]), (16, 1));
+    // One segment: 1 KiB runs at spans 1..=3, 40 KiB runs at 4..=9,
+    // 1 MiB runs at 10..=57, a 64 B run at 58 (59..=63 committed ahead).
+    let ps: Vec<_> = (0..3 * 64).map(|_| alloc(&h, small)).collect();
+    let pm: Vec<_> = (0..3 * 3).map(|_| alloc(&h, mid)).collect();
+    let pb: Vec<_> = (0..3).map(|_| alloc(&h, big)).collect();
+    let tiny = alloc(&h, lay(64, 8));
+    let (large, dead) = (lay((2 << 20) + 1, 8), lay(3 << 20, 8));
+    let pl = alloc(&h, large);
+    let pd = alloc(&h, dead);
+    assert_eq!(h.stats().segments, 1);
+    let seg: *mut SegmentHeader = seg_of(ps[0].as_ptr());
+    let span = |p: NonNull<u8>| {
+        assert_eq!(seg_of(p.as_ptr()), seg);
+        seg_off(p) / SPAN
+    };
+    assert_eq!(
+        (span(ps[0]), span(pm[0]), span(pb[0]), span(tiny)),
+        (1, 4, 10, 58)
+    );
+    // Survivors: 1 KiB objects in runs 1 and 3, one 40 KiB object in run 2,
+    // the middle 1 MiB block, and the LARGE block. (block, len, run base,
+    // run spans)
+    let live = [
+        (ps[5], 1024, ps[0], 1),
+        (ps[2 * 64 + 63], 1024, ps[2 * 64], 1),
+        (pm[4], 40 << 10, pm[3], 2),
+        (pb[1], 1 << 20, pb[1], 16),
+    ];
+    let samples = |len: usize| [0, 1, len / 3, len / 2, len - 2, len - 1];
+    let pattern = |k: usize, i: usize| (k * 31 + i * 7 + 1) as u8;
+    let all = live
+        .iter()
+        .map(|&(p, len, ..)| (p, len))
+        .chain([(pl, large.size().get())]);
+    for (k, (p, len)) in all.clone().enumerate() {
+        for (i, off) in samples(len).into_iter().enumerate() {
+            unsafe { p.as_ptr().add(off).write(pattern(k, i)) };
+        }
+    }
+    // Free the rest: run 2 of 1 KiB (cached), runs 1 and 3 of 40 KiB (the
+    // first cached, the other queued), 1 MiB runs 1 and 3 (likewise), the
+    // 64 B run (cached), the second LARGE block (released at once).
+    let survivors: Vec<_> = live.iter().map(|l| l.0).collect();
+    for (blocks, l) in [(&ps, small), (&pm, mid), (&pb, big)] {
+        for &p in blocks.iter().filter(|p| !survivors.contains(p)) {
+            unsafe { h.deallocate(p, l) };
+        }
+    }
+    unsafe {
+        h.deallocate(tiny, lay(64, 8));
+        h.deallocate(pd, dead);
+    }
+    assert_eq!(h.stats().decommit_calls, 0);
+    assert_eq!(h.inner.cached_spans(), 1 + 2 + 16 + 1);
+    h.trim();
+    h.inner.check_invariants(true);
+    let s = h.stats();
+    // Contents intact.
+    for (k, (p, len)) in all.enumerate() {
+        for (i, off) in samples(len).into_iter().enumerate() {
+            assert_eq!(
+                unsafe { p.as_ptr().add(off).read() },
+                pattern(k, i),
+                "block {k}"
+            );
+        }
+    }
+    // Live runs committed; every other data span decommitted.
+    let mut live_spans = 0u64;
+    for &(_, _, base, k) in &live {
+        assert!(hp.is_committed(base, k * SPAN));
+        live_spans |= ((1u64 << k) - 1) << span(base);
+    }
+    assert_eq!(live_spans.count_ones(), 1 + 1 + 2 + 16);
+    for i in 1..64 {
+        let p = unsafe { NonNull::new_unchecked(seg.cast::<u8>().add(i * SPAN)) };
+        assert_eq!(
+            hp.is_committed(p, SPAN),
+            live_spans & (1 << i) != 0,
+            "span {i}"
+        );
+    }
+    // The LARGE reservation: header page, then the 4096-rounded object.
+    let large_len = HDR + ((2 << 20) + 4096);
+    assert_eq!(seg_off(pl), HDR);
+    let lbase = unsafe { NonNull::new_unchecked(pl.as_ptr().sub(HDR)) };
+    assert!(hp.is_committed(lbase, large_len));
+    assert_eq!((s.segments, s.large_reservations), (1, 1));
+    assert_eq!(s.committed, HDR + 20 * SPAN + large_len);
+    check_pages(&h, &hp);
+    for (p, len, ..) in live {
+        let l = lay(len, 8);
+        unsafe { h.deallocate(p, l) };
+    }
+    unsafe { h.deallocate(pl, large) };
+    h.trim();
+    assert_eq!(h.stats().committed, HDR);
+    check_pages(&h, &hp);
+}
+
 /// Determ's case (design §4.3): 17 heaps (2 under Miri) over one explicit-commit
 /// `HeapPages`, each filled with mixed sizes (16 B .. 1 MiB and LARGE),
 /// all freed (half of the heaps inside a bulk-free guard, one of them
 /// trimmed while its guard is still active), then trimmed. Afterwards each
-/// heap commits at most one header page per remaining segment, keeps at
-/// most `keep_empty_segments` segments, and `HeapPages`' own commit and
-/// reservation counts equal the sum over the heaps.
+/// heap commits exactly `hdr_bytes` (its header pages, `HDR` here) per
+/// remaining segment, keeps at most `keep_empty_segments` segments, and
+/// `HeapPages`' own commit and reservation counts equal the sum over the
+/// heaps.
 #[test]
 fn seventeen_heaps_trim_to_headers() {
     let hp = HeapPages::new().explicit_commit();
