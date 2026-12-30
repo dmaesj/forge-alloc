@@ -119,6 +119,14 @@ unsafe impl PageSource for OsPages {
             capture_os_error();
             return Err(AllocError);
         }
+        if raw.is_null() {
+            // Only possible with `vm.mmap_min_addr = 0`, and then the aligned
+            // window would start at address 0, which `NonNull` forbids.
+            // SAFETY: `[raw, raw + total)` is the mapping just created.
+            unsafe { libc::munmap(raw, total) };
+            capture_synthetic_einval();
+            return Err(AllocError);
+        }
         let raw_addr = raw as usize;
         // `raw` is page-aligned and `total = len + align`, so the aligned
         // window `[aligned, aligned + len)` lies inside `[raw, raw + total)`:
@@ -156,7 +164,7 @@ unsafe impl PageSource for OsPages {
                 return Err(AllocError);
             }
         }
-        // SAFETY: `aligned >= raw_addr`, which is non-null.
+        // SAFETY: `aligned >= raw_addr`, which is non-null (checked above).
         Ok(unsafe { NonNull::new_unchecked(aligned as *mut u8) })
     }
 
@@ -376,6 +384,56 @@ mod tests {
         assert!(os.reserve(page, page * 3).is_err());
         assert!(os.reserve(page, page / 2).is_err());
         assert!(os.reserve(usize::MAX - page + 1, page).is_err());
+    }
+
+    #[test]
+    fn rejected_reserve_records_synthetic_einval() {
+        use crate::{mmap_clear_last_os_error, mmap_last_os_error};
+        #[cfg(unix)]
+        let einval = libc::EINVAL;
+        #[cfg(windows)]
+        let einval = windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32;
+        let os = OsPages::new();
+        mmap_clear_last_os_error();
+        assert!(os.reserve(0, os.page_size()).is_err());
+        assert_eq!(
+            mmap_last_os_error().and_then(|e| e.raw_os_error()),
+            Some(einval)
+        );
+    }
+
+    /// A request that passes the argument checks but exceeds any 64-bit
+    /// user address space: the OS refuses it, the error is recorded, and
+    /// nothing is left reserved.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn os_refused_reserve_records_error() {
+        use crate::{mmap_clear_last_os_error, mmap_last_os_error};
+        let os = OsPages::new();
+        mmap_clear_last_os_error();
+        assert!(os.reserve(1 << 62, SEG).is_err());
+        assert!(mmap_last_os_error().is_some());
+        // The source still works afterwards.
+        let p = os.reserve(SEG, SEG).unwrap();
+        // SAFETY: (p, SEG) is the live reservation just made.
+        assert!(unsafe { os.release(p, SEG) });
+    }
+
+    #[test]
+    fn commit_is_idempotent() {
+        let os = OsPages::new();
+        let p = os.reserve(SEG, SEG).unwrap();
+        let span = 64 << 10;
+        // SAFETY: page-aligned sub-ranges of the live reservation; the
+        // second commit overlaps the first.
+        unsafe {
+            os.commit(p, span).unwrap();
+            *p.as_ptr() = 9;
+            os.commit(p, 2 * span).unwrap();
+            assert_eq!(*p.as_ptr(), 9, "re-commit must keep contents");
+            *p.as_ptr().add(2 * span - 1) = 1;
+            assert!(os.release(p, SEG));
+        }
     }
 
     #[test]

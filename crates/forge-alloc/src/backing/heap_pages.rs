@@ -14,9 +14,11 @@ pub struct PageCalls {
     pub reserve: usize,
     /// Successful `commit` calls.
     pub commit: usize,
-    /// `decommit` calls.
+    /// Successful `decommit` calls (a refused contract violation is not
+    /// counted).
     pub decommit: usize,
-    /// `release` calls.
+    /// Successful `release` calls (a refused contract violation is not
+    /// counted).
     pub release: usize,
     /// Failed `reserve` calls (bad arguments, injected failure, or the
     /// global allocator returning null).
@@ -47,8 +49,10 @@ pub struct PageCalls {
 #[derive(Debug)]
 pub struct HeapPages {
     page: usize,
-    /// Live reservations: `(base address, len, align)`.
-    live: RefCell<Vec<(usize, usize, usize)>>,
+    /// Live reservations: `(base, len, align)`. The base keeps the
+    /// allocation's provenance, so `Drop` frees through the original pointer
+    /// rather than one rebuilt from an integer (which MIRI cannot track).
+    live: RefCell<Vec<(NonNull<u8>, usize, usize)>>,
     calls: Cell<PageCalls>,
     /// Remaining successful `reserve` calls before every call fails;
     /// `None` = never fail.
@@ -163,9 +167,7 @@ impl HeapPages {
         let p = NonNull::new(unsafe { alloc(layout) }).ok_or(AllocError)?;
         let spent = Self::take_budget(&self.reserve_budget);
         debug_assert!(spent);
-        self.live
-            .borrow_mut()
-            .push((p.as_ptr() as usize, len, align));
+        self.live.borrow_mut().push((p, len, align));
         self.bump(|c| c.reserve += 1);
         Ok(p)
     }
@@ -173,6 +175,9 @@ impl HeapPages {
     /// Report a contract violation: panic, unless this thread is already
     /// unwinding (a second panic would abort and hide the first). Then the
     /// caller refuses the operation instead, which is always sound.
+    ///
+    /// Detecting an unwind needs `std`; without the `std` feature a
+    /// violation always panics, so one during unwinding aborts.
     fn violation(msg: core::fmt::Arguments<'_>) {
         #[cfg(feature = "std")]
         if std::thread::panicking() {
@@ -185,18 +190,17 @@ impl HeapPages {
     /// one live reservation. Otherwise reports a [violation](Self::violation)
     /// and returns `false`.
     fn check_range(&self, op: &str, ptr: NonNull<u8>, len: usize) -> bool {
-        let p = ptr.as_ptr() as usize;
+        let p = ptr.as_ptr().addr();
         if len == 0 || p % self.page != 0 || len % self.page != 0 {
             Self::violation(format_args!(
                 "HeapPages::{op}: range {p:#x}+{len:#x} is empty or not page-aligned"
             ));
             return false;
         }
-        let inside = self
-            .live
-            .borrow()
-            .iter()
-            .any(|&(base, rlen, _)| p >= base && p - base <= rlen && len <= rlen - (p - base));
+        let inside = self.live.borrow().iter().any(|&(base, rlen, _)| {
+            let base = base.as_ptr().addr();
+            p >= base && p - base <= rlen && len <= rlen - (p - base)
+        });
         if !inside {
             Self::violation(format_args!(
                 "HeapPages::{op}: range {p:#x}+{len:#x} is not inside a live reservation"
@@ -205,6 +209,12 @@ impl HeapPages {
         inside
     }
 }
+
+// SAFETY: the `NonNull`s in `live` are the bases of global-allocator blocks
+// this `HeapPages` owns exclusively, and the global allocator may free a block
+// on any thread. The other fields (`Cell`, `RefCell`, plain data) are `Send`.
+// Not `Sync`: the `Cell` / `RefCell` bookkeeping is unsynchronised.
+unsafe impl Send for HeapPages {}
 
 impl Default for HeapPages {
     fn default() -> Self {
@@ -219,12 +229,7 @@ impl Drop for HeapPages {
         // MIRI leak error here.
         for (base, len, align) in self.live.get_mut().drain(..) {
             // SAFETY: allocated in `reserve` with exactly this layout.
-            unsafe {
-                dealloc(
-                    base as *mut u8,
-                    Layout::from_size_align_unchecked(len, align),
-                )
-            };
+            unsafe { dealloc(base.as_ptr(), Layout::from_size_align_unchecked(len, align)) };
         }
     }
 }
@@ -268,11 +273,11 @@ unsafe impl PageSource for HeapPages {
     }
 
     unsafe fn release(&self, ptr: NonNull<u8>, len: usize) -> bool {
-        let p = ptr.as_ptr() as usize;
+        let p = ptr.as_ptr().addr();
         let mut live = self.live.borrow_mut();
         let Some(idx) = live
             .iter()
-            .position(|&(base, rlen, _)| base == p && rlen == len)
+            .position(|&(base, rlen, _)| base.as_ptr().addr() == p && rlen == len)
         else {
             drop(live);
             Self::violation(format_args!(
@@ -391,6 +396,29 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "not a live reservation")]
+    fn release_with_wrong_len_panics() {
+        let hp = HeapPages::new();
+        let p = hp.reserve(8192, 4096).unwrap();
+        // SAFETY: deliberately violates the contract; HeapPages refuses
+        // (panics) before touching the block, which `Drop` then frees.
+        unsafe {
+            hp.release(p, 4096);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "not page-aligned")]
+    fn commit_misaligned_panics() {
+        let hp = HeapPages::new();
+        let p = hp.reserve(8192, 4096).unwrap();
+        unsafe {
+            let q = NonNull::new_unchecked(p.as_ptr().add(1));
+            let _ = hp.commit(q, 4096);
+        }
+    }
+
+    #[test]
     fn failures_are_counted() {
         let hp = HeapPages::new();
         assert!(hp.reserve(0, 4096).is_err());
@@ -414,6 +442,26 @@ mod tests {
         let hp = HeapPages::new();
         let _p = hp.reserve(4096, 4096).unwrap();
         hp.set_commit_implicit(false);
+    }
+
+    /// Storing provenance-carrying `NonNull` bases must not cost `Send`.
+    #[test]
+    fn heap_pages_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<HeapPages>();
+    }
+
+    /// `Drop` frees leaked reservations through their original pointers
+    /// (MIRI checks the provenance).
+    #[test]
+    fn drop_frees_leaked_reservations() {
+        let hp = HeapPages::new();
+        let p = hp.reserve(8192, 4096).unwrap();
+        // SAFETY: inside the live reservation.
+        unsafe { p.as_ptr().write(1) };
+        let _ = hp.reserve(4096, 4096).unwrap();
+        assert_eq!(hp.live_reservations(), 2);
+        drop(hp);
     }
 
     #[test]

@@ -40,7 +40,9 @@ use super::non_zero_layout::AllocError;
 ///    is decommitted or its reservation released. Its *contents* are not
 ///    guaranteed: bytes never written since `reserve` (or since the last
 ///    `decommit`) may be uninitialised, so a consumer must write them
-///    before reading them. (`OsPages` happens to hand out zeroed pages;
+///    before reading them. (`OsPages` hands out zeroed pages on a fresh
+///    reservation, and on Linux / Windows after a decommit too, but on
+///    macOS / BSD a decommitted page may keep its old contents;
 ///    `HeapPages` hands out uninitialised memory, which MIRI flags if read.)
 /// 4. [`decommit`](Self::decommit) and [`release`](Self::release) never read,
 ///    write, or change the state of any byte outside the range they are
