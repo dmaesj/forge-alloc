@@ -61,6 +61,19 @@ fn os_refused(what: &str) {
     debug_assert!(false, "SpanHeap: the page source refused a {what}");
 }
 
+/// The free path's class check failed: `found` is the class recorded for
+/// the run, which differs from the class of the layout passed to
+/// `deallocate`. Panics in every build, before any counter changes.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn class_mismatch(found: u8) -> ! {
+    if found == FREE_CLASS {
+        panic!("SpanHeap: deallocate of a block whose run is empty or free (double free?)");
+    }
+    panic!("SpanHeap: deallocate layout does not match the allocation's size class");
+}
+
 /// One call into the page source (see [`HeapInner::src`]). Derefs to `P`; in
 /// debug builds dropping it clears the heap's `in_source` flag.
 struct SourceCall<'a, P: PageSource> {
@@ -307,11 +320,14 @@ impl<P: PageSource> HeapInner<P> {
             let i = (addr & (SEG - 1)) >> SPAN_SHIFT;
             let h = i - (*meta(seg, i)).head_offset as usize;
             let m = meta(seg, h);
-            debug_assert_eq!(
-                (*m).class as usize,
-                c,
-                "SpanHeap: layout does not match the allocation"
-            );
+            // In every build: a layout of another class would index the
+            // wrong capacity and size and corrupt the counters. A free or
+            // cached run records `FREE_CLASS`, so this also stops a free
+            // into an empty run (a double free of its last object).
+            let found = (*m).class;
+            if found as usize != c {
+                class_mismatch(found);
+            }
             let heap = &*((*seg).heap as *const Self);
             heap.check_not_in_source();
             let off = addr - span_base(seg, h).addr();

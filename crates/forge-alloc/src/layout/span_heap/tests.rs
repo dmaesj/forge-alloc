@@ -1291,6 +1291,47 @@ fn cached_run_holds_segment_until_evicted() {
     assert_eq!(hp.live_reservations(), 0);
 }
 
+/// A free with a layout of another class panics in every build, before
+/// any counter changes.
+#[test]
+#[should_panic(expected = "SpanHeap: deallocate layout does not match the allocation's size class")]
+fn layout_mismatch_free_panics() {
+    let hp = HeapPages::new();
+    let h = SpanHeap::new(&hp);
+    let p = alloc(&h, lay(100, 8));
+    let _keep = alloc(&h, lay(100, 8));
+    unsafe { h.deallocate(p, lay(200, 8)) };
+}
+
+/// The same check, release builds included, observed: the counters are
+/// untouched and the block can still be freed correctly. A double free of
+/// a run's last object hits the (now empty, cached) run and panics too.
+#[cfg(feature = "std")]
+#[test]
+fn layout_mismatch_and_last_object_double_free_panic_cleanly() {
+    let hp = HeapPages::new();
+    let h = SpanHeap::new(&hp);
+    let l = lay(100, 8);
+    let p = alloc(&h, l);
+    let before = h.stats();
+    let r = catch(|| unsafe { h.deallocate(p, lay(16, 8)) });
+    let msg = r.unwrap_err();
+    let msg = msg.downcast_ref::<&str>().copied().unwrap_or_default();
+    assert!(
+        msg.contains("does not match the allocation's size class"),
+        "{msg}"
+    );
+    assert_eq!(h.stats(), before);
+    unsafe { h.deallocate(p, l) };
+    assert_eq!(h.stats().in_use, 0);
+    let after = h.stats();
+    let r = catch(|| unsafe { h.deallocate(p, l) });
+    let msg = r.unwrap_err();
+    let msg = msg.downcast_ref::<&str>().copied().unwrap_or_default();
+    assert!(msg.contains("double free"), "{msg}");
+    assert_eq!(h.stats(), after);
+}
+
 /// Two heaps fed the same operation sequence place every block at the same
 /// (segment slot, offset) and make the same syscalls, through cached-run
 /// reuse, eviction, merged decommits and segment release.
