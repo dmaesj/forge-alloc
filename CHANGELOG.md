@@ -23,9 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retired to a FIFO. Cached and retired spans share the
   `keep_committed_spans` budget (default 64 spans = 4 MiB, so a free burst
   of up to 4 MiB makes no syscall); past it, one pass decommits down to
-  half the budget, cached runs first, then queued spans per segment in
-  address order with adjacent spans merged into one call. Fully
-  decommitted segments beyond `keep_empty_segments` are released; commits
+  half the budget, queued spans first (per segment, oldest segment first,
+  in address order with adjacent spans merged into one call), and cached
+  runs, oldest first, only if that is not enough, so a burst in one class
+  does not cost the other classes their cached runs. Fully
+  decommitted segments beyond `keep_empty_segments` are released, in
+  O(log segments) with no other segment's header touched; commits
   are batched (`commit_ahead_spans`). The policy is count-based, so the
   same operation sequence gives the same placement, syscalls and counters
   (`stats() -> SpanHeapStats`: `in_use`, `requested`, `committed`,

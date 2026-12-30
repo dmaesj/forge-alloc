@@ -1,6 +1,6 @@
 # Design: `PageSource` + `SpanHeap` — a growable, decommitting size-classed heap
 
-Status: **r1: reviewed by Determ 2026-12-29; PageSource (§1) approved; M-A done; M-B (SpanHeap small/medium path, counters, §4.1-4.2 policy) implemented 2026-12-29; §4.2 policy revised and §4.4 added 2026-12-30 after a performance audit (§11); M-C (LARGE path, bulk free, `trim`, direct allocator_api2 impl) implemented 2026-12-30, pending adversarial review (deviations in §10, M-C)** (consumer: Determ / determ-kv per-database heaps).
+Status: **r1: reviewed by Determ 2026-12-29; PageSource (§1) approved; M-A done; M-B (SpanHeap small/medium path, counters, §4.1-4.2 policy) implemented 2026-12-29; §4.2 policy revised and §4.4 added 2026-12-30 after a performance audit (§11); M-C (LARGE path, bulk free, `trim`, direct allocator_api2 impl) implemented 2026-12-30, pending adversarial review (deviations in §10, M-C); eviction order and segment release revised after Determ's M-C review (§10, notes 25-27)** (consumer: Determ / determ-kv per-database heaps).
 Date: 2026-12-29 (revised 2026-12-30).
 
 ## 0. Problem and requirements
@@ -250,15 +250,21 @@ so the choice is ASLR-independent):
    Failure → `AllocError`, with heap state unchanged.
 
 Bit search is a few word operations per segment, done only on the cold path,
-over a dense segment table (segment pointer plus a copy of its two bitmaps,
-in creation order) rather than the headers themselves: one scan answers both
+over a dense segment table (segment pointer, creation sequence number `seq`
+and a copy of its two bitmaps, sorted by `seq`, which is creation order)
+rather than the headers themselves: one scan answers both
 steps 1 and 2, and touches no header 4 MiB apart. On a 1 GiB heap (256
 segments) this took a new-run alloc/free cycle from ~7.8 µs to ~0.3 µs.
+A segment finds its own entry by binary search on the `seq` in its header,
+so releasing a segment is that search plus one contiguous `Vec::remove`,
+with no other header written (§10, note 26).
 
 ### 4.2 An emptied run: the class cache, the retire FIFO, the keep budget
 
 *Revised 2026-12-30 (performance audit P-1 / P-2); the M-B rule was "decommit
-the oldest retired span as soon as the count exceeds a 16-span budget".*
+the oldest retired span as soon as the count exceeds a 16-span budget".
+Eviction order revised again 2026-12-30 after Determ's review (§10, note
+25): queued spans before cached runs; it was cached runs first.*
 
 **Class cache.** When a run's last object is freed and its class has no
 cached run, the run stays whole as that class's **cached empty run**
@@ -275,21 +281,29 @@ retire FIFO (a per-segment `queued` bitmap mirrors membership).
 exceeds `keep_committed_spans` (default **64 = 4 MiB**), one pass decommits
 until `held` is at most **`keep_committed_spans / 2`** (the target):
 
-1. **Cached runs first, oldest cached first** (a cache list in caching
-   order). Each evicted run is freed; its lowest spans, as many as `held` is
-   still over the target (counting the run's own spans), are decommitted in
-   one call, and the rest are queued. If the whole run goes and no other
-   cached run is left, that same call extends over queued spans adjacent to
-   the run, lower addresses first, then higher, while `held` is still over
-   the target.
-2. **Then queued spans, by segment:** take the segment of the oldest
+1. **Queued spans first, by segment:** take the segment of the oldest
    queued span (the FIFO head) and decommit that segment's queued spans in
    **address order**, lowest first, one call per maximal contiguous range,
    until the target is reached or the segment has none left; repeat with
    the new FIFO head.
+2. **Then, only if nothing is queued and `held` is still over the target,
+   cached runs, oldest cached first** (a cache list in caching order).
+   An evicted run is freed and its spans queued (after any spans of its
+   segment that become queued because the segment is now unused, note 6),
+   and step 1 decommits them, merged with adjacent queued spans of that
+   segment.
 
 FIFO order picks the segment; address order picks the spans inside it and
-merges them. Decommitting down to half the budget is what makes merging
+merges them. Queued spans go before cached runs because a burst that
+retires many runs of one class should pay for itself out of its own
+retired spans: evicting the other classes' cached runs first would make
+each of them pay `new_run` (and on a large heap the segment-table scan)
+again on its next allocation, for no saving in memory. Cached runs still
+count toward `held`, so the bound on committed free memory is unchanged.
+The cost is at most one more call in a pass that must also evict a cached
+run: its spans can no longer share a call with queued neighbours
+decommitted earlier in the pass (a teardown to zero pays one extra call
+for the class's cached run). Decommitting down to half the budget is what makes merging
 possible: a pass returns many spans at once, so adjacent ones share a call,
 where a rule that only removes the one-retire excess pays a call per retire
 (the audit measured ~33 calls per 4096-object burst at the old 16-span
@@ -343,7 +357,7 @@ A 1.4 GB flush costs ≈ one syscall per segment (~350) instead of ~22k per span
 everything free and release every empty segment). Both must handle the
 class cache of §4.2: a retire during a guard may still cache its run
 (caching makes no syscall), the end-of-guard pass applies the keep budget
-with cached runs evicted first, and `trim` evicts every cached run before
+(queued spans first, cached runs only if still over), and `trim` evicts every cached run before
 decommitting.
 
 ### 4.4 Free-path class check
@@ -500,10 +514,10 @@ Deviations from the text above, and choices where it left room:
 1. **No `P = OsPages` default.** `OsPages` exists only with `std` on Unix / Windows, so a default would not compile elsewhere. `pub type OsSpanHeap = SpanHeap<OsPages>` under that cfg instead.
 2. **Gate.** forge-alloc has no `alloc` feature (it always links `alloc`), so `SpanHeap` is compiled wherever `target_has_atomic = "ptr"` holds (the heap id comes from a global atomic counter; `AtomicU64` where available, else `AtomicUsize`). It builds on `thumbv7em-none-eabihf` and `wasm32-unknown-unknown`.
 3. **§3 numbers.** The run rule of §3.1 gives 40 KiB → k = 2 (3 objects, 8 KiB = 6.25% tail), not the k = 5 of the example. Four classes per doubling bound internal waste by 20% (e.g. 2049 B → 2560 B), not the 12.5% "above 2 KiB" of §3; ≤ 12.5% is the run tail bound. The tables follow the rules; the unit tests pin both.
-4. **`SpanMeta` encoding.** The list links are `Option<NonNull<SpanMeta>>` (the "encoding TBD"); a span also stores its own index (`idx`) and a `flags` word (`FLAG_CACHED` on a cached run's head, which then keeps its class index in `bump`). Still 32 bytes (`align(32)`, const-asserted); the header is 2112 bytes. `SegmentHeader` adds `heap_id`, an `empty` flag, its segment-table `slot` and a `queued` bitmap (retire-FIFO membership, a subset of `committed_free`); `magic_kind` is a single `SEGMENT` magic until LARGE exists.
+4. **`SpanMeta` encoding.** The list links are `Option<NonNull<SpanMeta>>` (the "encoding TBD"); a span also stores its own index (`idx`) and a `flags` word (`FLAG_CACHED` on a cached run's head, which then keeps its class index in `bump`). Still 32 bytes (`align(32)`, const-asserted); the header is 2112 bytes. `SegmentHeader` adds `heap_id`, an `empty` flag, its segment-table `slot` (replaced by a creation `seq`, note 26) and a `queued` bitmap (retire-FIFO membership, a subset of `committed_free`); `magic_kind` is a single `SEGMENT` magic until LARGE exists.
 5. **Commit-ahead only with explicit commit.** With an implicit-commit source (Unix) there is no syscall to batch, and counting untouched spans as committed would inflate `committed` and cost `MADV_DONTNEED` calls on memory never touched. So the run alone is counted. If an ahead commit is refused, the heap retries with exactly the run's spans before giving up.
 6. **Prefetched spans when a segment empties.** When a retire (or a cached-run eviction) leaves every data span of a segment free, its prefetched (committed-ahead, never used) spans are queued in the retire FIFO too, so the keep budget can return them and the segment can be released. Otherwise they would stay committed until the heap drops.
-7. **Which spans a decommit covers.** Superseded on 2026-12-30 by the rule of §4.2 (cached runs first; then, per segment chosen by the FIFO head, queued spans in address order down to half the budget). M-B's rule took the oldest queued span and extended it over queued neighbours only up to the excess, so each retire over budget paid its own call.
+7. **Which spans a decommit covers.** Superseded on 2026-12-30 by the rule of §4.2 (per segment chosen by the FIFO head, queued spans in address order down to half the budget; cached runs then, or, before note 25, first). M-B's rule took the oldest queued span and extended it over queued neighbours only up to the excess, so each retire over budget paid its own call.
 8. **Refused decommit.** The spans leave the FIFO and stay committed-free (like prefetched spans; reusable without a commit, re-queued only when a later retire or eviction empties their segment). This keeps the loop finite; the spans stay counted in `committed`. If the segment was already fully free when the decommit was refused, nothing re-queues them until a run is placed there and retired again, so that segment keeps those spans committed and is not released before the heap drops.
 9. **Release choice.** When a segment becomes empty and more than `keep_empty_segments` are empty, that segment is released. A refused release leaves it linked, empty and counted.
 10. **Counters.** `commit_calls` / `decommit_calls` / `release_calls` count successful calls only, so a failed allocation leaves `stats()` unchanged. `os_failures` counts refused `decommit` / `release` calls, including the cleanup release of a fresh segment after a refused commit (the only case where a failed allocation changes `stats()`). `SpanHeapStats` is `#[non_exhaustive]`.
@@ -517,9 +531,9 @@ Deviations from the text above, and choices where it left room:
 
 Built in the same module (`heap.rs`: LARGE path, guard, `trim`; `mod.rs`: `BulkFree`, `trim`, the direct `allocator_api2` impl); tests in `tests.rs`, `tests/span_heap_model.rs` (LARGE blocks, guards and `trim` against the model), `tests/span_heap_std_compat.rs` (direct impl), `tests/span_heap_os.rs` (LARGE, guard and `trim` over `OsPages`).
 
-16. **End of a guard = the §4.2 keep pass, no dirty list.** §4.3 said: per dirty segment, release it if empty, else decommit its maximal free ranges, then apply the budgets. As built, retires inside a guard skip the budget, and ending the last guard runs the §4.2 pass once: cached runs first (oldest first), then queued spans segment by segment (the segment of the FIFO head), in address order, one call per maximal contiguous range, down to `keep_committed_spans / 2`; segments left fully decommitted are released beyond `keep_empty_segments`. Why: the retire FIFO already lists exactly the spans retired (in retire order) and the pass costs O(calls it makes), never O(all segments), so a dirty list adds nothing. And Determ takes a guard on every eviction pass, DEL and expiry sweep (r2): decommitting *everything* a small guarded DEL freed would refault on the next insert, the P-1 cost of §11. A flush still returns all but `keep/2` spans (2 MiB by default) in about one call per segment; `trim()` returns the rest. A guard with nothing over budget costs one branch.
+16. **End of a guard = the §4.2 keep pass, no dirty list.** §4.3 said: per dirty segment, release it if empty, else decommit its maximal free ranges, then apply the budgets. As built, retires inside a guard skip the budget, and ending the last guard runs the §4.2 pass once: queued spans segment by segment (the segment of the FIFO head), in address order (cached runs, oldest first, only if still over the target; cached runs first until note 25), one call per maximal contiguous range, down to `keep_committed_spans / 2`; segments left fully decommitted are released beyond `keep_empty_segments`. Why: the retire FIFO already lists exactly the spans retired (in retire order) and the pass costs O(calls it makes), never O(all segments), so a dirty list adds nothing. And Determ takes a guard on every eviction pass, DEL and expiry sweep (r2): decommitting *everything* a small guarded DEL freed would refault on the next insert, the P-1 cost of §11. A flush still returns all but `keep/2` spans (2 MiB by default) in about one call per segment; `trim()` returns the rest. A guard with nothing over budget costs one branch.
 17. **`trim` keeps `keep_empty_segments`.** §4.3 said `trim` uses keep budgets of 0 and releases every empty segment. As agreed with Determ, it ignores `keep_committed_spans` but releases fully decommitted segments only down to `keep_empty_segments`, and it decommits every committed free span, not only queued ones: cached runs, retired spans, spans committed ahead (§4.1) and spans left by an earlier refused decommit. So afterwards only spans of runs with live objects, header pages (at most `keep_empty_segments` segments with nothing live) and live LARGE blocks stay committed. Order: segments in creation order, ranges in address order. A refusal is counted and the pass goes on; the debug assertion fires once, after the pass. `trim` inside a guard returns what the guard has let accumulate; later frees in that guard wait for its end. It also retries the release of LARGE reservations whose release was refused (note 20).
-18. **LARGE geometry.** The object starts at `round_up(header pages, align)` (§3.4 said `max(page, align)`; the same for page ≥ 4 KiB, but the 2144-byte header needs several pages on a smaller page size). The reservation is `round_up(offset + round_up(size, 4096), page)` bytes, so the reported length (`round_up(size, 4096)`, also `class_size` and the `in_use` share) always fits, whatever the page size. `align >= SEG` is refused (`AllocError`, `class_size = None`); a page size above `SPAN` fails LARGE too. A LARGE header is a `SegmentHeader` with magic `LARGE` whose 64 span entries record a `LARGE_CLASS` marker, so a free of a LARGE block with a size-class layout fails the ordinary class check (§4.4) with no extra branch, and LARGE detection on the free and allocate paths is the branch that used to reject an unserved layout: the size-class path gains no instruction. The header grew from 2112 to 2144 bytes (`large_freed`, `large_len`, `large_size`); LARGE reservations live in a separate table (swap-remove, slot in the header), not in the segment table, and are not counted in `segments` (new `SpanHeapStats::large_reservations`). No `NoHugePages` advice: a LARGE block is never partly decommitted. With an implicit-commit source the whole reservation still counts in `committed`.
+18. **LARGE geometry.** The object starts at `round_up(header pages, align)` (§3.4 said `max(page, align)`; the same for page ≥ 4 KiB, but the 2144-byte header needs several pages on a smaller page size). The reservation is `round_up(offset + round_up(size, 4096), page)` bytes, so the reported length (`round_up(size, 4096)`, also `class_size` and the `in_use` share) always fits, whatever the page size. `align >= SEG` is refused (`AllocError`, `class_size = None`); a page size above `SPAN` fails LARGE too. A LARGE header is a `SegmentHeader` with magic `LARGE` whose 64 span entries record a `LARGE_CLASS` marker, so a free of a LARGE block with a size-class layout fails the ordinary class check (§4.4) with no extra branch, and LARGE detection on the free and allocate paths is the branch that used to reject an unserved layout: the size-class path gains no instruction. The header grew from 2112 to 2144 bytes (`large_freed`, `large_len`, `large_size`); LARGE reservations live in a separate table (swap-remove, `large_slot` in the header), not in the segment table, and are not counted in `segments` (new `SpanHeapStats::large_reservations`). No `NoHugePages` advice: a LARGE block is never partly decommitted. With an implicit-commit source the whole reservation still counts in `committed`.
 19. **LARGE free check.** In every build: the header must be a LARGE header (a LARGE or unservable layout for a size-class block panics with the class-mismatch message), its 4096-rounded size must equal the layout's, and the object offset must equal the one the layout's alignment gives; all before any counter changes. `requested` subtracts the caller's size, like the size-class path.
 20. **Refused LARGE release** (clause 7). The block is freed (counters updated), the reservation is kept, still counted in `committed` / `reserved`, flagged `large_freed`, and `os_failures` counts it (debug assertion as usual). `trim` and the heap's drop retry the release. A second free of that block panics ("double free"); once the reservation is released, a double free is undefined behaviour like any other.
 21. **LARGE free inside a guard is released at once.** Each LARGE block is its own reservation, so deferring its release batches nothing.
@@ -528,6 +542,27 @@ Built in the same module (`heap.rs`: LARGE path, guard, `trim`; `mod.rs`: `BulkF
 24. **Guard API.** `SpanHeap::bulk_free(&self) -> BulkFree<P>` (`#[must_use]`, owns a handle, nests via a depth counter, `BulkFree::heap()`), `SpanHeap::trim(&self)`. The depth is decremented before the pass, so a panic in it leaves the heap out of bulk mode. Leaking a guard leaks its handle, so the heap is never dropped and its segments and LARGE reservations are never released (the budget also stays suspended; `trim` still works). The end-of-guard pass skips its refusal assertion while unwinding only with `std`; without it the panic state cannot be queried.
 
 `forge-bench` `span_heap` before M-C (`94b3bad`, criterion medians per alloc + free pair, Windows 11 native): (a) LIFO 13.9 ns, (b) random free 15.3 ns, (c) churn 81 ns. The size-class paths gain no branch (LARGE takes the branch that rejected unserved layouts); the after-M-C run is pending.
+
+### Revision after Determ's M-C review (2026-12-30)
+
+25. **Eviction order: queued spans before cached runs** (§4.2). The pass used to evict every cached run, oldest first and across all classes, before touching the retire FIFO, so one large free burst in a single class cost every other class its cached run, and each of them paid `new_run` again on its next allocation. Now the pass decommits queued spans first (FIFO picks the segment, address order and merging inside it, as before) and evicts cached runs, oldest first, only if `held` is still over the target. Cached runs still count toward `held`, so the cap on committed free memory is unchanged; `trim` is unchanged (it returns everything). The old eviction's own merge (decommit the evicted run's lowest spans in one call, extended over adjacent queued spans once the last cached run went) is gone rather than reworked: an eviction now only happens with the FIFO empty, so it frees the run and queues its spans (after any of the segment's spans that become queued because the segment is now unused, note 6), and the queued pass decommits them in address order, which merges the run with those neighbours in one call. Cost: a pass that has to evict a cached run cannot merge it with queued neighbours decommitted earlier in the same pass, so a teardown to zero pays one more call for the class's cached run (`bulk_free_defers_to_one_call_per_segment`: 3 segments now 4 calls, not 3). Placement and syscalls still depend only on the operation sequence.
+26. **Segment release in O(log segments), placement unchanged.** The header's `slot: u32` (the entry's index in the segment table, rewritten in every later header when a segment was released: O(segments) scattered header writes per release) is replaced by a creation sequence number `seq: u64`, stored in the header and in the table entry; LARGE headers keep their LARGE-table index in a separate `large_slot: u32`. The table stays sorted by `seq`, which is creation order, so the run search and therefore placement are exactly as before. A segment finds its entry with `binary_search_by_key` on `seq` (`sync`, release); release is that search plus `Vec::remove` (one contiguous move), with no header written. `check_invariants` and the debug table check verify the sort order and `seq` against each header. The header stays 2144 bytes on 64-bit targets (`seq` takes `slot`'s place and its padding; `large_slot` fits in the padding before the 32-byte-aligned span array). Every `sync` (once per run built, retired or decommitted, all cold paths) is now a binary search instead of an index.
+27. **Doc and test items.** `class_size` documents that it can return `Some` for a layout allocation still refuses (page size above 64 KiB, so no header fits; a LARGE reservation length that overflows), which no live block can have. `SpanHeapStats::committed` documents that a LARGE block counts its whole reservation (header pages, alignment gap, untouched pages), so `committed` is not `in_use` plus a constant. New test `trim_with_survivors_keeps_live_runs_and_returns_the_rest`.
+
+`forge-bench` `span_heap`, Windows 11 native, criterion medians (before = `4fe382b`, after = this revision, same machine, run back to back): two alternating before/after runs, ns per alloc + free pair (per iteration for the release case).
+
+| workload | before (run 1 / run 2) | after (run 1 / run 2) |
+|---|---|---|
+| (a) mixed 16-1024 B, 4096 LIFO | 16.0 / 17.0 | 16.0 / 15.9 |
+| (b) mixed 16-1024 B, 4096 random free | 18.2 / 19.0 | 18.9 / 18.9 |
+| (c) churn, 100k live | 119 / 153 | 144 / 143 |
+| one-object cycle, empty heap, 64 B | 27.0 / 27.8 | 26.7 / 26.9 |
+| one-object cycle, empty heap, 64 KiB | 27.3 / 27.8 | 27.5 / 27.6 |
+| one-object cycle, 1 GiB pre-filled, 64 B | 26.4 / 27.1 | 27.2 / 26.2 |
+| one-object cycle, 1 GiB pre-filled, 64 KiB | 27.7 / 28.2 | 27.4 / 27.4 |
+| release: empty the 8 oldest of 256 segments in a guard, end it (µs per iteration) | 757 / 790 | 672 / 689 |
+
+(a), (b) and the one-object cycles make no budget pass and do not touch the changed code; they are unchanged within noise. Churn (c) varies run to run as before (§11). The release case is ~12% faster: the guard's end makes ~8 decommits and 6 releases, whose syscalls dominate; what went is the renumbering of up to ~250 headers 4 MiB apart per release.
 
 ## 11. Policy revision after the performance audit (2026-12-30)
 

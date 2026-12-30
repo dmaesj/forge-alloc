@@ -101,6 +101,13 @@ pub struct SpanHeapStats {
     /// pages + LARGE reservations (each wholly committed). With an
     /// implicit-commit source (Unix) this counts the spans the heap treats
     /// as committed: spans it has used and not yet decommitted.
+    ///
+    /// A LARGE block counts its whole reservation: the header pages, the
+    /// gap that aligns the object, and the pages past its 4096-rounded
+    /// size up to the page size, even those the object never touches. So
+    /// `committed` is not [`in_use`](Self::in_use) plus a constant: for a
+    /// LARGE block the difference depends on its alignment and on the
+    /// page size.
     pub committed: usize,
     /// Bytes reserved: segments · 4 MiB + LARGE reservations.
     pub reserved: usize,
@@ -291,9 +298,18 @@ impl<P: PageSource> SpanHeap<P> {
     /// [`usable_size`](Allocator::usable_size) and the length the forge
     /// [`Allocator::allocate`] reports. For a LARGE layout (size above
     /// 1 MiB or alignment above 64 KiB) it is the size rounded up to 4096
-    /// (a fixed constant, not the page size). `None` if no block can have
+    /// (a fixed constant, not the page size). `None` if no heap can serve
     /// `layout` (alignment of 4 MiB or more). A pure function of the class
     /// table.
+    ///
+    /// It does not depend on the page source, so it can return `Some` for
+    /// a layout that allocation still refuses with [`AllocError`]: any
+    /// layout when the source's page size exceeds 64 KiB (spans must be
+    /// page multiples, so such a heap serves nothing), and a LARGE layout
+    /// whose reservation length (header pages, alignment offset and
+    /// rounded size) overflows `usize`. No live block ever has such a
+    /// layout, so for every block the heap has issued, `class_size` is
+    /// exactly what it counts.
     pub fn class_size(layout: NonZeroLayout) -> Option<usize> {
         let (size, align) = (layout.size().get(), layout.align().get());
         match class_index(size, align) {
