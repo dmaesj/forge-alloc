@@ -797,3 +797,58 @@ fn every_class_round_trips() {
     }
     assert_eq!(h.stats().in_use, 0);
 }
+
+/// A page source that breaks `PageSource` safety clause 6: its `commit`
+/// allocates from the heap that is calling it. Without the guard this handed
+/// the same block to the inner and the outer call (found in review).
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "re-entered from inside its PageSource")]
+fn reentrant_page_source_is_caught_in_debug() {
+    use alloc::rc::Rc;
+    use core::cell::RefCell;
+
+    type Slot = Rc<RefCell<Option<SpanHeap<Reentrant>>>>;
+    struct Reentrant {
+        inner: HeapPages,
+        heap: Slot,
+    }
+    // SAFETY: forwards to `HeapPages` except for the deliberate clause-6
+    // violation this test exists to catch.
+    unsafe impl PageSource for Reentrant {
+        fn page_size(&self) -> usize {
+            self.inner.page_size()
+        }
+        fn reserve(&self, len: usize, align: usize) -> Result<NonNull<u8>, AllocError> {
+            self.inner.reserve(len, align)
+        }
+        unsafe fn commit(&self, ptr: NonNull<u8>, len: usize) -> Result<(), AllocError> {
+            // Take the handle out first so the heap is not kept alive by a cycle.
+            if let Some(h) = self.heap.borrow_mut().take() {
+                let _ = h.allocate(lay(16, 8));
+            }
+            // SAFETY: forwarded.
+            unsafe { self.inner.commit(ptr, len) }
+        }
+        unsafe fn decommit(&self, ptr: NonNull<u8>, len: usize) -> bool {
+            // SAFETY: forwarded.
+            unsafe { self.inner.decommit(ptr, len) }
+        }
+        unsafe fn release(&self, ptr: NonNull<u8>, len: usize) -> bool {
+            // SAFETY: forwarded.
+            unsafe { self.inner.release(ptr, len) }
+        }
+        fn commit_is_implicit(&self) -> bool {
+            self.inner.commit_is_implicit()
+        }
+    }
+
+    let slot: Slot = Rc::new(RefCell::new(None));
+    let heap = SpanHeap::new(Reentrant {
+        inner: HeapPages::new().explicit_commit(),
+        heap: slot.clone(),
+    });
+    *slot.borrow_mut() = Some(heap.clone());
+    // The first allocation reserves a segment and commits it: re-entry.
+    let _ = heap.allocate(lay(16, 8));
+}

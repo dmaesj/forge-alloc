@@ -49,12 +49,39 @@ fn os_refused(what: &str) {
     debug_assert!(false, "SpanHeap: the page source refused a {what}");
 }
 
+/// One call into the page source (see [`HeapInner::src`]). Derefs to `P`; in
+/// debug builds dropping it clears the heap's `in_source` flag.
+struct SourceCall<'a, P: PageSource> {
+    heap: &'a HeapInner<P>,
+}
+
+impl<P: PageSource> core::ops::Deref for SourceCall<'_, P> {
+    type Target = P;
+    #[inline]
+    fn deref(&self) -> &P {
+        &self.heap.pages
+    }
+}
+
+impl<P: PageSource> Drop for SourceCall<'_, P> {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        self.heap.in_source.set(false);
+    }
+}
+
 pub(crate) struct HeapInner<P: PageSource> {
     /// Per-class list of runs with a free object; the head is allocated from.
     nonfull: [Cell<Option<NonNull<SpanMeta>>>; NUM_CLASSES],
     in_use: Counter,
     requested: Counter,
     pages: P,
+    /// Set while a `PageSource` method runs (debug builds). A source that
+    /// re-enters this heap breaks `PageSource` safety clause 6; the entry
+    /// points check this flag and panic instead of corrupting the heap.
+    #[cfg(debug_assertions)]
+    in_source: Cell<bool>,
     /// `pages.commit_is_implicit()`, cached (constant by contract).
     implicit: bool,
     /// Committed bytes at the start of each segment for its header (page
@@ -91,6 +118,8 @@ impl<P: PageSource> HeapInner<P> {
             requested: Counter::default(),
             implicit: pages.commit_is_implicit(),
             pages,
+            #[cfg(debug_assertions)]
+            in_source: Cell::new(false),
             hdr_bytes,
             cfg,
             id,
@@ -112,6 +141,28 @@ impl<P: PageSource> HeapInner<P> {
 
     pub(crate) fn pages(&self) -> &P {
         &self.pages
+    }
+
+    /// The page source, for one call. In debug builds the returned guard
+    /// marks the heap as inside its source until the call finishes.
+    #[inline]
+    fn src(&self) -> SourceCall<'_, P> {
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(!self.in_source.get(), "SpanHeap: nested PageSource call");
+            self.in_source.set(true);
+        }
+        SourceCall { heap: self }
+    }
+
+    /// Panic (debug builds) if the page source re-entered this heap.
+    #[inline(always)]
+    fn check_not_in_source(&self) {
+        #[cfg(debug_assertions)]
+        assert!(
+            !self.in_source.get(),
+            "SpanHeap re-entered from inside its PageSource (PageSource safety clause 6)"
+        );
     }
 
     pub(crate) fn config(&self) -> SpanHeapConfig {
@@ -146,6 +197,7 @@ impl<P: PageSource> HeapInner<P> {
     /// Allocate one object of class `c`, accounting `req` requested bytes.
     #[inline]
     pub(crate) fn alloc(&self, c: usize, req: usize) -> Result<NonNull<u8>, AllocError> {
+        self.check_not_in_source();
         let run = match self.nonfull[c].get() {
             Some(r) => r,
             None => self.new_run(c)?,
@@ -218,6 +270,7 @@ impl<P: PageSource> HeapInner<P> {
                 "SpanHeap: layout does not match the allocation"
             );
             let heap = &*((*seg).heap as *const Self);
+            heap.check_not_in_source();
             let off = addr - span_base(seg, h).addr();
             // Checked before `object_index`, which is exact only for
             // multiples of the class (its own debug check would fire first
@@ -425,9 +478,9 @@ impl<P: PageSource> HeapInner<P> {
         // SAFETY: spans `j .. j + n` are free, inside the reservation, and
         // `SPAN` is a multiple of the page size (`hdr_bytes != 0`).
         let base = unsafe { NonNull::new_unchecked(span_base(seg, j)) };
-        let n = if unsafe { self.pages.commit(base, n * SPAN) }.is_ok() {
+        let n = if unsafe { self.src().commit(base, n * SPAN) }.is_ok() {
             n
-        } else if n > k && unsafe { self.pages.commit(base, k * SPAN) }.is_ok() {
+        } else if n > k && unsafe { self.src().commit(base, k * SPAN) }.is_ok() {
             k
         } else {
             return Err(AllocError);
@@ -502,12 +555,12 @@ impl<P: PageSource> HeapInner<P> {
     /// the reservation leaks and `os_failures` counts it).
     #[cold]
     fn new_segment_run(&self, c: usize, k: usize) -> Result<NonNull<SpanMeta>, AllocError> {
-        let base = self.pages.reserve(SEG, SEG)?;
+        let base = self.src().reserve(SEG, SEG)?;
         debug_assert_eq!(base.as_ptr().addr() % SEG, 0);
         let seg = base.as_ptr().cast::<SegmentHeader>();
         let fail = |this: &Self| {
             // SAFETY: the reservation just made, holding nothing.
-            if !unsafe { this.pages.release(base, SEG) } {
+            if !unsafe { this.src().release(base, SEG) } {
                 this.os_failures.add(1);
                 os_refused("release");
             }
@@ -515,7 +568,7 @@ impl<P: PageSource> HeapInner<P> {
         };
         if !self.implicit {
             // SAFETY: a page-rounded prefix of the fresh reservation.
-            if unsafe { self.pages.commit(base, self.hdr_bytes) }.is_err() {
+            if unsafe { self.src().commit(base, self.hdr_bytes) }.is_err() {
                 return fail(self);
             }
         }
@@ -529,7 +582,7 @@ impl<P: PageSource> HeapInner<P> {
         let _ = base.as_ptr().expose_provenance();
         if self.cfg.no_huge_pages {
             // SAFETY: the whole live reservation.
-            unsafe { self.pages.advise(base, SEG, PageHint::NoHugePages) };
+            unsafe { self.src().advise(base, SEG, PageHint::NoHugePages) };
         }
         let prev = self.seg_tail.get();
         // SAFETY: the header pages are committed and writable; nothing else
@@ -657,7 +710,7 @@ impl<P: PageSource> HeapInner<P> {
                 }
                 let n = hi - lo;
                 let base = NonNull::new_unchecked(span_base(seg, lo));
-                if self.pages.decommit(base, n * SPAN) {
+                if self.src().decommit(base, n * SPAN) {
                     self.decommit_calls.add(1);
                     self.committed.sub(n * SPAN);
                     (*seg).committed_free &= !range_mask(lo, n);
@@ -700,7 +753,7 @@ impl<P: PageSource> HeapInner<P> {
         unsafe {
             let (next, prev) = ((*seg).next, (*seg).prev);
             let base = NonNull::new_unchecked(seg.cast::<u8>());
-            if !self.pages.release(base, SEG) {
+            if !self.src().release(base, SEG) {
                 self.os_failures.add(1);
                 os_refused("release");
                 return;
@@ -733,7 +786,7 @@ impl<P: PageSource> Drop for HeapInner<P> {
             // release.
             unsafe {
                 s = (*seg.as_ptr()).next;
-                if self.pages.release(seg.cast(), SEG) {
+                if self.src().release(seg.cast(), SEG) {
                     self.release_calls.add(1);
                 } else {
                     self.os_failures.add(1);
