@@ -63,6 +63,15 @@ pub enum PageHint {
 ///    given.
 /// 5. [`commit_is_implicit`](Self::commit_is_implicit) returns the same value
 ///    for the lifetime of `self`, so a consumer may cache it.
+/// 6. **No re-entry.** No method of `self` calls back into a consumer that
+///    is using this source (for example by allocating from, or freeing
+///    into, a heap built on it), directly or indirectly. A consumer calls
+///    its source while its own bookkeeping is half-updated; a callback that
+///    re-entered it could see that state and, for instance, receive a block
+///    that is also being handed out by the outer call.
+/// 7. When [`release`](Self::release) returns `false`, the reservation is
+///    unchanged: still reserved, still committed where it was, and still
+///    usable by the caller, who may retry the release later.
 ///
 /// # Demand paging and overcommit
 ///
@@ -124,8 +133,10 @@ pub unsafe trait PageSource {
 
     /// Release a whole reservation, committed or not.
     ///
-    /// Returns `false` if the OS refused; the address space is then leaked
-    /// (it is never handed out again).
+    /// Returns `false` if the OS refused. The reservation is then unchanged
+    /// and still live (safety clause 7): the caller may keep using it and
+    /// retry the release later; if it never succeeds the address space is
+    /// leaked.
     ///
     /// # Safety
     ///
