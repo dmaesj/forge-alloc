@@ -354,6 +354,36 @@ unsafe impl<A: crate::Allocator> allocator_api2::alloc::Allocator for StdCompat<
         }
     }
 
+    /// Routed through `grow` (rather than the allocator-api2
+    /// default of `allocate_zeroed` + copy + free, which never resizes in
+    /// place), then zeroes the new tail `old.size()..new.size()`. Growing
+    /// from a zero-sized block is a plain `allocate_zeroed`.
+    #[inline]
+    unsafe fn grow_zeroed(
+        &self,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        if old.size() == 0 {
+            // Nothing to keep, nothing to free (`ptr` is dangling).
+            return self.allocate_zeroed(new);
+        }
+        // SAFETY: forwarded; the caller upholds allocator-api2's grow
+        // contract, which is the same as grow_zeroed's.
+        let block = unsafe { self.grow(ptr, old, new) }?;
+        // SAFETY: `grow` returned a block of exactly `new.size() >= old.size()`
+        // writable bytes, so `old.size()..new.size()` is in bounds.
+        unsafe {
+            core::ptr::write_bytes(
+                block.cast::<u8>().as_ptr().add(old.size()),
+                0,
+                new.size() - old.size(),
+            );
+        }
+        Ok(block)
+    }
+
     #[inline]
     unsafe fn shrink(
         &self,
@@ -644,6 +674,88 @@ mod tests {
         assert!(result.is_ok(), "ZST → ZST shrink should succeed");
         let slice = result.unwrap();
         assert_eq!(slice.len(), 0);
+    }
+
+    /// `StdCompat::grow_zeroed` must resize through the inner `grow` (so an
+    /// in-place inner keeps the pointer), keep the old bytes, and zero
+    /// exactly the new tail, including on the ZST and alignment-change paths.
+    #[test]
+    fn stdcompat_grow_zeroed_goes_through_inner_grow() {
+        use allocator_api2::alloc::Allocator as A2;
+        use core::cell::Cell;
+
+        const CAP: usize = 64;
+        const JUNK: u8 = 0xAA;
+        fn cap_layout() -> Layout {
+            Layout::from_size_align(CAP, 64).unwrap()
+        }
+        /// 64-byte, 64-aligned junk-filled blocks; `grow` is in place.
+        #[derive(Default)]
+        struct InPlace {
+            grows: Cell<usize>,
+        }
+        unsafe impl crate::Deallocator for InPlace {
+            unsafe fn deallocate(&self, ptr: NonNull<u8>, _layout: NonZeroLayout) {
+                // SAFETY: allocated below with `cap_layout()`.
+                unsafe { alloc::alloc::dealloc(ptr.as_ptr(), cap_layout()) };
+            }
+        }
+        unsafe impl crate::Allocator for InPlace {
+            fn allocate(&self, layout: NonZeroLayout) -> Result<NonNull<[u8]>, AllocError> {
+                assert!(layout.size().get() <= CAP && layout.align().get() <= 64);
+                // SAFETY: non-zero size.
+                let p =
+                    NonNull::new(unsafe { alloc::alloc::alloc(cap_layout()) }).ok_or(AllocError)?;
+                // SAFETY: `p` is valid for CAP bytes.
+                unsafe { p.as_ptr().write_bytes(JUNK, CAP) };
+                Ok(NonNull::slice_from_raw_parts(p, CAP))
+            }
+            unsafe fn grow(
+                &self,
+                ptr: NonNull<u8>,
+                _old: NonZeroLayout,
+                new: NonZeroLayout,
+            ) -> Result<NonNull<[u8]>, AllocError> {
+                assert!(new.size().get() <= CAP);
+                self.grows.set(self.grows.get() + 1);
+                Ok(NonNull::slice_from_raw_parts(ptr, CAP))
+            }
+        }
+
+        let s = StdCompat::new(InPlace::default());
+        let l4 = Layout::from_size_align(4, 8).unwrap();
+        let l16 = Layout::from_size_align(16, 8).unwrap();
+        let l32_32 = Layout::from_size_align(32, 32).unwrap();
+        let bytes = |b: NonNull<[u8]>| unsafe {
+            core::slice::from_raw_parts(b.cast::<u8>().as_ptr(), b.len())
+        };
+        unsafe {
+            let b = s.allocate(l4).unwrap();
+            b.cast::<u8>()
+                .as_ptr()
+                .copy_from([1u8, 2, 3, 4].as_ptr(), 4);
+            // Same alignment: in place through the inner `grow`.
+            let g = s.grow_zeroed(b.cast(), l4, l16).unwrap();
+            assert_eq!(g.cast::<u8>(), b.cast::<u8>(), "must grow in place");
+            assert_eq!(s.inner().grows.get(), 1);
+            assert_eq!(bytes(g), &[1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            // Alignment change: relocated, still zero-extended.
+            let r = s.grow_zeroed(g.cast(), l16, l32_32).unwrap();
+            assert_eq!(r.len(), 32);
+            assert_eq!(&bytes(r)[..4], &[1, 2, 3, 4]);
+            assert!(bytes(r)[4..].iter().all(|&x| x == 0));
+            s.deallocate(r.cast(), l32_32);
+            // From a ZST: all zero.
+            let zst = Layout::from_size_align(0, 8).unwrap();
+            let z = s.allocate(zst).unwrap();
+            let n = s.grow_zeroed(z.cast(), zst, l16).unwrap();
+            assert_eq!(n.len(), 16);
+            assert!(bytes(n).iter().all(|&x| x == 0));
+            s.deallocate(n.cast(), l16);
+            // ZST -> ZST: no inner call.
+            let zz = s.grow_zeroed(z.cast(), zst, zst).unwrap();
+            assert_eq!(zz.len(), 0);
+        }
     }
 
     /// `StdCompat::allocate_zeroed` must reach the inner allocator's own
