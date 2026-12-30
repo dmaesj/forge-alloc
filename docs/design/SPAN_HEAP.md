@@ -1,7 +1,7 @@
 # Design: `PageSource` + `SpanHeap` — a growable, decommitting size-classed heap
 
-Status: **r1: reviewed by Determ 2026-12-29; PageSource (§1) approved; M-A done; M-B (SpanHeap small/medium path, counters, §4.1-4.2 policy) implemented 2026-12-29, pending adversarial review** (consumer: Determ / determ-kv per-database heaps).
-Date: 2026-12-29.
+Status: **r1: reviewed by Determ 2026-12-29; PageSource (§1) approved; M-A done; M-B (SpanHeap small/medium path, counters, §4.1-4.2 policy) implemented 2026-12-29, pending adversarial review; §4.2 policy revised and §4.4 added 2026-12-30 after a performance audit (§11)** (consumer: Determ / determ-kv per-database heaps).
+Date: 2026-12-29 (revised 2026-12-30).
 
 ## 0. Problem and requirements
 
@@ -197,9 +197,11 @@ alloc(size):   c = class(size); r = heap.nonfull[c]
                if r: pop r.free_head, else carve at r.bump; live += 1
                      if live == capacity: unlink r from nonfull[c]
                else: new_run(c)  (cold)
-free(ptr):     locate (§2.2); push onto free list; live -= 1
+free(ptr):     locate (§2.2); check r.class == c (every build, §4.4)
+               push onto free list; live -= 1
                if live was capacity: link r into nonfull[c]
-               if live == 0: retire_run(r)  (cold, §4)
+               if live == 0: cache r as class c's empty run, or
+                             retire_run(r) if c already has one  (cold, §4)
 ```
 
 No atomics, no locks, no searching. Free-list links are `u16` object indices
@@ -229,7 +231,10 @@ largest page is 1 MiB, which is a segment class. No large-object cache in v1.
 
 ### 4.1 Span reuse
 
-`new_run(k)` looks through segments in **creation order** (never by address,
+`new_run(k)` for class `c` first takes `c`'s **cached empty run** if it has
+one (§4.2): the run is reset (`bump = 0`, empty free list) and goes back on
+`nonfull[c]`, with no search, no carve of new spans and no syscall.
+Otherwise it looks through segments in **creation order** (never by address,
 so the choice is ASLR-independent):
 1. first-fit `k` contiguous bits in `free_spans & committed_free` (already committed, no syscall);
 2. else first-fit `k` contiguous bits in `free_spans`, then `commit` that range
@@ -248,22 +253,63 @@ in creation order) rather than the headers themselves: one scan answers both
 steps 1 and 2, and touches no header 4 MiB apart. On a 1 GiB heap (256
 segments) this took a new-run alloc/free cycle from ~7.8 µs to ~0.3 µs.
 
-### 4.2 Retiring an emptied run
+### 4.2 An emptied run: the class cache, the retire FIFO, the keep budget
 
-The run's spans return to `free_spans` and stay committed, and the heap counts
-`committed_free_spans`. While that count is above `keep_committed_spans`
-(default 16 = 1 MiB), the **oldest** retired spans are decommitted: a FIFO
-of span ids. Each decommit covers a maximal contiguous range, one syscall.
-A segment whose data spans are all free and decommitted is released if more than
-`keep_empty_segments` (default 1) such segments exist.
+*Revised 2026-12-30 (performance audit P-1 / P-2); the M-B rule was "decommit
+the oldest retired span as soon as the count exceeds a 16-span budget".*
+
+**Class cache.** When a run's last object is freed and its class has no
+cached run, the run stays whole as that class's **cached empty run**
+(at most one per class). The next `new_run` of the class reuses it (§4.1).
+So a transient object in an otherwise empty class costs no run creation,
+no retire and no syscall per cycle. While cached, the run head records
+`FREE_CLASS`, so a free into it fails the free path's class check (§4.4).
+
+**Retire FIFO.** Otherwise the run is *retired*: its spans return to
+`free_spans`, stay committed, and are queued, oldest first, in the heap's
+retire FIFO (a per-segment `queued` bitmap mirrors membership).
+
+**Keep budget.** `held` = queued spans + spans of cached runs. When `held`
+exceeds `keep_committed_spans` (default **64 = 4 MiB**), one pass decommits
+until `held` is at most **`keep_committed_spans / 2`** (the target):
+
+1. **Cached runs first, oldest cached first** (a cache list in caching
+   order). Each evicted run is freed; its lowest spans, as many as `held` is
+   still over the target (counting the run's own spans), are decommitted in
+   one call, and the rest are queued. If the whole run goes and no other
+   cached run is left, that same call extends over queued spans adjacent to
+   the run, lower addresses first, then higher, while `held` is still over
+   the target.
+2. **Then queued spans, by segment:** take the segment of the oldest
+   queued span (the FIFO head) and decommit that segment's queued spans in
+   **address order**, lowest first, one call per maximal contiguous range,
+   until the target is reached or the segment has none left; repeat with
+   the new FIFO head.
+
+FIFO order picks the segment; address order picks the spans inside it and
+merges them. Decommitting down to half the budget is what makes merging
+possible: a pass returns many spans at once, so adjacent ones share a call,
+where a rule that only removes the one-retire excess pays a call per retire
+(the audit measured ~33 calls per 4096-object burst at the old 16-span
+budget). A burst that frees up to `keep_committed_spans` spans of runs makes
+no syscall at all.
+
+A segment whose data spans are all free and decommitted is released if more
+than `keep_empty_segments` (default 1) such segments exist. A cached run
+keeps its segment in use, so a segment is released only after its cached
+run is evicted (or when the heap drops: dropping releases every segment,
+cached runs included).
 
 If the OS refuses a decommit or release (the call returns `false`), the span
 stays counted as committed (or the segment as reserved), `os_failures` is
 incremented, and a debug assertion fires (review note 5).
 
-This depends only on operation counts, never on time, so the same op
-sequence gives the same syscalls and the same counters. A store that keeps
-flipping between 0 and 1 keys keeps reusing one committed span with no syscalls.
+**Determinism.** Every choice above is a function of the operation sequence
+(cache order, FIFO order, span indices inside a segment, segment creation
+order), never of time or of addresses across segments, so the same op
+sequence gives the same placement (segment slot and offset), the same
+syscalls and the same counters. A store that keeps flipping between 0 and 1
+keys keeps reusing one cached run with no syscalls.
 
 ### 4.3 Bulk free (flush)
 
@@ -290,7 +336,22 @@ pass starts.
 
 A 1.4 GB flush costs ≈ one syscall per segment (~350) instead of ~22k per span.
 `heap.trim()` forces the same pass with keep budgets of 0 (decommit
-everything free and release every empty segment).
+everything free and release every empty segment). Both must handle the
+class cache of §4.2: a retire during a guard may still cache its run
+(caching makes no syscall), the end-of-guard pass applies the keep budget
+with cached runs evicted first, and `trim` evicts every cached run before
+decommitting.
+
+### 4.4 Free-path class check
+
+`free` compares the run head's recorded class with the class computed from
+the `deallocate` layout, in every build (one compare and a predicted
+branch; measured at 0-0.8 ns). A mismatch panics with "SpanHeap: deallocate
+layout does not match the allocation's size class" before any counter
+changes, instead of corrupting `in_use` and the run's free list. A free or
+cached run records `FREE_CLASS`, so a free into one (a double free of a run's
+last object) also panics ("... whose run is empty or free (double free?)").
+The magic, object-start and live-count checks stay debug-only.
 
 ## 5. Counters (R4): plain `Cell<usize>`, exact
 
@@ -328,8 +389,10 @@ impl<P: PageSource> SpanHeap<P> {
     /// (4096-rounded for LARGE). `None` if the layout is unsatisfiable
     /// (`align >= SEG`). Pure function of the class table.
     pub fn class_size(layout: NonZeroLayout) -> Option<usize>;
-    /// Process-unique heap id (from a global counter, so deterministic in
-    /// heap-creation order).
+    /// Process-unique heap id (from a global counter). Identity only: the
+    /// value depends on the process-wide, cross-thread order of heap
+    /// creation, so it must never feed hashing, ordering or any
+    /// replay-visible state; compare ids for equality only.
     pub fn id(&self) -> u64;
     /// Id of the heap owning `ptr`, read from its segment header.
     /// Safety: `ptr` was allocated by a live SpanHeap.
@@ -339,7 +402,7 @@ unsafe impl<P: PageSource> Allocator for SpanHeap<P> { /* + grow/shrink/usable_s
 
 
 pub struct SpanHeapConfig {
-    pub keep_committed_spans: usize,   // default 16
+    pub keep_committed_spans: usize,   // default 64 (4 MiB; was 16 in M-B)
     pub keep_empty_segments: usize,    // default 1
     pub commit_ahead_spans: usize,     // default 16
 }
@@ -418,11 +481,11 @@ Deviations from the text above, and choices where it left room:
 1. **No `P = OsPages` default.** `OsPages` exists only with `std` on Unix / Windows, so a default would not compile elsewhere. `pub type OsSpanHeap = SpanHeap<OsPages>` under that cfg instead.
 2. **Gate.** forge-alloc has no `alloc` feature (it always links `alloc`), so `SpanHeap` is compiled wherever `target_has_atomic = "ptr"` holds (the heap id comes from a global atomic counter; `AtomicU64` where available, else `AtomicUsize`). It builds on `thumbv7em-none-eabihf` and `wasm32-unknown-unknown`.
 3. **§3 numbers.** The run rule of §3.1 gives 40 KiB → k = 2 (3 objects, 8 KiB = 6.25% tail), not the k = 5 of the example. Four classes per doubling bound internal waste by 20% (e.g. 2049 B → 2560 B), not the 12.5% "above 2 KiB" of §3; ≤ 12.5% is the run tail bound. The tables follow the rules; the unit tests pin both.
-4. **`SpanMeta` encoding.** The list links are `Option<NonNull<SpanMeta>>` (the "encoding TBD"); a span also stores its own index (`idx`) and a `flags` word (retire-FIFO membership). Still 32 bytes (`align(32)`, const-asserted); the header is 2112 bytes. `SegmentHeader` adds `heap_id` and an `empty` flag; `magic_kind` is a single `SEGMENT` magic until LARGE exists.
+4. **`SpanMeta` encoding.** The list links are `Option<NonNull<SpanMeta>>` (the "encoding TBD"); a span also stores its own index (`idx`) and a `flags` word (`FLAG_CACHED` on a cached run's head, which then keeps its class index in `bump`). Still 32 bytes (`align(32)`, const-asserted); the header is 2112 bytes. `SegmentHeader` adds `heap_id`, an `empty` flag, its segment-table `slot` and a `queued` bitmap (retire-FIFO membership, a subset of `committed_free`); `magic_kind` is a single `SEGMENT` magic until LARGE exists.
 5. **Commit-ahead only with explicit commit.** With an implicit-commit source (Unix) there is no syscall to batch, and counting untouched spans as committed would inflate `committed` and cost `MADV_DONTNEED` calls on memory never touched. So the run alone is counted. If an ahead commit is refused, the heap retries with exactly the run's spans before giving up.
-6. **Prefetched spans when a segment empties.** When a retire leaves every data span of a segment free, its prefetched (committed-ahead, never used) spans are queued in the retire FIFO too, so the keep budget can return them and the segment can be released. Otherwise they would stay committed until the heap drops.
-7. **Which spans a decommit covers.** Each decommit takes the oldest queued span and extends it over queued neighbours in the same segment (right, then left), up to the number of spans over budget: one syscall per contiguous range, never below the budget. A neighbour may be younger than other queued spans.
-8. **Refused decommit.** The spans leave the FIFO and stay committed-free (like prefetched spans; reusable without a commit, re-queued only when a later retire empties their segment). This keeps the loop finite; the spans stay counted in `committed`. If the segment was already fully free when the decommit was refused, nothing re-queues them until a run is placed there and retired again, so that segment keeps those spans committed and is not released before the heap drops.
+6. **Prefetched spans when a segment empties.** When a retire (or a cached-run eviction) leaves every data span of a segment free, its prefetched (committed-ahead, never used) spans are queued in the retire FIFO too, so the keep budget can return them and the segment can be released. Otherwise they would stay committed until the heap drops.
+7. **Which spans a decommit covers.** Superseded on 2026-12-30 by the rule of §4.2 (cached runs first; then, per segment chosen by the FIFO head, queued spans in address order down to half the budget). M-B's rule took the oldest queued span and extended it over queued neighbours only up to the excess, so each retire over budget paid its own call.
+8. **Refused decommit.** The spans leave the FIFO and stay committed-free (like prefetched spans; reusable without a commit, re-queued only when a later retire or eviction empties their segment). This keeps the loop finite; the spans stay counted in `committed`. If the segment was already fully free when the decommit was refused, nothing re-queues them until a run is placed there and retired again, so that segment keeps those spans committed and is not released before the heap drops.
 9. **Release choice.** When a segment becomes empty and more than `keep_empty_segments` are empty, that segment is released. A refused release leaves it linked, empty and counted.
 10. **Counters.** `commit_calls` / `decommit_calls` / `release_calls` count successful calls only, so a failed allocation leaves `stats()` unchanged. `os_failures` counts refused `decommit` / `release` calls, including the cleanup release of a fresh segment after a refused commit (the only case where a failed allocation changes `stats()`). `SpanHeapStats` is `#[non_exhaustive]`.
 11. **`class_size`** returns `None` for anything this build cannot serve (size above 1 MiB or alignment above 64 KiB) until LARGE exists, rather than the 4096-rounded LARGE size.
@@ -430,3 +493,38 @@ Deviations from the text above, and choices where it left room:
 13. **Free path provenance.** `free` and `owner_id` reach the segment header through `with_exposed_provenance` (the segment base is exposed when reserved), so a pointer with narrower provenance (an `allocator_api2::boxed::Box`, which Miri retags) still reaches the header. Miri runs it clean.
 14. **Drop check placement.** The debug "live objects" panic runs in the handle's `Drop` when it is the last one; the `Rc` field is dropped afterwards (also during that panic's unwind), so the segments are still released.
 15. **Not done in M-B:** Kani proofs (§7) and the `fuzz_span_heap` target; the class / pointer properties they cover are checked exhaustively by unit tests instead.
+
+## 11. Policy revision after the performance audit (2026-12-30)
+
+The audit found two policy costs. **P-1:** at the old 16-span budget, a free
+burst over 1 MiB decommitted and the next burst refaulted; retire order
+interleaves spans, so each 4096-object batch made ~33 barely merged
+decommit calls (161-194 ns per alloc/free pair, against 11.7 ns with a large
+budget). **P-2:** the 1 → 0 free retired the run at once, so a transient
+object in an otherwise empty class paid `new_run` + `retire_run` every cycle
+(worst in the 64 KiB-1 MiB classes, and on a large heap, where `new_run`
+scans the segment table).
+
+Changes (§4.1, §4.2, §4.4, §6): default `keep_committed_spans` 16 → 64;
+decommit down to half the budget, cached runs first, then queued spans per
+segment in address order with adjacent spans merged; one cached empty run
+per class, counted in the budget; the free-path class check in every build;
+heap ids documented as identity-only.
+
+`forge-bench` `span_heap` (criterion medians, ns per alloc + free pair;
+before = `a212730`, after = this revision, same machine, run back to back;
+Windows 11 native, and WSL2 Ubuntu on the same machine):
+
+| workload | Windows before | Windows after | WSL2 before | WSL2 after |
+|---|---|---|---|---|
+| (a) mixed 16-1024 B, 4096 LIFO | 241 | 16 | 294 | 16 |
+| (b) mixed 16-1024 B, 4096 random free | 225 | 19 | 338 | 19 |
+| (c) churn, 100k live | 177 | 153 | 155-161 | 157-161 |
+| one-object cycle, empty heap, 64 B | 49 | 27 | 32 | 24 |
+| one-object cycle, empty heap, 64 KiB | 49 | 27 | 33 | 24 |
+| one-object cycle, 1 GiB pre-filled, 64 B | 327 | 27 | 344 | 23 |
+| one-object cycle, 1 GiB pre-filled, 64 KiB | 330 | 28 | 343 | 24 |
+
+(a) and (b) now fit the 4 MiB budget and make no syscall per batch; the
+one-object cycles reuse the class's cached run, so the 1 GiB heap no longer
+pays the segment-table scan. Churn (c) rarely empties a run and is unchanged within noise (one WSL2 run read 181 ns; reruns read 157 and 161).

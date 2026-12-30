@@ -88,12 +88,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   heap that returns freed memory to the OS. 60 classes from 16 B to 1 MiB
   (every power of two exact); 4 MiB segments of 64 KiB spans; per-class
   non-full run lists with lazy carving and in-object `u16` free-list links
-  (no atomics, locks or searching on the hot path). Emptied runs are
-  retired to a FIFO and decommitted oldest-first above
-  `keep_committed_spans`, one syscall per contiguous range; fully
+  (no atomics, locks or searching on the hot path). An emptied run stays
+  whole as its class's cached run (one per class), so the next run of that
+  class reuses it with no search or syscall; other emptied runs are
+  retired to a FIFO. Cached and retired spans share the
+  `keep_committed_spans` budget (default 64 spans = 4 MiB, so a free burst
+  of up to 4 MiB makes no syscall); past it, one pass decommits down to
+  half the budget, cached runs first, then queued spans per segment in
+  address order with adjacent spans merged into one call. Fully
   decommitted segments beyond `keep_empty_segments` are released; commits
   are batched (`commit_ahead_spans`). The policy is count-based, so the
-  same operation sequence gives the same syscalls and counters
+  same operation sequence gives the same placement, syscalls and counters
   (`stats() -> SpanHeapStats`: `in_use`, `requested`, `committed`,
   `reserved`, syscall counts, `os_failures`). Every `PageSource` failure
   on the allocation path is an `AllocError` with the heap unchanged
@@ -102,7 +107,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cheap `Clone` handle (`Rc`, `!Send`), `MoveStable`, so
   `StdCompat<SpanHeap<_>>` is an `allocator_api2` allocator.
   `SpanHeap::deallocate_unowned(ptr, layout)` frees without a handle (the
-  heap is found from the segment header); `class_size`, `id`, `owner_id`.
+  heap is found from the segment header); it panics in every build if the
+  layout's size class differs from the block's run (or the run is already
+  empty) instead of corrupting the counters. `class_size`, `id` (identity
+  only: it follows cross-thread creation order, so it must not feed
+  hashing, ordering or replayed state), `owner_id`.
   Segments are advised `PageHint::NoHugePages` by default (measured: under
   THP `always` it avoids huge-page backing of the unused header spans).
   `OsSpanHeap` aliases `SpanHeap<OsPages>`. **Not yet:** requests above

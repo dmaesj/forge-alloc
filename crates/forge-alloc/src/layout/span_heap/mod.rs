@@ -224,7 +224,13 @@ impl<P: PageSource> SpanHeap<P> {
     }
 
     /// Process-unique id of this heap (shared by its clones), from a global
-    /// counter starting at 1, so deterministic in heap-creation order.
+    /// counter starting at 1.
+    ///
+    /// Ids are identity only: their values follow the process-wide order in
+    /// which heaps were created, across all threads, so they are not
+    /// reproducible between runs. Use them for equality checks (as
+    /// [`owner_id`](Self::owner_id) does); never feed them into hashing,
+    /// ordering, or any state a replay must reproduce.
     pub fn id(&self) -> u64 {
         self.inner.id
     }
