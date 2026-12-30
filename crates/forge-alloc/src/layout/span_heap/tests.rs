@@ -852,3 +852,123 @@ fn reentrant_page_source_is_caught_in_debug() {
     // The first allocation reserves a segment and commits it: re-entry.
     let _ = heap.allocate(lay(16, 8));
 }
+
+/// A source that panics in the named method (once), before forwarding.
+struct PanicOnce<'a> {
+    inner: &'a HeapPages,
+    op: Cell<Option<&'static str>>,
+}
+
+impl PanicOnce<'_> {
+    fn hit(&self, op: &'static str) {
+        if self.op.get() == Some(op) {
+            self.op.set(None);
+            panic!("injected {op} panic");
+        }
+    }
+}
+
+// SAFETY: forwards to `HeapPages`, or panics before doing anything.
+unsafe impl PageSource for PanicOnce<'_> {
+    fn page_size(&self) -> usize {
+        self.inner.page_size()
+    }
+    fn reserve(&self, len: usize, align: usize) -> Result<NonNull<u8>, AllocError> {
+        self.hit("reserve");
+        self.inner.reserve(len, align)
+    }
+    unsafe fn commit(&self, ptr: NonNull<u8>, len: usize) -> Result<(), AllocError> {
+        self.hit("commit");
+        unsafe { self.inner.commit(ptr, len) }
+    }
+    unsafe fn decommit(&self, ptr: NonNull<u8>, len: usize) -> bool {
+        self.hit("decommit");
+        unsafe { self.inner.decommit(ptr, len) }
+    }
+    unsafe fn release(&self, ptr: NonNull<u8>, len: usize) -> bool {
+        self.hit("release");
+        unsafe { self.inner.release(ptr, len) }
+    }
+    fn commit_is_implicit(&self) -> bool {
+        self.inner.commit_is_implicit()
+    }
+    unsafe fn advise(&self, ptr: NonNull<u8>, len: usize, hint: PageHint) {
+        self.hit("advise");
+        unsafe { self.inner.advise(ptr, len, hint) }
+    }
+}
+
+/// A panic inside any `PageSource` method leaves the heap consistent and
+/// usable: no debug re-entry flag stays set, a failed allocation leaves
+/// `stats()` unchanged (a fresh reservation may leak, uncounted), and a
+/// panic on the free path leaves the counters matching the source.
+#[cfg(feature = "std")]
+#[test]
+fn panicking_page_source_leaves_heap_consistent() {
+    let l = lay(K64, 1);
+    for op in ["reserve", "commit", "advise"] {
+        let hp = HeapPages::new().explicit_commit();
+        let src = PanicOnce {
+            inner: &hp,
+            op: Cell::new(Some(op)),
+        };
+        let h = SpanHeap::new(&src);
+        assert!(catch(|| h.allocate(l)).is_err(), "{op}");
+        assert_eq!(h.stats(), SpanHeapStats::default(), "{op}");
+        let p = alloc(&h, l);
+        let s = h.stats();
+        assert_eq!((s.segments, s.commit_calls), (1, 2), "{op}");
+        // What the leaked reservation of the failed allocation holds.
+        let leaked = if op == "advise" { HDR + 16 * SPAN } else { 0 };
+        assert_eq!(hp.committed_bytes().unwrap() - s.committed, leaked, "{op}");
+        unsafe { h.deallocate(p, l) };
+    }
+    // Free path: the free itself completed; the decommit / release did not.
+    for op in ["decommit", "release"] {
+        let hp = HeapPages::new().explicit_commit();
+        let src = PanicOnce {
+            inner: &hp,
+            op: Cell::new(None),
+        };
+        let h = SpanHeap::with_config(&src, cfg(0, 0, 1));
+        let p = alloc(&h, l);
+        src.op.set(Some(op));
+        assert!(catch(|| unsafe { h.deallocate(p, l) }).is_err(), "{op}");
+        let s = h.stats();
+        assert_eq!(s.in_use, 0, "{op}");
+        assert_eq!(s.committed, hp.committed_bytes().unwrap(), "{op}");
+        assert_eq!((s.segments, s.reserved), (1, SEG), "{op}");
+        assert_eq!(s.segments, hp.live_reservations(), "{op}");
+        // Usable again, and the next empty-out returns everything.
+        let p = alloc(&h, l);
+        unsafe { h.deallocate(p, l) };
+        assert_eq!(h.stats().segments, 0, "{op}");
+        assert_eq!(hp.live_reservations(), 0, "{op}");
+    }
+}
+
+/// Design §10.8: spans whose decommit was refused in an already fully free
+/// segment stay committed and keep the segment reserved; nothing re-queues
+/// them until a run is placed there and retired again.
+#[cfg(feature = "std")]
+#[test]
+fn refused_decommit_in_free_segment_waits_for_next_retire() {
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::with_config(&hp, cfg(0, 0, 1));
+    let l = lay(K64, 1);
+    let p = alloc(&h, l);
+    hp.fail_decommit_after(Some(0));
+    let _ = catch(|| unsafe { h.deallocate(p, l) });
+    hp.fail_decommit_after(None);
+    // Still reserved and committed: the spans left the FIFO.
+    let s = h.stats();
+    assert_eq!((s.segments, s.committed, s.os_failures), (1, HDR + SPAN, 1));
+    check_pages(&h, &hp);
+    // A run placed in the span (no commit) and retired re-queues it.
+    let q = alloc(&h, lay(16, 1));
+    assert_eq!(h.stats().commit_calls, 2);
+    unsafe { h.deallocate(q, lay(16, 1)) };
+    let s = h.stats();
+    assert_eq!((s.segments, s.committed, s.decommit_calls), (0, 0, 1));
+    assert_eq!(hp.live_reservations(), 0);
+}

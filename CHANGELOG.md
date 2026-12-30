@@ -96,7 +96,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same operation sequence gives the same syscalls and counters
   (`stats() -> SpanHeapStats`: `in_use`, `requested`, `committed`,
   `reserved`, syscall counts, `os_failures`). Every `PageSource` failure
-  on the allocation path is an `AllocError` with the heap unchanged. A
+  on the allocation path is an `AllocError` with the heap unchanged
+  (only a refused cleanup release of the fresh segment is counted, in
+  `os_failures`). A
   cheap `Clone` handle (`Rc`, `!Send`), `MoveStable`, so
   `StdCompat<SpanHeap<_>>` is an `allocator_api2` allocator.
   `SpanHeap::deallocate_unowned(ptr, layout)` frees without a handle (the

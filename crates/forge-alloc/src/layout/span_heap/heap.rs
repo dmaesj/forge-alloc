@@ -436,6 +436,9 @@ impl<P: PageSource> HeapInner<P> {
                 let seg = seg.as_ptr();
                 if let Some(j) = first_fit((*seg).free_spans, k) {
                     let n = self.commit_for_run(seg, (*seg).free_spans, j, k)?;
+                    if !self.implicit {
+                        self.commit_calls.add(1);
+                    }
                     return Ok(self.carve(seg, j, k, n, c));
                 }
                 s = (*seg).next;
@@ -461,6 +464,9 @@ impl<P: PageSource> HeapInner<P> {
     /// many spans from `j` are now committed. If the ahead commit is
     /// refused, retry with exactly `k` spans. On `Err` nothing changed.
     /// Does not read the header, so it also serves a fresh reservation.
+    /// On `Ok` with an explicit-commit source exactly one `commit` call
+    /// succeeded; the caller counts it once the allocation can no longer
+    /// fail (or panic in the source), so a failed allocation counts none.
     ///
     /// # Safety: `seg` is a live reservation, `free_spans` its free-span
     /// bitmap, and spans `j .. j + k` are free.
@@ -485,7 +491,6 @@ impl<P: PageSource> HeapInner<P> {
         } else {
             return Err(AllocError);
         };
-        self.commit_calls.add(1);
         Ok(n)
     }
 
@@ -625,7 +630,9 @@ impl<P: PageSource> HeapInner<P> {
         self.reserved.add(SEG);
         self.committed.add(self.hdr_bytes);
         if !self.implicit {
-            self.commit_calls.add(1); // the header
+            // The header and the run, counted only now: a panic in
+            // `advise` above must not leave them counted.
+            self.commit_calls.add(2);
         }
         // SAFETY: the segment is live and linked; spans 1 .. 1 + n are
         // free and committed.
