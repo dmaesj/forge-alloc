@@ -581,6 +581,45 @@ mod tests {
         }
     }
 
+    /// Ranges ending exactly on a bitmap word boundary, and a reservation
+    /// whose page count is not a multiple of 64.
+    #[test]
+    fn commit_bitmap_word_boundaries() {
+        let hp = HeapPages::new().explicit_commit();
+        let p = hp.reserve(65 * 4096, 4096).unwrap();
+        unsafe {
+            hp.commit(p, 64 * 4096).unwrap();
+            assert_eq!(hp.committed_bytes(), Some(64 * 4096));
+            assert!(hp.is_committed(p, 64 * 4096));
+            assert!(!hp.is_committed(p, 65 * 4096));
+            assert!(!hp.is_committed(at(p, 64 * 4096), 4096));
+            hp.commit(at(p, 64 * 4096), 4096).unwrap();
+            assert!(hp.is_committed(p, 65 * 4096));
+            assert!(hp.decommit(at(p, 63 * 4096), 2 * 4096));
+            assert_eq!(hp.committed_bytes(), Some(63 * 4096));
+            assert!(hp.is_committed(p, 63 * 4096));
+            assert!(!hp.is_committed(at(p, 63 * 4096), 4096));
+            assert!(hp.release(p, 65 * 4096));
+        }
+    }
+
+    /// A range starting exactly at (or running past) a reservation's end
+    /// is outside it.
+    #[test]
+    fn range_at_or_past_reservation_end_is_outside() {
+        let hp = HeapPages::new();
+        let p = hp.reserve(2 * 4096, 4096).unwrap();
+        // One past the end: computing the address is fine, it is never
+        // dereferenced.
+        let end = NonNull::new(p.as_ptr().wrapping_add(2 * 4096)).unwrap();
+        assert!(!hp.is_committed(end, 4096));
+        assert!(!hp.is_committed(at(p, 4096), 2 * 4096));
+        assert!(hp.is_committed(at(p, 4096), 4096));
+        assert!(!hp.is_committed(p, 0));
+        // SAFETY: the live reservation just made.
+        assert!(unsafe { hp.release(p, 2 * 4096) });
+    }
+
     #[test]
     fn implicit_mode_has_no_commit_figure() {
         let hp = HeapPages::new();

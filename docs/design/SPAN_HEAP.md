@@ -85,7 +85,7 @@ OS errors are recorded through the existing `mmap_last_os_error` probe.
 `reserve` = `alloc::alloc` with the requested layout; `commit` = no-op;
 `decommit` = fill with a poison byte (so a use-after-decommit shows up in
 tests); `release` = `dealloc`. This is the MIRI and no-syscall test backing.
-It also makes `SpanHeap` testable on `no_std + alloc` targets.
+It also makes `SpanHeap` testable on `no_std + alloc` targets. As a test oracle it checks every range against the live reservations (panicking on a contract violation), counts calls (`PageCalls`), injects reserve / commit / decommit / release failures, and with `explicit_commit()` reports `commit_is_implicit = false` and tracks per-page commit state.
 
 ## 2. Address space
 
@@ -381,7 +381,7 @@ determ-kv's faulty-allocator DST).
 ## 8a. Known platform limits (from the M-A review)
 
 - **Linux overcommit**: with demand paging, physical memory arrives on first touch. Under overcommit that touch can hit the OOM killer instead of returning `AllocError`, so R7 holds for every failure the OS *reports* (refused reserve or commit; on Windows the commit charge is taken up front). Documented on `PageSource` and `OsPages`.
-- **Transparent huge pages**: with THP `always`, 4 MiB segments may be backed by 2 MiB huge pages, so residency grows in 2 MiB steps and 64 KiB decommits split them. Open item for M-B: SpanHeap calls `madvise(MADV_NOHUGEPAGE)` on each segment. That needs either an optional `PageSource` hint method (default no-op) or an `OsPages` constructor flag. Decide at M-B; measure RSS both ways.
+- **Transparent huge pages**: with THP `always`, 4 MiB segments may be backed by 2 MiB huge pages, so residency grows in 2 MiB steps and 64 KiB decommits split them. Resolved in M-A with an optional hint method, `PageSource::advise(ptr, len, PageHint::NoHugePages)` (default no-op; `OsPages` issues `madvise(MADV_NOHUGEPAGE)` on Linux). Open for M-B: whether SpanHeap advises each segment; measure RSS both ways.
 - **macOS**: decommit is lazy (`MADV_FREE`), so `committed` counts what was handed back, not what the OS has reclaimed yet.
 
 

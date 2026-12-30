@@ -17,6 +17,7 @@ use super::mmap::{capture_os_error, capture_synthetic_einval, page_size};
 /// | `commit` | no-op (demand paging; [`commit_is_implicit`](PageSource::commit_is_implicit) is `true`) | `VirtualAlloc(MEM_COMMIT, PAGE_READWRITE)` |
 /// | `decommit` | Linux: `madvise(MADV_DONTNEED)`, RSS drops at once. macOS / BSD: `madvise(MADV_FREE)`, reclaimed lazily. Other Unix: `MADV_DONTNEED` | `VirtualFree(MEM_DECOMMIT)`: drops the commit charge, unlike `MEM_RESET` |
 /// | `release` | `munmap` | `VirtualFree(MEM_RELEASE)` |
+/// | `advise(NoHugePages)` | Linux / Android: `madvise(MADV_NOHUGEPAGE)`. Other Unix: no-op | no-op |
 ///
 /// # Why not `PROT_NONE` + `mprotect` on Unix
 ///
@@ -51,8 +52,10 @@ use super::mmap::{capture_os_error, capture_synthetic_einval, page_size};
 /// With THP set to `always`, a large aligned reservation may be backed by
 /// 2 MiB huge pages. Residency then grows in 2 MiB steps, and decommitting
 /// a smaller range splits the huge page. A consumer that decommits at a
-/// finer grain can call `madvise(MADV_NOHUGEPAGE)` on its reservations; the
-/// default `madvise` THP mode is unaffected.
+/// finer grain can opt its reservations out with
+/// [`advise`](PageSource::advise)`(`[`PageHint::NoHugePages`](forge_alloc_core::PageHint::NoHugePages)`)`,
+/// which issues `madvise(MADV_NOHUGEPAGE)`; under the default `madvise` THP
+/// mode such ranges never get huge pages anyway.
 ///
 /// OS errors are recorded in the same per-thread slot as
 /// [`MmapBacked`](crate::MmapBacked)'s; read them with
@@ -474,6 +477,21 @@ mod tests {
         assert_eq!(reserve_total(len, page, page), None);
         assert_eq!(reserve_total(len - page, page, page), Some(len));
         assert_eq!(reserve_total(page, page, page), Some(2 * page));
+    }
+
+    /// `advise` is a pure hint: contents and usability survive it.
+    #[test]
+    fn advise_no_huge_pages_keeps_range_usable() {
+        let os = OsPages::new();
+        let p = os.reserve(SEG, SEG).unwrap();
+        unsafe {
+            os.commit(p, SEG).unwrap();
+            *p.as_ptr() = 5;
+            os.advise(p, SEG, forge_alloc_core::PageHint::NoHugePages);
+            assert_eq!(*p.as_ptr(), 5);
+            *p.as_ptr().add(SEG - 1) = 6;
+            assert!(os.release(p, SEG));
+        }
     }
 
     #[test]

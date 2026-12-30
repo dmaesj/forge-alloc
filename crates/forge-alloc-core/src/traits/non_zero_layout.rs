@@ -200,6 +200,13 @@ impl std::error::Error for LayoutError {}
 ///
 /// Handles zero-sized allocations at the boundary — the inner allocator never
 /// receives a `size == 0` request.
+///
+/// Every block it returns reports a length of exactly the requested size,
+/// even when the inner allocator handed out more (a `Slab` slot, a size
+/// class). `allocator_api2` lets a caller free or resize a block with any
+/// size between the requested size and the reported length, while the forge
+/// [`Deallocator`](crate::Deallocator) contract requires the *exact* issuing
+/// layout; reporting the requested size makes the two coincide.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct StdCompat<A> {
     inner: A,
@@ -241,7 +248,7 @@ impl<A: crate::Allocator> StdCompat<A> {
         old: NonZeroLayout,
         new: NonZeroLayout,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        let dst = self.inner.allocate(new)?;
+        let dst = exact(self.inner.allocate(new)?, new);
         let n = core::cmp::min(old.size().get(), new.size().get());
         // SAFETY: `ptr` is valid for `old.size() >= n` bytes; `dst` is a fresh,
         // disjoint block of at least `new.size() >= n` bytes; then `ptr` is
@@ -252,6 +259,15 @@ impl<A: crate::Allocator> StdCompat<A> {
         }
         Ok(dst)
     }
+}
+
+/// `block` with its length cut to `layout.size()`. See [`StdCompat`]: an
+/// `allocator_api2` caller may hand back any size up to the reported length,
+/// and the inner forge allocator must see exactly the size it issued for.
+#[inline]
+fn exact(block: NonNull<[u8]>, layout: NonZeroLayout) -> NonNull<[u8]> {
+    debug_assert!(block.len() >= layout.size().get());
+    NonNull::slice_from_raw_parts(block.cast::<u8>(), layout.size().get())
 }
 
 /// Build the dangling pointer used for zero-sized allocations. Per the
@@ -276,7 +292,7 @@ unsafe impl<A: crate::Allocator> allocator_api2::alloc::Allocator for StdCompat<
     #[inline]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         match NonZeroLayout::try_from(layout) {
-            Ok(nzl) => self.inner.allocate(nzl),
+            Ok(nzl) => self.inner.allocate(nzl).map(|b| exact(b, nzl)),
             Err(_) => Ok(NonNull::slice_from_raw_parts(
                 dangling_for_align(layout.align()),
                 0,
@@ -307,7 +323,7 @@ unsafe impl<A: crate::Allocator> allocator_api2::alloc::Allocator for StdCompat<
             (Ok(old_nz), Ok(new_nz)) if old_nz.align() == new_nz.align() => {
                 // SAFETY: caller upholds allocator-api2's grow contract, and
                 // the alignments match as forge `grow` requires.
-                unsafe { self.inner.grow(ptr, old_nz, new_nz) }
+                unsafe { self.inner.grow(ptr, old_nz, new_nz) }.map(|b| exact(b, new_nz))
             }
             (Ok(old_nz), Ok(new_nz)) => {
                 // allocator-api2 allows the alignment to change; forge `grow`
@@ -315,7 +331,7 @@ unsafe impl<A: crate::Allocator> allocator_api2::alloc::Allocator for StdCompat<
                 // SAFETY: caller promises `ptr` came from `self` with `old`.
                 unsafe { self.relocate(ptr, old_nz, new_nz) }
             }
-            (Err(_), Ok(new_nz)) => self.inner.allocate(new_nz),
+            (Err(_), Ok(new_nz)) => self.inner.allocate(new_nz).map(|b| exact(b, new_nz)),
             (Ok(_), Err(_)) => Err(AllocError),
             (Err(_), Err(_)) => Ok(NonNull::slice_from_raw_parts(
                 dangling_for_align(new.align()),
@@ -335,7 +351,7 @@ unsafe impl<A: crate::Allocator> allocator_api2::alloc::Allocator for StdCompat<
             (Ok(old_nz), Ok(new_nz)) if old_nz.align() == new_nz.align() => {
                 // SAFETY: caller upholds allocator-api2's shrink contract, and
                 // the alignments match as forge `shrink` requires.
-                unsafe { self.inner.shrink(ptr, old_nz, new_nz) }
+                unsafe { self.inner.shrink(ptr, old_nz, new_nz) }.map(|b| exact(b, new_nz))
             }
             (Ok(old_nz), Ok(new_nz)) => {
                 // Alignment change: relocate (see `grow`).
@@ -479,6 +495,105 @@ mod tests {
         // Even for a 1-byte-aligned ZST? for_type::<()>() returns None first,
         // so array<()> is None too.
         assert!(NonZeroLayout::array::<()>(usize::MAX).is_none());
+    }
+
+    /// Regression: `StdCompat` used to pass the inner allocator's oversized
+    /// block length through. An `allocator_api2` caller may then free or
+    /// resize with that length (it "fits"), handing the forge inner a layout
+    /// other than the issuing one. Every returned length must now be the
+    /// requested size, so the only fitting layout is the exact one.
+    #[test]
+    fn stdcompat_reports_exactly_the_requested_size() {
+        use alloc::vec::Vec;
+        use allocator_api2::alloc::Allocator as A2;
+        use core::cell::RefCell;
+
+        /// Hands out 64-byte-aligned, 256-byte slots whatever the request,
+        /// reports the whole slot, and asserts every free / resize names the
+        /// exact layout it issued.
+        #[derive(Default)]
+        struct Oversized {
+            issued: RefCell<Vec<(usize, NonZeroLayout)>>,
+        }
+        impl Oversized {
+            /// Forget `ptr`'s record, asserting it was issued with `layout`.
+            fn take(&self, ptr: NonNull<u8>, layout: NonZeroLayout) {
+                let mut v = self.issued.borrow_mut();
+                let i = v
+                    .iter()
+                    .position(|&(p, _)| p == ptr.as_ptr() as usize)
+                    .expect("live block");
+                assert_eq!(v.swap_remove(i).1, layout, "inexact layout");
+            }
+        }
+        const SLOT: usize = 256;
+        fn slot_layout() -> Layout {
+            Layout::from_size_align(SLOT, 64).unwrap()
+        }
+        unsafe impl crate::Deallocator for Oversized {
+            unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: NonZeroLayout) {
+                self.take(ptr, layout);
+                // SAFETY: allocated below with `slot_layout()`.
+                unsafe { alloc::alloc::dealloc(ptr.as_ptr(), slot_layout()) };
+            }
+        }
+        unsafe impl crate::Allocator for Oversized {
+            fn allocate(&self, layout: NonZeroLayout) -> Result<NonNull<[u8]>, AllocError> {
+                assert!(layout.size().get() <= SLOT && layout.align().get() <= 64);
+                // SAFETY: non-zero size.
+                let p = NonNull::new(unsafe { alloc::alloc::alloc(slot_layout()) })
+                    .ok_or(AllocError)?;
+                self.issued.borrow_mut().push((p.as_ptr() as usize, layout));
+                Ok(NonNull::slice_from_raw_parts(p, SLOT))
+            }
+            unsafe fn grow(
+                &self,
+                ptr: NonNull<u8>,
+                old: NonZeroLayout,
+                new: NonZeroLayout,
+            ) -> Result<NonNull<[u8]>, AllocError> {
+                assert!(new.size().get() <= SLOT);
+                self.take(ptr, old);
+                self.issued.borrow_mut().push((ptr.as_ptr() as usize, new));
+                Ok(NonNull::slice_from_raw_parts(ptr, SLOT))
+            }
+            unsafe fn shrink(
+                &self,
+                ptr: NonNull<u8>,
+                old: NonZeroLayout,
+                new: NonZeroLayout,
+            ) -> Result<NonNull<[u8]>, AllocError> {
+                // SAFETY: forwarded; same in-place behaviour as `grow`.
+                unsafe { self.grow(ptr, old, new) }
+            }
+        }
+
+        let s = StdCompat::new(Oversized::default());
+        let l8 = Layout::from_size_align(8, 8).unwrap();
+        let l32 = Layout::from_size_align(32, 8).unwrap();
+        let l16_16 = Layout::from_size_align(16, 16).unwrap();
+        let zst = Layout::from_size_align(0, 8).unwrap();
+        // A caller that always uses the reported length, as allocator_api2
+        // permits.
+        let b = s.allocate(l8).unwrap();
+        assert_eq!(b.len(), 8);
+        let fit = |len: usize, l: Layout| Layout::from_size_align(len, l.align()).unwrap();
+        unsafe {
+            let b = s.grow(b.cast(), fit(b.len(), l8), l32).unwrap();
+            assert_eq!(b.len(), 32);
+            let b = s.shrink(b.cast(), fit(b.len(), l32), l8).unwrap();
+            assert_eq!(b.len(), 8);
+            // Alignment change: the relocate path.
+            let b = s.grow(b.cast(), fit(b.len(), l8), l16_16).unwrap();
+            assert_eq!(b.len(), 16);
+            s.deallocate(b.cast(), fit(b.len(), l16_16));
+            // ZST -> non-zero grow.
+            let z = s.allocate(zst).unwrap();
+            let b = s.grow(z.cast(), zst, l32).unwrap();
+            assert_eq!(b.len(), 32);
+            s.deallocate(b.cast(), fit(b.len(), l32));
+        }
+        assert!(s.inner().issued.borrow().is_empty());
     }
 
     /// Regression: `StdCompat::shrink` previously returned `Err(AllocError)`
