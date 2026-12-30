@@ -48,3 +48,4 @@ set `contains`, entry().and_modify / or_insert.
   non-panicking range (empty iterator) is preferred (no panics in production).
 - Node allocation goes through the engine's SpanHeap (forge `Allocator`);
   node sizes fixed per (K,V) so each is one size class.
+- **heap_bytes()** (Determ r3): class-rounded bytes held by the tree's nodes, for MEMORY USAGE of a zset or stream.

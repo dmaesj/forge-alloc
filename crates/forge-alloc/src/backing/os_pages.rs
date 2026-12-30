@@ -15,7 +15,7 @@ use super::mmap::{capture_os_error, capture_synthetic_einval, page_size};
 /// |---|---|---|
 /// | `reserve` | `mmap(PROT_READ\|PROT_WRITE, MAP_PRIVATE\|MAP_ANONYMOUS[\|MAP_NORESERVE])` of `len + align`, then `munmap` the unaligned head and tail | `VirtualAlloc(MEM_RESERVE)` of `len + align`, `VirtualFree(MEM_RELEASE)`, then `VirtualAlloc(MEM_RESERVE)` of exactly `len` at the aligned address; retried if another thread takes the address in between |
 /// | `commit` | no-op (demand paging; [`commit_is_implicit`](PageSource::commit_is_implicit) is `true`) | `VirtualAlloc(MEM_COMMIT, PAGE_READWRITE)` |
-/// | `decommit` | Linux: `madvise(MADV_DONTNEED)`, RSS drops at once. Other Unix: `madvise(MADV_FREE)`, reclaimed lazily | `VirtualFree(MEM_DECOMMIT)`: drops the commit charge, unlike `MEM_RESET` |
+/// | `decommit` | Linux: `madvise(MADV_DONTNEED)`, RSS drops at once. macOS / BSD: `madvise(MADV_FREE)`, reclaimed lazily. Other Unix: `MADV_DONTNEED` | `VirtualFree(MEM_DECOMMIT)`: drops the commit charge, unlike `MEM_RESET` |
 /// | `release` | `munmap` | `VirtualFree(MEM_RELEASE)` |
 ///
 /// # Why not `PROT_NONE` + `mprotect` on Unix
@@ -31,6 +31,28 @@ use super::mmap::{capture_os_error, capture_synthetic_einval, page_size};
 /// `MAP_NORESERVE` keeps the reservation out of the commit charge under the
 /// default heuristic overcommit mode. Under `vm.overcommit_memory = 2` the
 /// kernel ignores the flag and charges the whole reservation.
+///
+/// A page is backed by physical memory on first touch. Under overcommit,
+/// that touch can trigger the OOM killer instead of an `AllocError`; see
+/// the [`PageSource`] docs on demand paging.
+///
+/// # macOS / BSD: lazy reclaim
+///
+/// `MADV_FREE` pages stay in RSS (and macOS `phys_footprint`) until the
+/// system needs memory, so a consumer's "committed" figure counts what it
+/// handed back, not what the OS has reclaimed yet. `MADV_FREE_REUSABLE`
+/// would make the footprint drop at once, but it needs a matching
+/// `MADV_FREE_REUSE` before reuse, i.e. an explicit commit step; that would
+/// make [`commit_is_implicit`](PageSource::commit_is_implicit) `false` on
+/// macOS. Not done: the RSS-sensitive deployment target is Linux.
+///
+/// # Transparent huge pages (Linux)
+///
+/// With THP set to `always`, a large aligned reservation may be backed by
+/// 2 MiB huge pages. Residency then grows in 2 MiB steps, and decommitting
+/// a smaller range splits the huge page. A consumer that decommits at a
+/// finer grain can call `madvise(MADV_NOHUGEPAGE)` on its reservations; the
+/// default `madvise` THP mode is unaffected.
 ///
 /// OS errors are recorded in the same per-thread slot as
 /// [`MmapBacked`](crate::MmapBacked)'s; read them with
@@ -229,11 +251,24 @@ unsafe impl PageSource for OsPages {
         // Linux: MADV_DONTNEED on a private anonymous mapping frees the pages
         // at once; later reads see zero-filled pages. Elsewhere MADV_DONTNEED
         // is only a hint, and MADV_FREE is the "contents no longer needed"
-        // advice (reclaimed lazily under memory pressure).
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let advice = libc::MADV_DONTNEED;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        // advice (reclaimed lazily under memory pressure). Unix targets
+        // without MADV_FREE (e.g. illumos, AIX) fall back to MADV_DONTNEED.
+        #[cfg(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
         let advice = libc::MADV_FREE;
+        #[cfg(not(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )))]
+        let advice = libc::MADV_DONTNEED;
         // SAFETY: the caller guarantees the range lies in a live reservation
         // and holds no live objects.
         let rc = unsafe { libc::madvise(ptr.as_ptr() as *mut libc::c_void, len, advice) };

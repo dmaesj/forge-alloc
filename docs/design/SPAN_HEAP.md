@@ -69,7 +69,7 @@ pub unsafe trait PageSource {
 |---|---|---|
 | reserve | `mmap(PROT_READ\|PROT_WRITE, MAP_PRIVATE\|MAP_ANONYMOUS\|MAP_NORESERVE)` of `len + align`, then `munmap` the unaligned head and tail | `VirtualAlloc(NULL, len+align, MEM_RESERVE)`, compute the aligned address, `VirtualFree(MEM_RELEASE)`, `VirtualAlloc(aligned, len, MEM_RESERVE)`; retry up to 8 times if another thread takes the address in between |
 | commit | no-op (`commit_is_implicit = true`): demand paging | `VirtualAlloc(ptr, len, MEM_COMMIT, PAGE_READWRITE)` |
-| decommit | Linux: `madvise(MADV_DONTNEED)` (RSS drops immediately). macOS: `MADV_FREE_REUSABLE` if `libc` exposes it, else `MADV_FREE` (lazy) | `VirtualFree(ptr, len, MEM_DECOMMIT)`: drops the commit charge |
+| decommit | Linux: `madvise(MADV_DONTNEED)` (RSS drops immediately). macOS / BSD: `MADV_FREE` (lazy; RSS drops under memory pressure). `MADV_FREE_REUSABLE` was rejected: it needs an explicit reuse step, which would make commit explicit on macOS, and Linux is the RSS-sensitive target. Other Unix: `MADV_DONTNEED` | `VirtualFree(ptr, len, MEM_DECOMMIT)`: drops the commit charge |
 | release | `munmap` | `VirtualFree(base, 0, MEM_RELEASE)` |
 
 Why not `PROT_NONE` + `mprotect` on Linux: every commit/decommit would split a
@@ -264,7 +264,7 @@ flipping between 0 and 1 keys keeps reusing one committed span with no syscalls.
 ### 4.3 Bulk free (flush)
 
 ```rust
-let guard = heap.bulk_free();   // RAII, nestable (depth counter)
+let guard = heap.bulk_free();   // RAII, owns a handle clone, nestable (depth counter)
 drop(keyspace);                 // runs retire; NO decommit / release syscalls
 drop(guard);                    // one pass: per segment, release it if fully
                                 // empty, else decommit maximal free ranges,
@@ -314,9 +314,22 @@ impl<P: PageSource> SpanHeap<P> {
     pub fn new(pages: P) -> Self;                         // reserves nothing yet
     pub fn with_config(pages: P, cfg: SpanHeapConfig) -> Self;
     pub fn stats(&self) -> SpanHeapStats;
-    pub fn bulk_free(&self) -> BulkFree<'_, P>;
+    /// Owned guard: holds a clone of the handle, no lifetime, so it can live
+    /// across `&mut Engine` calls (an eviction pass spanning many victims).
+    pub fn bulk_free(&self) -> BulkFree<P>;
     pub fn trim(&self);
+    /// `layout` must be the exact `NonZeroLayout` the allocation used.
     pub unsafe fn deallocate_unowned(ptr: NonNull<u8>, layout: NonZeroLayout);
+    /// The class-rounded size `layout` gets: exactly what it adds to `in_use`
+    /// (4096-rounded for LARGE). `None` if the layout is unsatisfiable
+    /// (`align >= SEG`). Pure function of the class table.
+    pub fn class_size(layout: NonZeroLayout) -> Option<usize>;
+    /// Process-unique heap id (from a global counter, so deterministic in
+    /// heap-creation order).
+    pub fn id(&self) -> u64;
+    /// Id of the heap owning `ptr`, read from its segment header.
+    /// Safety: `ptr` was allocated by a live SpanHeap.
+    pub unsafe fn owner_id(ptr: NonNull<u8>) -> u64;
 }
 unsafe impl<P: PageSource> Allocator for SpanHeap<P> { /* + grow/shrink/usable_size */ }
 
@@ -365,6 +378,12 @@ determ-kv's faulty-allocator DST).
 3. **M-C** LARGE path, grow/shrink, bulk free, `trim`, allocator_api2 impl → review loop.
 4. **M-D** bench + RSS proof + docs (ARCHITECTURE, COMPOSITION_RECIPES, CHANGELOG) → release 0.3.8 (publish only with user confirmation).
 5. Then forge-containers `BTreeMap`/`BTreeSet` (separate design).
+## 8a. Known platform limits (from the M-A review)
+
+- **Linux overcommit**: with demand paging, physical memory arrives on first touch. Under overcommit that touch can hit the OOM killer instead of returning `AllocError`, so R7 holds for every failure the OS *reports* (refused reserve or commit; on Windows the commit charge is taken up front). Documented on `PageSource` and `OsPages`.
+- **Transparent huge pages**: with THP `always`, 4 MiB segments may be backed by 2 MiB huge pages, so residency grows in 2 MiB steps and 64 KiB decommits split them. Open item for M-B: SpanHeap calls `madvise(MADV_NOHUGEPAGE)` on each segment. That needs either an optional `PageSource` hint method (default no-op) or an `OsPages` constructor flag. Decide at M-B; measure RSS both ways.
+- **macOS**: decommit is lazy (`MADV_FREE`), so `committed` counts what was handed back, not what the OS has reclaimed yet.
+
 
 ## 9. Review resolutions (Determ, 2026-12-29)
 
@@ -375,3 +394,4 @@ determ-kv's faulty-allocator DST).
 - Q5: Windows release-and-re-reserve loop.
 - Review notes 1-6 are folded in: free-transparency table (§2.2), one-indirection `Rc` handle (§2.2, §6), commit-ahead (§4.1), panicking guard (§6), fallible decommit/release plus `os_failures` (§1, §4.2), LARGE start bound (§3.2, §3.4).
 - Determ will require SpanHeap-backed engine allocators once elements are `KBytes`.
+- r3 (Determ): owned `BulkFree<P>` guard (no lifetime); `class_size(layout)` for per-category accounting and MEMORY USAGE; `id()` / `owner_id(ptr)` for adoption debug asserts; `deallocate_unowned` takes the exact allocation layout (confirmed: determ-kv frees with the same `Layout(len, 1)`, `len > 22`). The B-tree gets `heap_bytes()` (class-rounded node bytes).

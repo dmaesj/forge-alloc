@@ -18,6 +18,11 @@ pub struct PageCalls {
     pub decommit: usize,
     /// `release` calls.
     pub release: usize,
+    /// Failed `reserve` calls (bad arguments, injected failure, or the
+    /// global allocator returning null).
+    pub reserve_failed: usize,
+    /// Failed `commit` calls (injected failure or contract violation).
+    pub commit_failed: usize,
 }
 
 /// A [`PageSource`] over the global allocator, for MIRI, tests and
@@ -111,7 +116,18 @@ impl HeapPages {
     /// Choose what [`commit_is_implicit`](PageSource::commit_is_implicit)
     /// reports. `false` emulates a Windows-style source, so a consumer's
     /// explicit `commit` calls can be counted and failed in tests.
+    ///
+    /// # Panics
+    ///
+    /// If any reservation is live: the [`PageSource`] contract requires
+    /// `commit_is_implicit` to be constant while a consumer may have cached
+    /// it, so set it before the first `reserve`.
     pub fn set_commit_implicit(&self, implicit: bool) {
+        assert_eq!(
+            self.live_reservations(),
+            0,
+            "HeapPages::set_commit_implicit: must be called before the first reserve"
+        );
         self.implicit_commit.set(implicit);
     }
 
@@ -132,23 +148,61 @@ impl HeapPages {
         self.calls.set(c);
     }
 
-    /// Panic unless `[ptr, ptr + len)` is a non-empty page-aligned sub-range
-    /// of one live reservation.
-    fn check_range(&self, op: &str, ptr: NonNull<u8>, len: usize) {
+    /// `reserve` without the failure counter; see [`PageSource::reserve`].
+    fn try_reserve(&self, len: usize, align: usize) -> Result<NonNull<u8>, AllocError> {
+        if len == 0 || len % self.page != 0 || !align.is_power_of_two() || align < self.page {
+            return Err(AllocError);
+        }
+        let layout = Layout::from_size_align(len, align).map_err(|_| AllocError)?;
+        // Only a call that would otherwise succeed spends the budget, so
+        // `fail_reserve_after(Some(n))` means exactly `n` more reservations.
+        if self.reserve_budget.get() == Some(0) {
+            return Err(AllocError);
+        }
+        // SAFETY: `layout` has non-zero size.
+        let p = NonNull::new(unsafe { alloc(layout) }).ok_or(AllocError)?;
+        let spent = Self::take_budget(&self.reserve_budget);
+        debug_assert!(spent);
+        self.live
+            .borrow_mut()
+            .push((p.as_ptr() as usize, len, align));
+        self.bump(|c| c.reserve += 1);
+        Ok(p)
+    }
+
+    /// Report a contract violation: panic, unless this thread is already
+    /// unwinding (a second panic would abort and hide the first). Then the
+    /// caller refuses the operation instead, which is always sound.
+    fn violation(msg: core::fmt::Arguments<'_>) {
+        #[cfg(feature = "std")]
+        if std::thread::panicking() {
+            return;
+        }
+        panic!("{msg}");
+    }
+
+    /// `true` if `[ptr, ptr + len)` is a non-empty page-aligned sub-range of
+    /// one live reservation. Otherwise reports a [violation](Self::violation)
+    /// and returns `false`.
+    fn check_range(&self, op: &str, ptr: NonNull<u8>, len: usize) -> bool {
         let p = ptr.as_ptr() as usize;
-        assert!(
-            len != 0 && p % self.page == 0 && len % self.page == 0,
-            "HeapPages::{op}: range {p:#x}+{len:#x} is empty or not page-aligned"
-        );
+        if len == 0 || p % self.page != 0 || len % self.page != 0 {
+            Self::violation(format_args!(
+                "HeapPages::{op}: range {p:#x}+{len:#x} is empty or not page-aligned"
+            ));
+            return false;
+        }
         let inside = self
             .live
             .borrow()
             .iter()
             .any(|&(base, rlen, _)| p >= base && p - base <= rlen && len <= rlen - (p - base));
-        assert!(
-            inside,
-            "HeapPages::{op}: range {p:#x}+{len:#x} is not inside a live reservation"
-        );
+        if !inside {
+            Self::violation(format_args!(
+                "HeapPages::{op}: range {p:#x}+{len:#x} is not inside a live reservation"
+            ));
+        }
+        inside
     }
 }
 
@@ -186,29 +240,16 @@ unsafe impl PageSource for HeapPages {
     }
 
     fn reserve(&self, len: usize, align: usize) -> Result<NonNull<u8>, AllocError> {
-        if len == 0 || len % self.page != 0 || !align.is_power_of_two() || align < self.page {
-            return Err(AllocError);
+        let r = self.try_reserve(len, align);
+        if r.is_err() {
+            self.bump(|c| c.reserve_failed += 1);
         }
-        let layout = Layout::from_size_align(len, align).map_err(|_| AllocError)?;
-        // Only a call that would otherwise succeed spends the budget, so
-        // `fail_reserve_after(Some(n))` means exactly `n` more reservations.
-        if self.reserve_budget.get() == Some(0) {
-            return Err(AllocError);
-        }
-        // SAFETY: `layout` has non-zero size.
-        let p = NonNull::new(unsafe { alloc(layout) }).ok_or(AllocError)?;
-        let spent = Self::take_budget(&self.reserve_budget);
-        debug_assert!(spent);
-        self.live
-            .borrow_mut()
-            .push((p.as_ptr() as usize, len, align));
-        self.bump(|c| c.reserve += 1);
-        Ok(p)
+        r
     }
 
     unsafe fn commit(&self, ptr: NonNull<u8>, len: usize) -> Result<(), AllocError> {
-        self.check_range("commit", ptr, len);
-        if !Self::take_budget(&self.commit_budget) {
+        if !self.check_range("commit", ptr, len) || !Self::take_budget(&self.commit_budget) {
+            self.bump(|c| c.commit_failed += 1);
             return Err(AllocError);
         }
         self.bump(|c| c.commit += 1);
@@ -216,7 +257,9 @@ unsafe impl PageSource for HeapPages {
     }
 
     unsafe fn decommit(&self, ptr: NonNull<u8>, len: usize) -> bool {
-        self.check_range("decommit", ptr, len);
+        if !self.check_range("decommit", ptr, len) {
+            return false;
+        }
         // SAFETY: checked to lie inside a live block we own; the caller
         // guarantees no live object overlaps it.
         unsafe { core::ptr::write_bytes(ptr.as_ptr(), Self::POISON, len) };
@@ -227,12 +270,16 @@ unsafe impl PageSource for HeapPages {
     unsafe fn release(&self, ptr: NonNull<u8>, len: usize) -> bool {
         let p = ptr.as_ptr() as usize;
         let mut live = self.live.borrow_mut();
-        let idx = live
+        let Some(idx) = live
             .iter()
             .position(|&(base, rlen, _)| base == p && rlen == len)
-            .unwrap_or_else(|| {
-                panic!("HeapPages::release: {p:#x}+{len:#x} is not a live reservation")
-            });
+        else {
+            drop(live);
+            Self::violation(format_args!(
+                "HeapPages::release: {p:#x}+{len:#x} is not a live reservation"
+            ));
+            return false;
+        };
         let (_, _, align) = live.swap_remove(idx);
         drop(live);
         // SAFETY: allocated in `reserve` with exactly this size and alignment.
@@ -274,7 +321,9 @@ mod tests {
                 reserve: 1,
                 commit: 0,
                 decommit: 1,
-                release: 1
+                release: 1,
+                reserve_failed: 0,
+                commit_failed: 0,
             }
         );
     }
@@ -339,5 +388,63 @@ mod tests {
             hp.release(p, 4096);
             hp.release(p, 4096);
         }
+    }
+
+    #[test]
+    fn failures_are_counted() {
+        let hp = HeapPages::new();
+        assert!(hp.reserve(0, 4096).is_err());
+        hp.fail_reserve_after(Some(0));
+        assert!(hp.reserve(4096, 4096).is_err());
+        hp.fail_reserve_after(None);
+        let p = hp.reserve(4096, 4096).unwrap();
+        hp.fail_commit_after(Some(0));
+        unsafe {
+            assert!(hp.commit(p, 4096).is_err());
+            assert!(hp.release(p, 4096));
+        }
+        let c = hp.calls();
+        assert_eq!((c.reserve, c.reserve_failed), (1, 2));
+        assert_eq!((c.commit, c.commit_failed), (0, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "before the first reserve")]
+    fn set_commit_implicit_with_live_reservation_panics() {
+        let hp = HeapPages::new();
+        let _p = hp.reserve(4096, 4096).unwrap();
+        hp.set_commit_implicit(false);
+    }
+
+    #[test]
+    fn set_commit_implicit_before_reserve() {
+        let hp = HeapPages::new();
+        hp.set_commit_implicit(false);
+        assert!(!hp.commit_is_implicit());
+    }
+
+    /// During unwinding a contract violation must not panic again (that
+    /// aborts); the call is refused instead.
+    #[cfg(feature = "std")]
+    #[test]
+    fn violation_while_unwinding_refuses_instead_of_aborting() {
+        struct ReleaseTwiceOnDrop<'a>(&'a HeapPages, NonNull<u8>);
+        impl Drop for ReleaseTwiceOnDrop<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    assert!(self.0.release(self.1, 4096));
+                    assert!(!self.0.release(self.1, 4096));
+                    assert!(!self.0.decommit(self.1, 4096));
+                }
+            }
+        }
+        let hp = HeapPages::new();
+        let p = hp.reserve(4096, 4096).unwrap();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = ReleaseTwiceOnDrop(&hp, p);
+            panic!("outer");
+        }));
+        assert!(r.is_err());
+        assert_eq!(hp.live_reservations(), 0);
     }
 }

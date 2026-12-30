@@ -45,6 +45,18 @@ use super::non_zero_layout::AllocError;
 /// 4. [`decommit`](Self::decommit) and [`release`](Self::release) never read,
 ///    write, or change the state of any byte outside the range they are
 ///    given.
+/// 5. [`commit_is_implicit`](Self::commit_is_implicit) returns the same value
+///    for the lifetime of `self`, so a consumer may cache it.
+///
+/// # Demand paging and overcommit
+///
+/// "Readable and writable" in clause 3 is an address-space promise, not a
+/// promise of physical memory. When `commit_is_implicit()` is `true` (Unix),
+/// a page gets physical memory on first touch, and under Linux overcommit
+/// that touch can trigger the OOM killer (or `SIGBUS`) instead of an
+/// [`AllocError`]. A consumer can only surface the failures the source
+/// reports: a refused `reserve` or `commit`. On Windows `commit` charges
+/// the commit limit up front, so the failure is an `AllocError`.
 pub unsafe trait PageSource {
     /// Commit granularity in bytes — the OS page size for an OS-backed
     /// source. A non-zero power of two, constant for the lifetime of `self`.
