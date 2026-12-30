@@ -1480,6 +1480,136 @@ fn layout_mismatch_and_last_object_double_free_panic_cleanly() {
     assert_eq!(h.stats(), after);
 }
 
+/// Class 64 B with run A full but for one freed slot (head of the non-full
+/// list) and run B, behind it, whose only object `b0` was just freed: B is
+/// the class's cached run, cached in place as the list's tail. Returns
+/// (heap state built over `hp`, A's objects with the freed one's index,
+/// `b0`).
+fn two_runs_tail_cached<'a>(
+    hp: &'a HeapPages,
+    config: SpanHeapConfig,
+) -> (
+    SpanHeap<&'a HeapPages>,
+    Vec<NonNull<u8>>,
+    usize,
+    NonNull<u8>,
+) {
+    let l = lay(64, 8);
+    let h = SpanHeap::with_config(hp, config);
+    let cap = CAPACITY[class_index(64, 8).unwrap()] as usize;
+    let a: Vec<_> = (0..cap).map(|_| alloc(&h, l)).collect();
+    let b0 = alloc(&h, l);
+    assert_eq!(h.inner.runs_built(), 2);
+    let hole = 5;
+    unsafe { h.deallocate(a[hole], l) };
+    unsafe { h.deallocate(b0, l) };
+    h.inner.check_invariants(true);
+    (h, a, hole, b0)
+}
+
+/// A run that empties as the tail of its class's non-full list stays there
+/// as the cached run (design §4.2, note 28): the runs ahead of it are
+/// allocated from first, it is reached and revived only once they are
+/// full, and it restarts at object 0, exactly as a cached run reused by
+/// `new_run` does. An object allocated and freed alone in its class then
+/// reuses the same run and address with no list change and no syscall.
+#[test]
+fn cached_in_place_keeps_placement_and_list_order() {
+    let hp = HeapPages::new();
+    let l = lay(64, 8);
+    let (h, mut a, hole, b0) = two_runs_tail_cached(&hp, SpanHeapConfig::default());
+    assert_eq!(h.inner.cached_spans(), 1);
+    // A (the head) first: its freed slot.
+    let x = alloc(&h, l);
+    assert_eq!(x, a[hole]);
+    assert_eq!(h.inner.cached_spans(), 1);
+    // A is full again: B, revived, from object 0.
+    let y = alloc(&h, l);
+    assert_eq!(y, b0);
+    assert_eq!(h.inner.cached_spans(), 0);
+    assert_eq!(h.inner.runs_built(), 2);
+    h.inner.check_invariants(true);
+    // One object alone in B: alloc / free keeps reusing B in place.
+    let calls = hp.calls();
+    unsafe { h.deallocate(y, l) };
+    for _ in 0..200 {
+        assert_eq!(h.inner.cached_spans(), 1);
+        let p = alloc(&h, l);
+        assert_eq!(p, b0);
+        assert_eq!(h.inner.cached_spans(), 0);
+        unsafe { h.deallocate(p, l) };
+    }
+    h.inner.check_invariants(true);
+    assert_eq!(hp.calls(), calls);
+    assert_eq!(h.inner.runs_built(), 2);
+    for p in a.drain(..) {
+        unsafe { h.deallocate(p, l) };
+    }
+    h.inner.check_invariants(true);
+    assert_eq!(h.stats().in_use, 0);
+}
+
+/// A run cached in place leaves its list when the keep budget evicts it or
+/// `trim` returns it; the class then goes on from the runs left.
+#[test]
+fn cached_in_place_run_leaves_its_list_on_eviction_and_trim() {
+    let l = lay(64, 8);
+    // Keep budget 0: B is evicted (and decommitted) as soon as it is cached.
+    let hp = HeapPages::new().explicit_commit();
+    let (h, mut a, hole, _) = two_runs_tail_cached(&hp, cfg(0, 1, 1));
+    assert_eq!(h.inner.cached_spans(), 0);
+    check_pages(&h, &hp);
+    assert_eq!(alloc(&h, l), a[hole]);
+    // A is full and B is gone: a new run.
+    let n = alloc(&h, l);
+    assert_eq!(h.inner.runs_built(), 3);
+    h.inner.check_invariants(true);
+    unsafe { h.deallocate(n, l) };
+    for p in a.drain(..) {
+        unsafe { h.deallocate(p, l) };
+    }
+    h.inner.check_invariants(true);
+    drop(h);
+    // `trim` returns B the same way.
+    let hp = HeapPages::new().explicit_commit();
+    let (h, mut a, hole, _) = two_runs_tail_cached(&hp, SpanHeapConfig::default());
+    h.trim();
+    assert_eq!(h.inner.cached_spans(), 0);
+    h.inner.check_invariants(true);
+    check_pages(&h, &hp);
+    assert_eq!(alloc(&h, l), a[hole]);
+    let n = alloc(&h, l);
+    assert_eq!(h.inner.runs_built(), 3);
+    unsafe { h.deallocate(n, l) };
+    for p in a.drain(..) {
+        unsafe { h.deallocate(p, l) };
+    }
+    h.inner.check_invariants(true);
+}
+
+/// A double free into a run cached in place (still on its list, behind
+/// another run) panics before any change, like one into a cached run off
+/// the list.
+#[cfg(feature = "std")]
+#[test]
+fn double_free_into_run_cached_in_place_panics() {
+    let hp = HeapPages::new();
+    let l = lay(64, 8);
+    let (h, mut a, hole, b0) = two_runs_tail_cached(&hp, SpanHeapConfig::default());
+    let before = h.stats();
+    let r = catch(|| unsafe { h.deallocate(b0, l) });
+    let msg = r.unwrap_err();
+    let msg = msg.downcast_ref::<&str>().copied().unwrap_or_default();
+    assert!(msg.contains("double free"), "{msg}");
+    assert_eq!(h.stats(), before);
+    h.inner.check_invariants(true);
+    a.remove(hole);
+    for p in a {
+        unsafe { h.deallocate(p, l) };
+    }
+    assert_eq!(h.stats().in_use, 0);
+}
+
 /// Two heaps fed the same operation sequence place every block at the same
 /// (segment `seq`, LARGE table slot, offset) and make the same syscalls,
 /// through cached-run reuse, eviction, merged decommits, segment release,
