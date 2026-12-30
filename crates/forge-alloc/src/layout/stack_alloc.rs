@@ -3,10 +3,14 @@
 //!
 //! Frees need not be in LIFO order. A block freed while others sit above it
 //! is marked dead (O(log depth)) and reclaimed as soon as everything above
-//! it has been freed, so out-of-order frees cost memory only temporarily.
+//! it has been freed. Its bytes stay in use until then: a pattern that never
+//! empties the region above a freed block (a FIFO queue, a sliding window)
+//! never gets those bytes back and eventually exhausts the backing.
 //! The top block grows and shrinks in place, which suits a growing `Vec`.
 //! A double free, or a pointer that is not a live block, is *detected*, not
 //! undefined behavior: debug builds panic, and release builds ignore it.
+//! Detection is best effort: once a freed block's bytes have been reclaimed
+//! and handed out again, a second free of the old pointer frees the new block.
 //!
 //! Cheaper than [`BumpArena`](crate::layout::BumpArena) for patterns that
 //! reclaim memory mostly in LIFO order — typical of nested scope allocations
@@ -63,7 +67,7 @@ struct Frame {
 }
 
 impl<B: FixedRange> StackAlloc<B> {
-    /// Construct a LIFO allocator over `backing`'s entire range.
+    /// Construct a stack allocator over `backing`'s entire range.
     ///
     /// The frame stack starts at capacity 0 and grows on demand via the
     /// global allocator. For workloads with a known maximum nesting
@@ -75,8 +79,9 @@ impl<B: FixedRange> StackAlloc<B> {
 
     /// Construct with a hint for the maximum frame depth. The frame
     /// stack is pre-allocated with `max_depth` capacity, so the alloc
-    /// hot path does not trigger a `Vec` grow / reallocation for the
-    /// first `max_depth` nested allocations.
+    /// hot path does not trigger a `Vec` grow / reallocation while at most
+    /// `max_depth` frames are held. A block freed out of order keeps its
+    /// frame until it is reclaimed, so it still counts toward the depth.
     ///
     /// If `max_depth` is exceeded at runtime the `Vec` will grow
     /// normally — the constructor's value is a hint, not a hard cap.
@@ -500,6 +505,65 @@ mod tests {
             s.deallocate(b, NonZeroLayout::from_size_align(4, 8).unwrap());
         }
         assert_eq!(s.allocated(), 0, "b's free also sweeps the dead a");
+    }
+
+    /// Backing whose `commit` declines anything past `limit` bytes, standing
+    /// in for a `lazy_commit` mapping that hit the OS commit limit.
+    struct CommitLimited {
+        inner: InlineBacked<256>,
+        limit: usize,
+    }
+
+    impl FixedRange for CommitLimited {
+        fn base(&self) -> NonNull<u8> {
+            self.inner.base()
+        }
+        fn size(&self) -> usize {
+            self.inner.size()
+        }
+        fn commit(&self, offset: usize, len: usize) -> Result<(), AllocError> {
+            if offset + len > self.limit {
+                Err(AllocError)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// A declined commit fails `allocate` and both `grow` paths (in place
+    /// and relocating) with the stack and the block left exactly as they
+    /// were: contents intact, nothing marked dead, everything reclaimable.
+    #[test]
+    fn declined_commit_leaves_stack_and_block_untouched() {
+        let s = StackAlloc::new(CommitLimited {
+            inner: InlineBacked::<256>::new(),
+            limit: 64,
+        })
+        .unwrap();
+        let l16 = NonZeroLayout::from_size_align(16, 8).unwrap();
+        let l128 = NonZeroLayout::from_size_align(128, 8).unwrap();
+        let a = s.allocate(l16).unwrap().cast::<u8>();
+        unsafe { a.as_ptr().write_bytes(0x3C, 16) };
+
+        // Top grow: fits the capacity, but the commit is declined.
+        assert!(unsafe { s.grow(a, l16, l128) }.is_err());
+        assert_eq!(s.allocated(), 16);
+        assert!(s.allocate(l128).is_err());
+        assert_eq!(s.allocated(), 16);
+
+        // Non-top grow: the relocation's commit is declined; `a` must not be
+        // freed (marked dead) by the failed attempt.
+        let b = s.allocate(l16).unwrap().cast::<u8>();
+        assert!(unsafe { s.grow(a, l16, l128) }.is_err());
+        assert!(unsafe { core::slice::from_raw_parts(a.as_ptr(), 16) }
+            .iter()
+            .all(|&x| x == 0x3C));
+        unsafe {
+            s.deallocate(b, l16);
+            assert_eq!(s.allocated(), 16, "a is still live");
+            s.deallocate(a, l16);
+        }
+        assert_eq!(s.allocated(), 0);
     }
 
     #[test]

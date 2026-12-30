@@ -99,6 +99,11 @@ proptest! {
                     let old = live[i].layout;
                     let new = NonZeroLayout::from_size_align(old.size().get() + d, old.align().get()).unwrap();
                     if let Ok(p) = unsafe { s.grow(live[i].ptr, old, new) } {
+                        // The old contents moved with the block (in place or
+                        // relocated) before the new fill overwrites them.
+                        // SAFETY: `p` is live for `new.size() >= old.size()`.
+                        let kept = unsafe { core::slice::from_raw_parts(p.cast::<u8>().as_ptr(), old.size().get()) };
+                        prop_assert!(kept.iter().all(|&x| x == live[i].fill), "grow lost contents");
                         live[i].ptr = p.cast();
                         live[i].layout = new;
                         live[i].fill = next_fill;
