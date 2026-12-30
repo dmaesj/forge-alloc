@@ -78,8 +78,13 @@ const _: () = {
         }
         c += 1;
     }
-    // The computed branch: n <= 19, quarter step <= 3.
-    assert!(SMALL_CLASSES + (19 - 10) * 4 + 3 < NUM_CLASSES);
+    // The computed branch: `size - 1 < MAX_SMALL`, so `n <= log2(MAX_SMALL)
+    // - 1`; quarter step <= 3. Derived from `MAX_SMALL` rather than a
+    // literal, so raising it without adding classes fails to compile here
+    // instead of making the `assert_unchecked` in `class_index` UB.
+    assert!(MAX_SMALL.is_power_of_two());
+    let n_max = MAX_SMALL.trailing_zeros() as usize - 1;
+    assert!(SMALL_CLASSES + (n_max - 10) * 4 + 3 < NUM_CLASSES);
 };
 
 const fn build_sizes() -> [u32; NUM_CLASSES] {
@@ -221,7 +226,7 @@ pub(crate) fn class_index(size: usize, align: usize) -> Option<usize> {
         return None;
     };
     // SAFETY: every value either lookup table holds, and the largest the
-    // computed branch can give (size <= 2^20 → n <= 19), is below
+    // computed branch can give (size <= MAX_SMALL), is below
     // NUM_CLASSES (checked at compile time above). Lets the callers index
     // `[_; NUM_CLASSES]` tables without a bounds check.
     unsafe { core::hint::assert_unchecked(c < NUM_CLASSES) };

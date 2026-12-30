@@ -436,6 +436,8 @@ impl<P: PageSource> HeapInner<P> {
         // `k` committed free spans and (2) the first with `k` free spans;
         // (2) is used only if there is no (1), exactly as two passes would.
         let (mut committed, mut free) = (None, None);
+        // SAFETY: the table holds live segments only.
+        unsafe { self.debug_check_table() };
         // SAFETY: a short borrow of the table; nothing else borrows it here.
         for e in unsafe { self.table() }.iter() {
             if let Some(j) = first_fit(e.free & e.cfree, k) {
@@ -450,12 +452,10 @@ impl<P: PageSource> HeapInner<P> {
         unsafe {
             // 1. Already committed free spans: no syscall.
             if let Some((seg, j)) = committed {
-                self.debug_check_entry(seg);
                 return Ok(self.take_run(seg, j, k, c));
             }
             // 2. Free spans: commit them (plus commit-ahead).
             if let Some((seg, j)) = free {
-                self.debug_check_entry(seg);
                 let n = self.commit_for_run(seg, (*seg).free_spans, j, k)?;
                 if !self.implicit {
                     self.commit_calls.add(1);
@@ -495,24 +495,27 @@ impl<P: PageSource> HeapInner<P> {
         }
     }
 
-    /// Debug builds: `seg`'s table entry matches its header.
+    /// Debug builds: every table entry matches its segment header (slot
+    /// and both bitmaps). The run search reads every entry, so a stale one
+    /// anywhere, not only the chosen one, would change placement.
     ///
-    /// # Safety: `seg` is live and in the table.
+    /// # Safety: the table holds live segments only.
     #[inline]
-    unsafe fn debug_check_entry(&self, seg: *mut SegmentHeader) {
-        // SAFETY: as in `sync`.
+    unsafe fn debug_check_table(&self) {
+        // SAFETY: table segments are live (caller); a short borrow of the
+        // table.
         #[cfg(debug_assertions)]
         unsafe {
-            let e = self.table()[(*seg).slot as usize];
-            assert!(
-                e.seg.as_ptr() == seg
-                    && e.free == (*seg).free_spans
-                    && e.cfree == (*seg).committed_free,
-                "SpanHeap: segment table out of sync"
-            );
+            for (i, e) in self.table().iter().enumerate() {
+                let seg = e.seg.as_ptr();
+                assert!(
+                    (*seg).slot as usize == i
+                        && e.free == (*seg).free_spans
+                        && e.cfree == (*seg).committed_free,
+                    "SpanHeap: segment table out of sync (slot {i})"
+                );
+            }
         }
-        #[cfg(not(debug_assertions))]
-        let _ = seg;
     }
 
     /// How many spans from `j` to commit for a `k`-span run: `k`, or in

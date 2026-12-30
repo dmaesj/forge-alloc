@@ -274,6 +274,81 @@ fn reuse_in_segment_creation_order() {
     }
 }
 
+/// A committed free span in a later segment wins over a decommitted one in
+/// an earlier segment (run search step 1 before step 2, design §4.1): no
+/// commit call. Pins the one-scan search to the old two-pass order.
+#[test]
+fn committed_span_in_later_segment_beats_free_span_in_earlier() {
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::with_config(&hp, cfg(1, 4, 1));
+    let l = lay(K64, 1);
+    let ps: Vec<_> = (0..2 * 63).map(|_| alloc(&h, l)).collect();
+    assert_eq!(h.stats().segments, 2);
+    unsafe {
+        h.deallocate(ps[0], l); // segment 1: queued, committed
+        h.deallocate(ps[63], l); // segment 2: queued; segment 1's decommits
+    }
+    assert_eq!(h.stats().decommit_calls, 1);
+    let before = h.stats().commit_calls;
+    assert_eq!(alloc(&h, l), ps[63]);
+    assert_eq!(h.stats().commit_calls, before);
+    // Only the decommitted span is left: it is committed again.
+    assert_eq!(alloc(&h, l), ps[0]);
+    assert_eq!(h.stats().commit_calls, before + 1);
+    check_pages(&h, &hp);
+    for p in ps {
+        unsafe { h.deallocate(p, l) };
+    }
+    check_pages(&h, &hp);
+}
+
+/// Releasing a segment from the middle, then the front, of the segment
+/// table renumbers the later ones: placement stays in creation order and
+/// (debug builds) the table check in the run search passes.
+#[test]
+fn release_renumbers_segment_table() {
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::with_config(&hp, cfg(0, 0, 1));
+    let l = lay(K64, 1);
+    let mut ps: Vec<_> = (0..4 * 63).map(|_| alloc(&h, l)).collect();
+    assert_eq!(h.stats().segments, 4);
+    // Empty segment 2 (slot 1): released.
+    for p in ps.drain(63..126) {
+        unsafe { h.deallocate(p, l) };
+    }
+    assert_eq!((h.stats().segments, h.stats().release_calls), (3, 1));
+    // ps: seg 1 = 0..63, seg 3 = 63..126, seg 4 = 126..189.
+    unsafe {
+        h.deallocate(ps[150], l); // segment 4
+        h.deallocate(ps[100], l); // segment 3
+        h.deallocate(ps[5], l); // segment 1
+    }
+    assert_eq!(alloc(&h, l), ps[5]);
+    assert_eq!(alloc(&h, l), ps[100]);
+    assert_eq!(alloc(&h, l), ps[150]);
+    // Empty segment 1 (slot 0): released; the other two shift down.
+    for p in ps.drain(0..63) {
+        unsafe { h.deallocate(p, l) };
+    }
+    assert_eq!((h.stats().segments, h.stats().release_calls), (2, 2));
+    unsafe {
+        h.deallocate(ps[100], l); // segment 4
+        h.deallocate(ps[10], l); // segment 3
+    }
+    assert_eq!(alloc(&h, l), ps[10]);
+    assert_eq!(alloc(&h, l), ps[100]);
+    check_pages(&h, &hp);
+    for p in ps {
+        unsafe { h.deallocate(p, l) };
+    }
+    assert_eq!(h.stats().segments, 0);
+    assert_eq!(hp.live_reservations(), 0);
+    // And a fresh segment starts the table over.
+    let p = alloc(&h, l);
+    assert_eq!(h.stats().segments, 1);
+    unsafe { h.deallocate(p, l) };
+}
+
 /// Free list is LIFO; carving is lazy and in address order; a full run
 /// leaves the non-full list and a fresh run starts.
 #[test]
