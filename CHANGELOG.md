@@ -8,11 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added — `forge-alloc`
-- **`SpanHeap<P: PageSource>`** (milestone M-B of
+- **`SpanHeap<P: PageSource>`** (milestones M-B and M-C of
   `docs/design/SPAN_HEAP.md`) — a growable, size-classed, single-threaded
   heap that returns freed memory to the OS. 60 classes from 16 B to 1 MiB
-  (every power of two exact); 4 MiB segments of 64 KiB spans; per-class
-  non-full run lists with lazy carving and in-object `u16` free-list links
+  (every power of two exact); larger requests, or alignments above 64 KiB
+  (below 4 MiB), are LARGE blocks: each its own 4 MiB-aligned reservation
+  with a header page, committed whole, released on free (`in_use` counts
+  the size rounded up to 4096; `SpanHeapStats::large_reservations`).
+  Size classes live in 4 MiB segments of 64 KiB spans; per-class non-full
+  run lists with lazy carving and in-object `u16` free-list links
   (no atomics, locks or searching on the hot path). An emptied run stays
   whole as its class's cached run (one per class), so the next run of that
   class reuses it with no search or syscall; other emptied runs are
@@ -33,16 +37,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `StdCompat<SpanHeap<_>>` is an `allocator_api2` allocator.
   `SpanHeap::deallocate_unowned(ptr, layout)` frees without a handle (the
   heap is found from the segment header); it panics in every build if the
-  layout's size class differs from the block's run (or the layout maps to
-  no class, or the run is already empty) instead of corrupting the
-  counters. `class_size`, `id` (identity
+  layout's size class differs from the block's (a LARGE layout for a
+  size-class block and the reverse included, or the run is already empty)
+  instead of corrupting the counters. `class_size`, `id` (identity
   only: it follows cross-thread creation order, so it must not feed
   hashing, ordering or replayed state), `owner_id`.
   Segments are advised `PageHint::NoHugePages` by default (measured: under
   THP `always` it avoids huge-page backing of the unused header spans).
-  `OsSpanHeap` aliases `SpanHeap<OsPages>`. **Not yet:** requests above
-  1 MiB or aligned above 64 KiB (the LARGE path) return `AllocError`;
-  bulk free, `trim` and a direct `allocator_api2` impl come in M-C.
+  `SpanHeap::bulk_free() -> BulkFree<P>` is an owned, nestable guard for
+  tearing down large structures: while it lives, frees make no decommit or
+  release call for size-class blocks; when the last guard drops, the keep
+  budget is applied once (about one merged decommit per segment).
+  `SpanHeap::trim()` returns every free committed span regardless of the
+  budget (cached runs, retired spans, spans committed ahead), merged by
+  address, and releases empty segments down to `keep_empty_segments`;
+  callable inside a guard. A refused LARGE release keeps the reservation
+  for `trim` or drop to retry. `SpanHeap` also implements
+  `allocator_api2::alloc::Allocator` directly (blocks report exactly
+  `layout.size()`, as with `StdCompat`).
+  `OsSpanHeap` aliases `SpanHeap<OsPages>`.
 
 ## [0.4.0] - 2026-12-29
 

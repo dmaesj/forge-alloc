@@ -1,6 +1,6 @@
 # Design: `PageSource` + `SpanHeap` — a growable, decommitting size-classed heap
 
-Status: **r1: reviewed by Determ 2026-12-29; PageSource (§1) approved; M-A done; M-B (SpanHeap small/medium path, counters, §4.1-4.2 policy) implemented 2026-12-29, pending adversarial review; §4.2 policy revised and §4.4 added 2026-12-30 after a performance audit (§11)** (consumer: Determ / determ-kv per-database heaps).
+Status: **r1: reviewed by Determ 2026-12-29; PageSource (§1) approved; M-A done; M-B (SpanHeap small/medium path, counters, §4.1-4.2 policy) implemented 2026-12-29; §4.2 policy revised and §4.4 added 2026-12-30 after a performance audit (§11); M-C (LARGE path, bulk free, `trim`, direct allocator_api2 impl) implemented 2026-12-30, pending adversarial review (deviations in §10, M-C)** (consumer: Determ / determ-kv per-database heaps).
 Date: 2026-12-29 (revised 2026-12-30).
 
 ## 0. Problem and requirements
@@ -209,6 +209,8 @@ written into the freed object (every class is ≥ 16 B).
 
 ### 3.4 LARGE (> 1 MiB)
 
+*As built in M-C (§10, notes 18-20, 22): the object starts at `round_up(header pages, align)`; a LARGE layout is also any alignment above `SPAN`; a refused release keeps the reservation for `trim` / drop.*
+
 The heap reserves its own `SEG`-aligned mapping of `round_up(HEADER + size, page)`
 bytes and commits all of it. The first page holds a `SegmentHeader` with
 `magic_kind = LARGE` (back-pointer, length). The object starts at
@@ -313,6 +315,8 @@ keys keeps reusing one cached run with no syscalls.
 
 ### 4.3 Bulk free (flush)
 
+*As built in M-C (§10, notes 16, 17, 21, 24): the end-of-guard pass is the §4.2 keep pass run once (no dirty list); `trim` releases down to `keep_empty_segments`.*
+
 ```rust
 let guard = heap.bulk_free();   // RAII, owns a handle clone, nestable (depth counter)
 drop(keyspace);                 // runs retire; NO decommit / release syscalls
@@ -364,7 +368,7 @@ The magic, object-start and live-count checks stay debug-only.
 | `requested` | Σ `layout.size()` of live objects | yes |
 | `committed` | committed data spans · SPAN + header pages + LARGE mappings | yes for a given page size (the header page is OS page-rounded) |
 | `reserved` | segments · SEG + LARGE reservations | yes |
-| `segments`, `commit_calls`, `decommit_calls`, `release_calls`, `os_failures` | diagnostics (prove the batching works; surface OS refusals) | yes |
+| `segments` (LARGE not included), `large_reservations`, `commit_calls`, `decommit_calls`, `release_calls`, `os_failures` | diagnostics (prove the batching works; surface OS refusals) | yes |
 
 `stats()` returns a `SpanHeapStats` snapshot by value.
 
@@ -445,7 +449,7 @@ determ-kv's faulty-allocator DST).
 
 1. **M-A** `PageSource` trait + `OsPages` + `HeapPages` + tests → adversarial review loop.
 2. **M-B** `SpanHeap` small/medium path + counters + policy §4.1-4.2 → review loop. **Implemented** (`crates/forge-alloc/src/layout/span_heap/`); deviations in §10.
-3. **M-C** LARGE path, grow/shrink, bulk free, `trim`, allocator_api2 impl → review loop.
+3. **M-C** LARGE path, grow/shrink, bulk free, `trim`, allocator_api2 impl → review loop. **Implemented** 2026-12-30; deviations in §10 (M-C).
 4. **M-D** bench + RSS proof + docs (ARCHITECTURE, COMPOSITION_RECIPES, CHANGELOG) → release 0.3.8 (publish only with user confirmation).
 5. Then forge-containers `BTreeMap`/`BTreeSet` (separate design).
 ## 8a. Known platform limits (from the M-A review)
@@ -491,11 +495,27 @@ Deviations from the text above, and choices where it left room:
 8. **Refused decommit.** The spans leave the FIFO and stay committed-free (like prefetched spans; reusable without a commit, re-queued only when a later retire or eviction empties their segment). This keeps the loop finite; the spans stay counted in `committed`. If the segment was already fully free when the decommit was refused, nothing re-queues them until a run is placed there and retired again, so that segment keeps those spans committed and is not released before the heap drops.
 9. **Release choice.** When a segment becomes empty and more than `keep_empty_segments` are empty, that segment is released. A refused release leaves it linked, empty and counted.
 10. **Counters.** `commit_calls` / `decommit_calls` / `release_calls` count successful calls only, so a failed allocation leaves `stats()` unchanged. `os_failures` counts refused `decommit` / `release` calls, including the cleanup release of a fresh segment after a refused commit (the only case where a failed allocation changes `stats()`). `SpanHeapStats` is `#[non_exhaustive]`.
-11. **`class_size`** returns `None` for anything this build cannot serve (size above 1 MiB or alignment above 64 KiB) until LARGE exists, rather than the 4096-rounded LARGE size.
+11. **`class_size`** returned `None` for anything M-B could not serve (size above 1 MiB or alignment above 64 KiB). Superseded in M-C: it returns the 4096-rounded LARGE size, and `None` only for an alignment of `SEG` or more.
 12. **Extra API.** `SpanHeapConfig::no_huge_pages` (§8a), `SpanHeap::config()`, `SpanHeap::page_source()`, a `Debug` impl. A page source with a page size above 64 KiB makes every allocation fail (spans must be page multiples).
 13. **Free path provenance.** `free` and `owner_id` reach the segment header through `with_exposed_provenance` (the segment base is exposed when reserved), so a pointer with narrower provenance (an `allocator_api2::boxed::Box`, which Miri retags) still reaches the header. Miri runs it clean.
 14. **Drop check placement.** The debug "live objects" panic runs in the handle's `Drop` when it is the last one; the `Rc` field is dropped afterwards (also during that panic's unwind), so the segments are still released.
 15. **Not done in M-B:** Kani proofs (§7) and the `fuzz_span_heap` target; the class / pointer properties they cover are checked exhaustively by unit tests instead.
+
+### M-C implementation notes and deviations (2026-12-30)
+
+Built in the same module (`heap.rs`: LARGE path, guard, `trim`; `mod.rs`: `BulkFree`, `trim`, the direct `allocator_api2` impl); tests in `tests.rs`, `tests/span_heap_model.rs` (LARGE blocks, guards and `trim` against the model), `tests/span_heap_std_compat.rs` (direct impl), `tests/span_heap_os.rs` (LARGE, guard and `trim` over `OsPages`).
+
+16. **End of a guard = the §4.2 keep pass, no dirty list.** §4.3 said: per dirty segment, release it if empty, else decommit its maximal free ranges, then apply the budgets. As built, retires inside a guard skip the budget, and ending the last guard runs the §4.2 pass once: cached runs first (oldest first), then queued spans segment by segment (the segment of the FIFO head), in address order, one call per maximal contiguous range, down to `keep_committed_spans / 2`; segments left fully decommitted are released beyond `keep_empty_segments`. Why: the retire FIFO already lists exactly the spans retired (in retire order) and the pass costs O(calls it makes), never O(all segments), so a dirty list adds nothing. And Determ takes a guard on every eviction pass, DEL and expiry sweep (r2): decommitting *everything* a small guarded DEL freed would refault on the next insert, the P-1 cost of §11. A flush still returns all but `keep/2` spans (2 MiB by default) in about one call per segment; `trim()` returns the rest. A guard with nothing over budget costs one branch.
+17. **`trim` keeps `keep_empty_segments`.** §4.3 said `trim` uses keep budgets of 0 and releases every empty segment. As agreed with Determ, it ignores `keep_committed_spans` but releases fully decommitted segments only down to `keep_empty_segments`, and it decommits every committed free span, not only queued ones: cached runs, retired spans, spans committed ahead (§4.1) and spans left by an earlier refused decommit. So afterwards only spans of runs with live objects, header pages (at most `keep_empty_segments` segments with nothing live) and live LARGE blocks stay committed. Order: segments in creation order, ranges in address order. A refusal is counted and the pass goes on; the debug assertion fires once, after the pass. `trim` inside a guard returns what the guard has let accumulate; later frees in that guard wait for its end. It also retries the release of LARGE reservations whose release was refused (note 20).
+18. **LARGE geometry.** The object starts at `round_up(header pages, align)` (§3.4 said `max(page, align)`; the same for page ≥ 4 KiB, but the 2144-byte header needs several pages on a smaller page size). The reservation is `round_up(offset + round_up(size, 4096), page)` bytes, so the reported length (`round_up(size, 4096)`, also `class_size` and the `in_use` share) always fits, whatever the page size. `align >= SEG` is refused (`AllocError`, `class_size = None`); a page size above `SPAN` fails LARGE too. A LARGE header is a `SegmentHeader` with magic `LARGE` whose 64 span entries record a `LARGE_CLASS` marker, so a free of a LARGE block with a size-class layout fails the ordinary class check (§4.4) with no extra branch, and LARGE detection on the free and allocate paths is the branch that used to reject an unserved layout: the size-class path gains no instruction. The header grew from 2112 to 2144 bytes (`large_freed`, `large_len`, `large_size`); LARGE reservations live in a separate table (swap-remove, slot in the header), not in the segment table, and are not counted in `segments` (new `SpanHeapStats::large_reservations`). No `NoHugePages` advice: a LARGE block is never partly decommitted. With an implicit-commit source the whole reservation still counts in `committed`.
+19. **LARGE free check.** In every build: the header must be a LARGE header (a LARGE or unservable layout for a size-class block panics with the class-mismatch message), its 4096-rounded size must equal the layout's, and the object offset must equal the one the layout's alignment gives; all before any counter changes. `requested` subtracts the caller's size, like the size-class path.
+20. **Refused LARGE release** (clause 7). The block is freed (counters updated), the reservation is kept, still counted in `committed` / `reserved`, flagged `large_freed`, and `os_failures` counts it (debug assertion as usual). `trim` and the heap's drop retry the release. A second free of that block panics ("double free"); once the reservation is released, a double free is undefined behaviour like any other.
+21. **LARGE free inside a guard is released at once.** Each LARGE block is its own reservation, so deferring its release batches nothing.
+22. **LARGE resize (§3.5).** In place iff the new size needs the same reservation length (only `in_use` / `requested` change). For growth that is the design's "fits in its committed mapping"; a shrink that would free pages moves instead (allocate, copy, release), so shrinking a 100 MiB buffer to 2 MiB gives 98 MiB back rather than keeping it committed. Moves between LARGE and a size class copy as before.
+23. **Direct `allocator_api2::Allocator` impl.** Every method forwards to `StdCompat<&SpanHeap<P>>`, so blocks report exactly `layout.size()` and behave as `StdCompat<SpanHeap>` does. Not feature-gated: `allocator-api2` is an unconditional dependency of both crates and the existing `StdCompat` impl is not gated, so there is no gate to follow. With both traits in scope, method calls on a `SpanHeap` are ambiguous; call through the trait path.
+24. **Guard API.** `SpanHeap::bulk_free(&self) -> BulkFree<P>` (`#[must_use]`, owns a handle, nests via a depth counter, `BulkFree::heap()`), `SpanHeap::trim(&self)`. The depth is decremented before the pass, so a panic in it leaves the heap out of bulk mode. Leaking a guard leaves the budget suspended; `trim` still works.
+
+`forge-bench` `span_heap` before M-C (`94b3bad`, criterion medians per alloc + free pair, Windows 11 native): (a) LIFO 13.9 ns, (b) random free 15.3 ns, (c) churn 81 ns. The size-class paths gain no branch (LARGE takes the branch that rejected unserved layouts); the after-M-C run is pending.
 
 ## 11. Policy revision after the performance audit (2026-12-30)
 
