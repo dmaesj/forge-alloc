@@ -12,7 +12,8 @@
 //! - [`Slab<T, B, M>`] — typed fixed-stride slab with pluggable freelist MAC.
 //! - [`SizeClassed<B, CLASSES>`] — array of untyped slabs by size class;
 //!   ships with [`DEFAULT_CLASS_SIZES_8`] for the spec 8/16/.../1024 set.
-//! - [`StackAlloc<B>`] — LIFO frame-stack allocator over a backing buffer.
+//! - [`StackAlloc<B>`] — frame-stack allocator over a backing buffer; frees in
+//!   any order, reclaimed from the top.
 //! - [`GenerationalSlab<T, B, G>`] + [`Handle<T, G>`] — ABA-safe handles
 //!   over a slab; stale handles return `None` rather than dereferencing a
 //!   reused slot.

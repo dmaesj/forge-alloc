@@ -28,6 +28,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   time); use `StdCompat::new(&inline_arena)`. A custom allocator used through
   `StdCompat` needs `unsafe impl MoveStable` if it meets the clauses.
 
+### Changed — `forge-alloc`
+- **`StackAlloc` accepts frees in any order and resizes in place.** Freeing
+  a block that is not on top now marks it dead (O(log depth)); its bytes
+  come back as soon as everything above it is freed. Before, such a free
+  panicked in debug builds and in release left a frame that blocked every
+  block beneath it from ever being reclaimed. `grow` / `shrink` of the top
+  block now move the cursor instead of allocating, copying and freeing, so
+  a `Vec` over `StdCompat<&StackAlloc<_>>` grows without copying (it
+  previously hit the out-of-order path on its first reallocation). A full
+  frame stack is now `AllocError` instead of an abort. A double free or a
+  foreign pointer is still detected (debug panic, release no-op).
+
 ### Fixed — `forge-alloc-core`
 - **`StdCompat` alignment-changing `grow` / `shrink`.** allocator-api2 lets
   `grow` / `shrink` change the alignment; the forge contract does not.

@@ -1,14 +1,16 @@
-//! `StackAlloc<B>` — LIFO-discipline allocator. Deallocation is only valid
-//! for the most recently allocated block. An out-of-order (or double-) free
-//! is *detected*, not undefined behavior: debug builds panic, and release
-//! builds treat it as a safe no-op — the offending free is ignored and the
-//! allocator's cursor/frame stack stay consistent (the block is simply not
-//! reclaimed). The misuse is a caller logic error, but it never corrupts the
-//! allocator.
+//! `StackAlloc<B>` — stack allocator. Memory is reclaimed from the top:
+//! freeing the most recent block rolls the cursor back in O(1).
 //!
-//! Cheaper than [`BumpArena`](crate::layout::BumpArena) for patterns that do
-//! reclaim memory but always in LIFO order — typical of nested scope
-//! allocations where teardown is the inverse of construction.
+//! Frees need not be in LIFO order. A block freed while others sit above it
+//! is marked dead (O(log depth)) and reclaimed as soon as everything above
+//! it has been freed, so out-of-order frees cost memory only temporarily.
+//! The top block grows and shrinks in place, which suits a growing `Vec`.
+//! A double free, or a pointer that is not a live block, is *detected*, not
+//! undefined behavior: debug builds panic, and release builds ignore it.
+//!
+//! Cheaper than [`BumpArena`](crate::layout::BumpArena) for patterns that
+//! reclaim memory mostly in LIFO order — typical of nested scope allocations
+//! where teardown is the inverse of construction.
 //!
 //! See `docs/ARCHITECTURE.md` for the stack-allocator design.
 
@@ -18,11 +20,15 @@ use core::ptr::NonNull;
 
 use forge_alloc_core::{AllocError, Allocator, Deallocator, FixedRange, NonZeroLayout};
 
-/// LIFO-discipline allocator over a [`FixedRange`] backing.
+/// Stack allocator over a [`FixedRange`] backing.
 ///
-/// Maintains a frame stack so nested alloc/free with arbitrary depth works
-/// correctly. Each `allocate` pushes the new frame's offset; `deallocate`
-/// validates the supplied pointer matches the top of the stack and pops.
+/// Keeps a frame stack: each `allocate` pushes a frame, and freeing the top
+/// block pops it and rolls the cursor back. Blocks may be freed in any order:
+/// a block freed while others sit above it is marked dead, and its bytes come
+/// back as soon as everything above it is freed. `grow` and `shrink` of the
+/// top block happen in place (a growing `Vec` that is the most recent
+/// allocation never copies); for any other block, `grow` relocates and
+/// `shrink` keeps the block where it is.
 pub struct StackAlloc<B: FixedRange> {
     backing: B,
     // No cached `base` pointer: structure-relative backings (e.g.
@@ -32,15 +38,28 @@ pub struct StackAlloc<B: FixedRange> {
     capacity: usize,
     /// Current top of stack — bytes used.
     cursor: UnsafeCell<usize>,
-    /// Frame stack: each entry is `(aligned_off, prev_cursor)` for one live
-    /// allocation. On deallocate we restore cursor to `prev_cursor`.
+    /// Frame stack, one entry per block not yet reclaimed, in strictly
+    /// increasing `off` order. Popping a frame restores the cursor to its
+    /// `prev`. The top frame is never dead.
     ///
     /// `Vec` uses the global allocator via `alloc::vec::Vec`; this means
     /// `StackAlloc` allocates from the global heap for its own bookkeeping
     /// (not from the supplied backing). For pure-no-heap use cases, this is
     /// the right trade-off — the actual user allocations still flow through
     /// the backing.
-    frames: UnsafeCell<Vec<(usize, usize)>>,
+    frames: UnsafeCell<Vec<Frame>>,
+}
+
+/// One block on the stack.
+#[derive(Copy, Clone, Debug)]
+struct Frame {
+    /// Aligned offset of the block from the backing's base.
+    off: usize,
+    /// Cursor before this block was allocated; restored when the frame is
+    /// popped, so the block's alignment padding is reclaimed too.
+    prev: usize,
+    /// Freed out of order; popped once it reaches the top.
+    dead: bool,
 }
 
 impl<B: FixedRange> StackAlloc<B> {
@@ -70,7 +89,7 @@ impl<B: FixedRange> StackAlloc<B> {
         // Use `Vec::new()` + `try_reserve_exact` so an absurd `max_depth`
         // (e.g. `usize::MAX`) translates allocation failure to `AllocError`
         // instead of panicking inside `Vec::with_capacity`.
-        let mut frames: Vec<(usize, usize)> = Vec::new();
+        let mut frames: Vec<Frame> = Vec::new();
         if max_depth > 0 {
             frames
                 .try_reserve_exact(max_depth)
@@ -105,35 +124,60 @@ impl<B: FixedRange> StackAlloc<B> {
 }
 
 unsafe impl<B: FixedRange> Deallocator for StackAlloc<B> {
+    /// Freeing the top block pops it, plus any already-freed blocks directly
+    /// beneath it, in O(1) amortised. Freeing any other live block marks it
+    /// dead (O(log depth)); its bytes come back once everything above it has
+    /// been freed. A double free or a pointer that is not a live block is
+    /// detected: debug builds panic, release builds ignore it.
     #[inline]
     unsafe fn deallocate(&self, ptr: NonNull<u8>, _layout: NonZeroLayout) {
         // SAFETY: !Sync — single-threaded access to frames + cursor.
         unsafe {
             let frames = &mut *self.frames.get();
             let base_addr = self.backing.base().as_ptr() as usize;
-            let p_addr = ptr.as_ptr() as usize;
-            let p_off = p_addr - base_addr;
-            // The top of the frame stack must be (p_off, prev_cursor). Out-of-order
-            // frees fail this check.
-            let Some(&(top_off, prev_cursor)) = frames.last() else {
+            // Wrapping: a foreign pointer below `base` must not underflow-
+            // panic; it simply matches no frame.
+            let p_off = (ptr.as_ptr() as usize).wrapping_sub(base_addr);
+            let Some(&Frame {
+                off: top_off,
+                prev: top_prev,
+                ..
+            }) = frames.last()
+            else {
                 debug_assert!(
                     false,
                     "StackAlloc::deallocate: stack is empty (double free?)",
                 );
                 return;
             };
-            if top_off != p_off {
-                debug_assert!(
-                    false,
-                    "StackAlloc::deallocate: out-of-order free (ptr offset {} != top frame {})",
-                    p_off, top_off,
-                );
+            if top_off == p_off {
+                // The top frame is never dead: dead frames are popped as soon
+                // as they surface (below).
+                frames.pop();
+                let mut cursor = top_prev;
+                // Reclaim every already-freed frame now on top.
+                while let Some(f) = frames.last() {
+                    if !f.dead {
+                        break;
+                    }
+                    cursor = f.prev;
+                    frames.pop();
+                }
+                *self.cursor.get() = cursor;
                 return;
             }
-            // Pop the frame and restore the cursor to where it was BEFORE
-            // this allocation (recovering the alignment-pad bytes too).
-            frames.pop();
-            *self.cursor.get() = prev_cursor;
+            // Not the top: frame offsets strictly increase, so binary search.
+            match frames.binary_search_by_key(&p_off, |f| f.off) {
+                Ok(i) if !frames[i].dead => frames[i].dead = true,
+                Ok(_) => debug_assert!(
+                    false,
+                    "StackAlloc::deallocate: double free (offset {p_off})",
+                ),
+                Err(_) => debug_assert!(
+                    false,
+                    "StackAlloc::deallocate: pointer is not a live block (offset {p_off})",
+                ),
+            }
         }
     }
 }
@@ -167,10 +211,19 @@ unsafe impl<B: FixedRange> Allocator for StackAlloc<B> {
             // so the plain-cell watermark in MmapBacked is sound here, same
             // as BumpArena.
             self.backing.commit(aligned_off, size)?;
+            // Room for the frame first, so a full frame stack is an
+            // AllocError rather than an abort inside `Vec::push`.
+            (&mut *self.frames.get())
+                .try_reserve(1)
+                .map_err(|_| AllocError)?;
             // Record the frame BEFORE advancing the cursor. `cur` is the
             // value to restore on this frame's deallocate (which gives back
             // the alignment-pad bytes between `cur` and `aligned_off`).
-            (&mut *self.frames.get()).push((aligned_off, cur));
+            (&mut *self.frames.get()).push(Frame {
+                off: aligned_off,
+                prev: cur,
+                dead: false,
+            });
             *cursor_ptr = end_off;
             let p = base.as_ptr().add(aligned_off);
             Ok(NonNull::slice_from_raw_parts(
@@ -178,6 +231,75 @@ unsafe impl<B: FixedRange> Allocator for StackAlloc<B> {
                 size,
             ))
         }
+    }
+
+    /// The top block grows in place (the cursor moves; nothing is copied).
+    /// Any other block relocates: a new block is allocated on top, the
+    /// contents copied, and the old block freed (marked dead until it
+    /// surfaces).
+    #[inline]
+    unsafe fn grow(
+        &self,
+        ptr: NonNull<u8>,
+        old: NonZeroLayout,
+        new: NonZeroLayout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        debug_assert!(new.size() >= old.size());
+        debug_assert_eq!(old.align(), new.align());
+        let p_off = (ptr.as_ptr() as usize).wrapping_sub(self.backing.base().as_ptr() as usize);
+        // SAFETY: !Sync; the borrow of `frames` ends before `allocate` /
+        // `deallocate` below take their own.
+        let is_top = unsafe { (*self.frames.get()).last().map(|f| f.off) } == Some(p_off);
+        if is_top {
+            // Nothing lies above the top block, so it can grow up to the end
+            // of the backing. A relocation could not fit either (it would
+            // start at or above the current cursor), so failure is final.
+            let end = p_off.checked_add(new.size().get()).ok_or(AllocError)?;
+            if end > self.capacity {
+                return Err(AllocError);
+            }
+            self.backing.commit(p_off, new.size().get())?;
+            // SAFETY: !Sync.
+            unsafe { *self.cursor.get() = end };
+            return Ok(NonNull::slice_from_raw_parts(ptr, new.size().get()));
+        }
+        let dst = self.allocate(new)?;
+        // SAFETY: `ptr` is live for `old.size()` bytes (caller contract);
+        // `dst` is a fresh block of `new.size() >= old.size()` bytes above
+        // the cursor, disjoint from `ptr`. Then `ptr` is freed with its
+        // issuing layout.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                ptr.as_ptr(),
+                dst.cast::<u8>().as_ptr(),
+                old.size().get(),
+            );
+            self.deallocate(ptr, old);
+        }
+        Ok(dst)
+    }
+
+    /// Never moves the block. The top block also gives its tail back (the
+    /// cursor moves down); any other block keeps its bytes until it is
+    /// popped.
+    #[inline]
+    unsafe fn shrink(
+        &self,
+        ptr: NonNull<u8>,
+        old: NonZeroLayout,
+        new: NonZeroLayout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        debug_assert!(new.size() <= old.size());
+        debug_assert_eq!(old.align(), new.align());
+        let p_off = (ptr.as_ptr() as usize).wrapping_sub(self.backing.base().as_ptr() as usize);
+        // SAFETY: !Sync.
+        unsafe {
+            if (*self.frames.get()).last().map(|f| f.off) == Some(p_off) {
+                // `p_off + new.size() <= p_off + old.size() <= capacity`.
+                *self.cursor.get() = p_off + new.size().get();
+            }
+        }
+        Ok(NonNull::slice_from_raw_parts(ptr, new.size().get()))
     }
 
     #[inline]
@@ -235,33 +357,149 @@ mod tests {
         assert_eq!(s.allocated(), 0);
     }
 
+    /// An out-of-order free is deferred, not lost: `a`'s bytes stay in use
+    /// while `b` is above it, and both come back when `b` is freed.
     #[test]
-    #[should_panic(expected = "out-of-order free")]
-    #[cfg(debug_assertions)]
-    fn out_of_order_free_panics_in_debug() {
+    fn out_of_order_free_is_reclaimed_when_it_surfaces() {
         let s = StackAlloc::new(InlineBacked::<256>::new()).unwrap();
         let layout = NonZeroLayout::from_size_align(8, 8).unwrap();
         let a = s.allocate(layout).unwrap();
-        let _b = s.allocate(layout).unwrap();
-        // Free a before b — violates LIFO.
+        let b = s.allocate(layout).unwrap();
         unsafe { s.deallocate(a.cast(), layout) };
+        assert_eq!(s.allocated(), 16, "a is below b: not reclaimable yet");
+        unsafe { s.deallocate(b.cast(), layout) };
+        assert_eq!(s.allocated(), 0, "freeing b also pops the dead a");
     }
 
-    /// In release builds an out-of-order free is a SAFE no-op (not UB): the
-    /// offending free is ignored and the cursor is left untouched, so the
-    /// allocator state stays consistent. Pinned so a future change that turned
-    /// the safe `return` into an actual pop (real corruption) is caught.
+    /// Several dead frames in a row are all popped by one top free, and a
+    /// live frame below them stops the sweep.
+    #[test]
+    fn top_free_sweeps_consecutive_dead_frames_only() {
+        let s = StackAlloc::new(InlineBacked::<256>::new()).unwrap();
+        let l = NonZeroLayout::from_size_align(8, 8).unwrap();
+        let a = s.allocate(l).unwrap();
+        let b = s.allocate(l).unwrap();
+        let c = s.allocate(l).unwrap();
+        let d = s.allocate(l).unwrap();
+        unsafe {
+            s.deallocate(b.cast(), l);
+            s.deallocate(c.cast(), l);
+            s.deallocate(d.cast(), l);
+        }
+        assert_eq!(
+            s.allocated(),
+            8,
+            "b, c, d reclaimed; live a stops the sweep"
+        );
+        unsafe { s.deallocate(a.cast(), l) };
+        assert_eq!(s.allocated(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "double free")]
+    #[cfg(debug_assertions)]
+    fn double_free_of_dead_frame_panics_in_debug() {
+        let s = StackAlloc::new(InlineBacked::<256>::new()).unwrap();
+        let l = NonZeroLayout::from_size_align(8, 8).unwrap();
+        let a = s.allocate(l).unwrap();
+        let _b = s.allocate(l).unwrap();
+        unsafe {
+            s.deallocate(a.cast(), l);
+            s.deallocate(a.cast(), l);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "not a live block")]
+    #[cfg(debug_assertions)]
+    fn foreign_pointer_panics_in_debug() {
+        let s = StackAlloc::new(InlineBacked::<256>::new()).unwrap();
+        let l = NonZeroLayout::from_size_align(8, 8).unwrap();
+        let _a = s.allocate(l).unwrap();
+        let mut other = 0u64;
+        unsafe { s.deallocate(NonNull::from(&mut other).cast(), l) };
+    }
+
+    /// Release builds ignore a double free and a foreign pointer: the stack
+    /// stays consistent and later frees still reclaim everything.
     #[test]
     #[cfg(not(debug_assertions))]
-    fn out_of_order_free_is_safe_noop_in_release() {
+    fn bad_frees_are_ignored_in_release() {
         let s = StackAlloc::new(InlineBacked::<256>::new()).unwrap();
-        let layout = NonZeroLayout::from_size_align(8, 8).unwrap();
-        let a = s.allocate(layout).unwrap();
-        let _b = s.allocate(layout).unwrap();
-        let before = s.allocated();
-        // Free `a` before `b` — violates LIFO; must be ignored, cursor intact.
-        unsafe { s.deallocate(a.cast(), layout) };
-        assert_eq!(s.allocated(), before, "out-of-order free must not pop");
+        let l = NonZeroLayout::from_size_align(8, 8).unwrap();
+        let a = s.allocate(l).unwrap();
+        let b = s.allocate(l).unwrap();
+        let mut other = 0u64;
+        unsafe {
+            s.deallocate(a.cast(), l);
+            s.deallocate(a.cast(), l); // double free of a dead frame
+            s.deallocate(NonNull::from(&mut other).cast(), l); // foreign
+            assert_eq!(s.allocated(), 16);
+            s.deallocate(b.cast(), l);
+        }
+        assert_eq!(s.allocated(), 0);
+    }
+
+    /// The top block grows and shrinks in place; the cursor follows.
+    #[test]
+    fn top_block_grows_and_shrinks_in_place() {
+        let s = StackAlloc::new(InlineBacked::<256>::new()).unwrap();
+        let l8 = NonZeroLayout::from_size_align(8, 8).unwrap();
+        let l64 = NonZeroLayout::from_size_align(64, 8).unwrap();
+        let l16 = NonZeroLayout::from_size_align(16, 8).unwrap();
+        let a = s.allocate(l8).unwrap().cast::<u8>();
+        unsafe { a.as_ptr().write_bytes(0xAB, 8) };
+        let g = unsafe { s.grow(a, l8, l64) }.unwrap();
+        assert_eq!(g.cast::<u8>(), a, "top grows in place");
+        assert_eq!(g.len(), 64);
+        assert_eq!(s.allocated(), 64);
+        assert!(unsafe { core::slice::from_raw_parts(a.as_ptr(), 8) }
+            .iter()
+            .all(|&x| x == 0xAB));
+        let sh = unsafe { s.shrink(a, l64, l16) }.unwrap();
+        assert_eq!(sh.cast::<u8>(), a);
+        assert_eq!(s.allocated(), 16, "top shrink returns the tail");
+        unsafe { s.deallocate(a, l16) };
+        assert_eq!(s.allocated(), 0);
+    }
+
+    /// Growing the top block past the backing fails and leaves it intact.
+    #[test]
+    fn top_block_grow_past_capacity_fails_cleanly() {
+        let s = StackAlloc::new(InlineBacked::<64>::new()).unwrap();
+        let l8 = NonZeroLayout::from_size_align(8, 8).unwrap();
+        let big = NonZeroLayout::from_size_align(128, 8).unwrap();
+        let a = s.allocate(l8).unwrap().cast::<u8>();
+        assert!(unsafe { s.grow(a, l8, big) }.is_err());
+        assert_eq!(s.allocated(), 8);
+        unsafe { s.deallocate(a, l8) };
+        assert_eq!(s.allocated(), 0);
+    }
+
+    /// A non-top block relocates on grow (contents kept, old freed as dead)
+    /// and stays put on shrink.
+    #[test]
+    fn non_top_block_relocates_on_grow_and_stays_on_shrink() {
+        let s = StackAlloc::new(InlineBacked::<256>::new()).unwrap();
+        let l8 = NonZeroLayout::from_size_align(8, 8).unwrap();
+        let l32 = NonZeroLayout::from_size_align(32, 8).unwrap();
+        let a = s.allocate(l8).unwrap().cast::<u8>();
+        let b = s.allocate(l8).unwrap().cast::<u8>();
+        unsafe { a.as_ptr().write_bytes(0x5A, 8) };
+        let g = unsafe { s.grow(a, l8, l32) }.unwrap().cast::<u8>();
+        assert_ne!(g, a, "non-top grow relocates");
+        assert!(unsafe { core::slice::from_raw_parts(g.as_ptr(), 8) }
+            .iter()
+            .all(|&x| x == 0x5A));
+        // b is now below g and not top: shrink keeps it in place.
+        let sb = unsafe { s.shrink(b, l8, NonZeroLayout::from_size_align(4, 8).unwrap()) }.unwrap();
+        assert_eq!(sb.cast::<u8>(), b);
+        unsafe {
+            s.deallocate(g, l32);
+            assert_eq!(s.allocated(), 16, "b live; dead a below it");
+            s.deallocate(b, NonZeroLayout::from_size_align(4, 8).unwrap());
+        }
+        assert_eq!(s.allocated(), 0, "b's free also sweeps the dead a");
     }
 
     #[test]

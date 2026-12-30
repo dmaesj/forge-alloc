@@ -130,8 +130,9 @@ fn arb_slab_op_seq() -> impl Strategy<Value = Vec<SlabOp>> {
     proptest::collection::vec(arb_slab_op(), 0..100)
 }
 
-/// StackAlloc requires strict LIFO discipline; out-of-order frees would
-/// be UB. So this generator only emits `Alloc` and `DeallocTop`.
+/// Exercises the LIFO fast path after a move: `Alloc` and `DeallocTop`
+/// only. Out-of-order frees, grow and shrink are covered by
+/// `stack_alloc_any_order.rs`.
 #[derive(Debug, Clone, Copy)]
 enum StackOp {
     Alloc,
