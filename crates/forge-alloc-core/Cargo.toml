@@ -42,6 +42,8 @@ siphasher      = { version = "1.0", default-features = false, optional = true }
 subtle         = { version = "2.5", default-features = false, optional = true }
 
 [dev-dependencies]
+# `alloc` feature for the allocator_api2 `Vec` used in Api2Compat round-trip tests.
+allocator-api2 = { version = "0.2", default-features = false, features = ["alloc"] }
 proptest = "1"
 
 [lib]

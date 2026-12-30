@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   supports committing and decommitting arbitrary ranges inside many
   reservations — the foundation for a growable heap that returns memory to
   the OS. `decommit` / `release` report OS refusal as `false`.
+- **`Api2Compat<A>`**: the reverse of `StdCompat`. It lets any
+  `allocator_api2` allocator stand in as a forge `Allocator`, which lets
+  forge-generic containers run on `Global` or on fault-injecting test
+  allocators. Pure forwarding; `usable_size` is `None` and `reset` fails.
 
 ### Added — `forge-alloc`
 - **`OsPages`** — the OS `PageSource`. Linux: `mmap(MAP_NORESERVE)` aligned

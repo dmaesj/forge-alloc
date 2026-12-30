@@ -6,6 +6,7 @@
 
 mod alloc_fault_policy;
 mod allocator;
+mod api2_compat;
 mod fixed_range;
 mod freelist_protection;
 mod non_zero_layout;
@@ -16,6 +17,7 @@ pub use alloc_fault_policy::{
     AllocFaultPolicy, AlwaysFail, FailAfter, FailEveryNth, FailOnSize, NeverFail,
 };
 pub use allocator::{Allocator, Deallocator};
+pub use api2_compat::Api2Compat;
 pub use fixed_range::FixedRange;
 pub use freelist_protection::{FreelistCorruption, FreelistProtection, NoProtection};
 pub use non_zero_layout::{AllocError, LayoutError, NonZeroLayout, StdCompat};

@@ -40,9 +40,9 @@ pub mod traits;
 pub use cache_padded::{CachePadded, CACHE_LINE};
 
 pub use traits::{
-    AllocError, AllocFaultPolicy, Allocator, AlwaysFail, Deallocator, FailAfter, FailEveryNth,
-    FailOnSize, FixedRange, FreelistCorruption, FreelistProtection, NeverFail, NoProtection,
-    NonZeroLayout, OsBacked, PageSource, ProtectFlags, StdCompat,
+    AllocError, AllocFaultPolicy, Allocator, AlwaysFail, Api2Compat, Deallocator, FailAfter,
+    FailEveryNth, FailOnSize, FixedRange, FreelistCorruption, FreelistProtection, NeverFail,
+    NoProtection, NonZeroLayout, OsBacked, PageSource, ProtectFlags, StdCompat,
 };
 
 #[cfg(feature = "siphasher")]
