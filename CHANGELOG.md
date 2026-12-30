@@ -7,7 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Breaking — security fix (`forge-alloc-core` 0.3.0, `forge-alloc` 0.4.0)
+## [0.4.0] - 2026-12-29
+
+`forge-alloc` 0.4.0 and `forge-alloc-core` 0.3.0. **Breaking**, because of a
+soundness fix: `StdCompat<A>` now requires `A: MoveStable` (see below). Every
+earlier release of both crates is affected by the use-after-free it closes;
+upgrading is recommended. `StdCompat<&A>` (a borrowed allocator) was never
+affected and keeps compiling unchanged.
+
+### Breaking — security fix
 - **`StdCompat<A>` now requires `A: MoveStable`.** allocator-api2 lets safe
   code move an allocator while its blocks are live (a `Vec<T, A>` owns `A`
   and is moved freely). `StdCompat` accepted any forge allocator, including
@@ -664,7 +672,8 @@ picked up automatically by `cargo update`.
   `Handle<T, G>`, `SlabOwner<T, B>` / `SlabRemote<T, B>` /
   `RemoteFreeQueue`.
 
-[Unreleased]: https://github.com/dmaesj/forge-alloc/compare/v0.3.7...HEAD
+[Unreleased]: https://github.com/dmaesj/forge-alloc/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/dmaesj/forge-alloc/compare/v0.3.7...v0.4.0
 [0.3.7]: https://github.com/dmaesj/forge-alloc/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/dmaesj/forge-alloc/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/dmaesj/forge-alloc/compare/v0.3.4...v0.3.5
