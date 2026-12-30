@@ -31,7 +31,7 @@ std = ["forge-alloc/std"]
 staticlib-rt = []
 
 [dependencies]
-forge-alloc = { version = "0.3.3", path = "../forge-alloc", default-features = false }
+forge-alloc = { version = "0.4.0", path = "../forge-alloc", default-features = false }
 
 [lints]
 workspace = true
