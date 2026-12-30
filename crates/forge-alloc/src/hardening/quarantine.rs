@@ -280,6 +280,14 @@ impl<I: Allocator, const EPOCHS: usize> Drop for Quarantine<I, EPOCHS> {
 // Send when I: Send. !Sync via UnsafeCell.
 unsafe impl<I: Allocator + Send, const EPOCHS: usize> Send for Quarantine<I, EPOCHS> {}
 
+// SAFETY: every block comes from the inner allocator, stored by value; moving
+// the wrapper moves only that handle and the wrapper's own bookkeeping, so the
+// inner allocator's move-stability carries over. Not `Clone`.
+unsafe impl<I: Allocator + forge_alloc_core::MoveStable, const EPOCHS: usize>
+    forge_alloc_core::MoveStable for Quarantine<I, EPOCHS>
+{
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -814,6 +814,13 @@ unsafe impl<T: Send, B: Allocator + forge_alloc_core::FixedRange + Send> Sync fo
 unsafe impl<T: Send, B: Allocator + forge_alloc_core::FixedRange + Send> Send for SlabInner<T, B> {}
 unsafe impl<T: Send, B: Allocator + forge_alloc_core::FixedRange + Send> Sync for SlabInner<T, B> {}
 
+// SAFETY: the slab (backing included) lives behind an `Arc`, so moving the
+// owner moves only the pointer, whatever `B` is. `SlabOwner` is not `Clone`.
+unsafe impl<T, B: Allocator + forge_alloc_core::FixedRange> forge_alloc_core::MoveStable
+    for SlabOwner<T, B>
+{
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

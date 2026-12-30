@@ -204,6 +204,14 @@ impl<I: OsBacked> FixedRange for GuardPage<I> {
 // Send when I: Send. !Sync via UnsafeCell.
 unsafe impl<I: OsBacked + Send> Send for GuardPage<I> {}
 
+// SAFETY: every block comes from the inner allocator, stored by value; moving
+// the wrapper moves only that handle and the wrapper's own bookkeeping, so the
+// inner allocator's move-stability carries over. Not `Clone`.
+unsafe impl<I: OsBacked + forge_alloc_core::MoveStable> forge_alloc_core::MoveStable
+    for GuardPage<I>
+{
+}
+
 #[cfg(test)]
 #[cfg(feature = "std")]
 mod tests {

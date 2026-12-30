@@ -598,6 +598,13 @@ impl<B: Allocator + FixedRange, const CLASSES: usize> Drop for SizeClassed<B, CL
 // just `feature = "std"` would fail to compile on
 // `wasm32-wasip1+std` (and is masked today only by the proptest
 // dev-dep also failing on wasm32).
+// SAFETY: class regions are carved from `backing`, and bases are computed
+// from the backing's (move-invariant) base. Not `Clone`.
+unsafe impl<B: Allocator + FixedRange + forge_alloc_core::MoveStable, const CLASSES: usize>
+    forge_alloc_core::MoveStable for SizeClassed<B, CLASSES>
+{
+}
+
 #[cfg(all(test, feature = "std", any(unix, windows)))]
 mod tests {
     use super::*;

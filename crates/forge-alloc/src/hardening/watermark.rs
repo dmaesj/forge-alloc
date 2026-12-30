@@ -478,6 +478,11 @@ impl<I: FixedRange, H: WatermarkHandler> FixedRange for Watermark<I, H> {
     }
 }
 
+// SAFETY: every block comes from the inner allocator, stored by value; moving
+// the wrapper moves only that handle and the wrapper's own bookkeeping, so the
+// inner allocator's move-stability carries over. Not `Clone`.
+unsafe impl<I: forge_alloc_core::MoveStable, H> forge_alloc_core::MoveStable for Watermark<I, H> {}
+
 #[cfg(test)]
 #[cfg(target_has_atomic = "ptr")]
 mod tests {

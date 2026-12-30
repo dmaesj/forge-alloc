@@ -675,6 +675,18 @@ unsafe impl Allocator for BumpDeallocator<'_> {
     }
 }
 
+// SAFETY: blocks are carved from `backing`; the arena stores only cursors
+// (addresses into the backing), so it is move-stable when the backing is.
+// Not `Clone`.
+unsafe impl<B: FixedRange + forge_alloc_core::MoveStable> forge_alloc_core::MoveStable
+    for BumpArena<B>
+{
+}
+
+// SAFETY: issues nothing and its `deallocate` is a no-op, so any copy may
+// "free" any block.
+unsafe impl forge_alloc_core::MoveStable for BumpDeallocator<'_> {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

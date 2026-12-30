@@ -737,6 +737,14 @@ mod kani_proofs {
     }
 }
 
+// SAFETY: slots are carved from `backing`; freelist links live in the slots,
+// and the base is read from the backing (unchanged by a move of a
+// move-stable backing). Not `Clone`.
+unsafe impl<T, B: Allocator + FixedRange + forge_alloc_core::MoveStable, M: FreelistProtection>
+    forge_alloc_core::MoveStable for Slab<T, B, M>
+{
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

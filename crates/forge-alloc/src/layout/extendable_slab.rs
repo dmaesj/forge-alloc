@@ -350,6 +350,10 @@ where
 // Primary in WithFallback. If you need that pattern, route at the
 // application level.
 
+// SAFETY: segments are `MmapBacked` slabs held in a heap `Vec`; moving the
+// struct moves neither. Not `Clone`.
+unsafe impl<T, M: FreelistProtection> forge_alloc_core::MoveStable for ExtendableSlab<T, M> {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

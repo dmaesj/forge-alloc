@@ -113,6 +113,10 @@ const _: () = {
     let _ = assert_sync::<System>;
 };
 
+// SAFETY: `System` is a handle to the process-global allocator; every copy
+// frees blocks issued by any other, and moving it changes nothing.
+unsafe impl forge_alloc_core::MoveStable for System {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking — security fix (`forge-alloc-core` 0.3.0, `forge-alloc` 0.4.0)
+- **`StdCompat<A>` now requires `A: MoveStable`.** allocator-api2 lets safe
+  code move an allocator while its blocks are live (a `Vec<T, A>` owns `A`
+  and is moved freely). `StdCompat` accepted any forge allocator, including
+  ones whose memory is stored inside the value (`InlineBacked`, and any
+  `BumpArena` / `StackAlloc` / `Slab` / `SizeClassed` over it), so
+  `Vec::new_in(StdCompat::new(BumpArena::new(InlineBacked::<N>::new())?))`
+  left its buffer dangling once the `Vec` moved: use-after-free from safe
+  code. Affects every earlier release. **Not affected:** `StdCompat<&A>`
+  (a borrowed allocator) and allocators over OS, heap or static memory.
+- New `unsafe trait MoveStable` (clauses: moves invalidate nothing; clones
+  are the same allocator). Implemented for `&A`, `Api2Compat<A>`, `System`,
+  `MmapBacked`, `LockedMmapBacked`, `HugePageBacked`, `HeapBytes`,
+  `StaticBacked`, `SlabOwner`, `ExtendableSlab`, `BumpDeallocator`, and for
+  every layout and hardening wrapper whose inner allocator / backing is
+  `MoveStable`. Not for `InlineBacked`.
+- **Migrating:** `StdCompat::new(inline_arena)` no longer compiles; use
+  `StdCompat::new(&inline_arena)`. A custom allocator used through
+  `StdCompat` needs `unsafe impl MoveStable` if it meets the clauses.
+
 ### Fixed — `forge-alloc-core`
 - **`StdCompat` alignment-changing `grow` / `shrink`.** allocator-api2 lets
   `grow` / `shrink` change the alignment; the forge contract does not.

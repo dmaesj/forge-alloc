@@ -8,6 +8,8 @@
 //! - [`Allocator`] / [`Deallocator`] — the split allocation trait
 //! - [`NonZeroLayout`] — non-zero-size, power-of-two-align layout contract
 //! - [`StdCompat`] — bridge to [`allocator_api2::alloc::Allocator`]
+//! - [`MoveStable`] — marker for allocators whose memory is not stored inline
+//!   (required by [`StdCompat`])
 //! - [`OsBacked`] / [`FixedRange`] — structural traits for backings and ranges
 //! - [`FreelistProtection`] (+ [`NoProtection`], optional `SipHashMAC` / `PacMAC`)
 //! - [`AllocFaultPolicy`] — the OOM fault-injection seam for the
@@ -41,8 +43,9 @@ pub use cache_padded::{CachePadded, CACHE_LINE};
 
 pub use traits::{
     AllocError, AllocFaultPolicy, Allocator, AlwaysFail, Api2Compat, Deallocator, FailAfter,
-    FailEveryNth, FailOnSize, FixedRange, FreelistCorruption, FreelistProtection, NeverFail,
-    NoProtection, NonZeroLayout, OsBacked, PageHint, PageSource, ProtectFlags, StdCompat,
+    FailEveryNth, FailOnSize, FixedRange, FreelistCorruption, FreelistProtection, MoveStable,
+    NeverFail, NoProtection, NonZeroLayout, OsBacked, PageHint, PageSource, ProtectFlags,
+    StdCompat,
 };
 
 #[cfg(feature = "siphasher")]

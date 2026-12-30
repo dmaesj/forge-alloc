@@ -199,6 +199,11 @@ impl<I: FixedRange, P: AllocFaultPolicy> FixedRange for Faulty<I, P> {
     }
 }
 
+// SAFETY: every block comes from the inner allocator, stored by value; moving
+// the wrapper moves only that handle and the wrapper's own bookkeeping, so the
+// inner allocator's move-stability carries over. Not `Clone`.
+unsafe impl<I: forge_alloc_core::MoveStable, P> forge_alloc_core::MoveStable for Faulty<I, P> {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

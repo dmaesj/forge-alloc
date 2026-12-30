@@ -571,6 +571,9 @@ unsafe fn os_protect_huge(ptr: NonNull<u8>, size: usize, flags: ProtectFlags) {
     }
 }
 
+// SAFETY: the region is an OS mapping, not part of the struct. Not `Clone`.
+unsafe impl forge_alloc_core::MoveStable for HugePageBacked {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

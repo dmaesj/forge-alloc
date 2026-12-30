@@ -308,6 +308,14 @@ where
 // Gated on `feature = "std"` because the suite uses `System`, which
 // is std-only. The no_std-friendly `InlineBacked` is itself covered
 // by its own test module.
+// SAFETY: blocks come from `primary` or `secondary`, and routing uses the
+// primary's base, which a move of a move-stable primary leaves unchanged.
+// Not `Clone`.
+unsafe impl<P: forge_alloc_core::MoveStable, S: forge_alloc_core::MoveStable>
+    forge_alloc_core::MoveStable for WithFallback<P, S>
+{
+}
+
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;

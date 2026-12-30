@@ -141,6 +141,9 @@ unsafe impl<'a> Send for StaticBacked<'a> {}
 // after construction.
 unsafe impl<'a> Sync for StaticBacked<'a> {}
 
+// SAFETY: the region is a borrowed buffer outside the struct. Not `Clone`.
+unsafe impl forge_alloc_core::MoveStable for StaticBacked<'_> {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

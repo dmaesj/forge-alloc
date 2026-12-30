@@ -175,6 +175,10 @@ impl FixedRange for HeapBytes {
 // auto-impl block (no explicit `unsafe impl Sync` here).
 unsafe impl Send for HeapBytes {}
 
+// SAFETY: the region is a heap block owned through a pointer, not stored
+// inline; moving the handle leaves `base` unchanged. Not `Clone`.
+unsafe impl forge_alloc_core::MoveStable for HeapBytes {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

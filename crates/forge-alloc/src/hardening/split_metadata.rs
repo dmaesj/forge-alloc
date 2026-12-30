@@ -204,6 +204,14 @@ impl<I: Allocator + FixedRange> FixedRange for SplitMetadata<I> {
     }
 }
 
+// SAFETY: every block comes from the inner allocator, stored by value; moving
+// the wrapper moves only that handle and the wrapper's own bookkeeping, so the
+// inner allocator's move-stability carries over. Not `Clone`. The metadata region is its own `MmapBacked` mapping.
+unsafe impl<I: Allocator + forge_alloc_core::MoveStable> forge_alloc_core::MoveStable
+    for SplitMetadata<I>
+{
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

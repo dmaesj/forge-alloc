@@ -207,6 +207,53 @@ impl std::error::Error for LayoutError {}
 /// size between the requested size and the reported length, while the forge
 /// [`Deallocator`](crate::Deallocator) contract requires the *exact* issuing
 /// layout; reporting the requested size makes the two coincide.
+///
+/// # Only move-stable allocators
+///
+/// `StdCompat<A>` is an `allocator_api2` allocator only when
+/// `A:` [`MoveStable`](crate::MoveStable). `allocator_api2` lets safe code
+/// move an allocator while its blocks are live (a `Vec<T, A>` owns `A` and is
+/// moved freely), so an allocator whose memory sits inside the value (an
+/// `InlineBacked` arena) would leave those blocks dangling. For such an
+/// allocator, wrap a reference instead: `StdCompat::new(&arena)`.
+///
+/// ```compile_fail
+/// use core::ptr::NonNull;
+/// use forge_alloc_core::{AllocError, Allocator, Deallocator, NonZeroLayout, StdCompat};
+///
+/// /// Hands out memory from an array stored inside the value.
+/// struct Inline([u8; 64]);
+/// unsafe impl Deallocator for Inline {
+///     unsafe fn deallocate(&self, _: NonNull<u8>, _: NonZeroLayout) {}
+/// }
+/// unsafe impl Allocator for Inline {
+///     fn allocate(&self, _: NonZeroLayout) -> Result<NonNull<[u8]>, AllocError> {
+///         Err(AllocError)
+///     }
+/// }
+/// fn api2<A: allocator_api2::alloc::Allocator>(_: A) {}
+///
+/// api2(StdCompat::new(Inline([0; 64]))); // error: `Inline: MoveStable` is not satisfied
+/// ```
+///
+/// A reference is always move-stable:
+///
+/// ```
+/// # use core::ptr::NonNull;
+/// # use forge_alloc_core::{AllocError, Allocator, Deallocator, NonZeroLayout, StdCompat};
+/// # struct Inline([u8; 64]);
+/// # unsafe impl Deallocator for Inline {
+/// #     unsafe fn deallocate(&self, _: NonNull<u8>, _: NonZeroLayout) {}
+/// # }
+/// # unsafe impl Allocator for Inline {
+/// #     fn allocate(&self, _: NonZeroLayout) -> Result<NonNull<[u8]>, AllocError> {
+/// #         Err(AllocError)
+/// #     }
+/// # }
+/// # fn api2<A: allocator_api2::alloc::Allocator>(_: A) {}
+/// let inline = Inline([0; 64]);
+/// api2(StdCompat::new(&inline));
+/// ```
 #[derive(Copy, Clone, Debug, Default)]
 pub struct StdCompat<A> {
     inner: A,
@@ -288,7 +335,9 @@ fn dangling_for_align(align: usize) -> NonNull<u8> {
     unsafe { NonNull::new_unchecked(ptr) }
 }
 
-unsafe impl<A: crate::Allocator> allocator_api2::alloc::Allocator for StdCompat<A> {
+unsafe impl<A: crate::Allocator + crate::MoveStable> allocator_api2::alloc::Allocator
+    for StdCompat<A>
+{
     #[inline]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         match NonZeroLayout::try_from(layout) {
@@ -581,6 +630,8 @@ mod tests {
                 unsafe { alloc::alloc::dealloc(ptr.as_ptr(), slot_layout()) };
             }
         }
+        // SAFETY: test allocator over the global heap; nothing is stored inline.
+        unsafe impl crate::MoveStable for Oversized {}
         unsafe impl crate::Allocator for Oversized {
             fn allocate(&self, layout: NonZeroLayout) -> Result<NonNull<[u8]>, AllocError> {
                 assert!(layout.size().get() <= SLOT && layout.align().get() <= 64);
@@ -653,6 +704,8 @@ mod tests {
                 unreachable!("ZST → ZST shrink must not touch the inner allocator");
             }
         }
+        // SAFETY: issues nothing; nothing is stored inline.
+        unsafe impl crate::MoveStable for NeverAlloc {}
         // SAFETY: as above — never called for this test.
         unsafe impl crate::Allocator for NeverAlloc {
             fn allocate(&self, _layout: NonZeroLayout) -> Result<NonNull<[u8]>, AllocError> {
@@ -700,6 +753,8 @@ mod tests {
                 unsafe { alloc::alloc::dealloc(ptr.as_ptr(), cap_layout()) };
             }
         }
+        // SAFETY: test allocator over the global heap; nothing is stored inline.
+        unsafe impl crate::MoveStable for InPlace {}
         unsafe impl crate::Allocator for InPlace {
             fn allocate(&self, layout: NonZeroLayout) -> Result<NonNull<[u8]>, AllocError> {
                 assert!(layout.size().get() <= CAP && layout.align().get() <= 64);
@@ -775,6 +830,8 @@ mod tests {
                 unsafe { alloc::alloc::dealloc(ptr.as_ptr(), layout.to_layout()) }
             }
         }
+        // SAFETY: test allocator over the global heap; nothing is stored inline.
+        unsafe impl crate::MoveStable for CountZeroed {}
         unsafe impl crate::Allocator for CountZeroed {
             fn allocate(&self, layout: NonZeroLayout) -> Result<NonNull<[u8]>, AllocError> {
                 // SAFETY: non-zero size.

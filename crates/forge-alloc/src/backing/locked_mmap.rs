@@ -395,6 +395,9 @@ unsafe fn os_unlock(base: NonNull<u8>, size: usize) {
 // Tests
 // ============================================================================
 
+// SAFETY: wraps an `MmapBacked` mapping; see its impl. Not `Clone`.
+unsafe impl forge_alloc_core::MoveStable for LockedMmapBacked {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

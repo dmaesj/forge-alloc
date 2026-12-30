@@ -198,6 +198,12 @@ impl<B: FixedRange> FixedRange for StackAlloc<B> {
     }
 }
 
+// SAFETY: as `BumpArena`: blocks come from `backing`. Not `Clone`.
+unsafe impl<B: FixedRange + forge_alloc_core::MoveStable> forge_alloc_core::MoveStable
+    for StackAlloc<B>
+{
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

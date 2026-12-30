@@ -1024,6 +1024,10 @@ unsafe fn os_protect(ptr: NonNull<u8>, size: usize, flags: ProtectFlags) {
     }
 }
 
+// SAFETY: the region is an OS mapping, not part of the struct; moving the
+// handle leaves it (and `base`) where it is. Not `Clone`.
+unsafe impl forge_alloc_core::MoveStable for MmapBacked {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

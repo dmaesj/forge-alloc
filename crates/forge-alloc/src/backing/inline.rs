@@ -71,6 +71,24 @@ pub const MAX_ALIGN: usize = 16;
 /// behavior without any extra marker field. If you need cross-thread
 /// allocation use a higher-layer wrapper that adds atomicity (e.g.
 /// `SharedBumpArena`).
+///
+/// Not [`MoveStable`](crate::MoveStable): the memory is inside the value, so
+/// nothing built on it can sit behind an owned [`StdCompat`](crate::StdCompat)
+/// (a `Vec` that owned the arena would dangle when moved). Borrow it instead:
+///
+/// ```compile_fail
+/// use forge_alloc::{BumpArena, InlineBacked, StdCompat};
+/// let a = StdCompat::new(BumpArena::new(InlineBacked::<256>::new()).unwrap());
+/// let v: allocator_api2::vec::Vec<u64, _> = allocator_api2::vec::Vec::new_in(a);
+/// ```
+///
+/// ```
+/// use forge_alloc::{BumpArena, InlineBacked, StdCompat};
+/// let arena = BumpArena::new(InlineBacked::<256>::new()).unwrap();
+/// let mut v = allocator_api2::vec::Vec::new_in(StdCompat::new(&arena));
+/// v.push(7u64);
+/// assert_eq!(v[0], 7);
+/// ```
 #[repr(C, align(16))]
 pub struct InlineBacked<const N: usize> {
     storage: UnsafeCell<MaybeUninit<[u8; N]>>,

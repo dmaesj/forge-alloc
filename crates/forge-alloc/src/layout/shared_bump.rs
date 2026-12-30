@@ -247,6 +247,12 @@ impl<B: FixedRange> FixedRange for SharedBumpArena<B> {
 unsafe impl<B: FixedRange + Send> Send for SharedBumpArena<B> {}
 unsafe impl<B: FixedRange + Send> Sync for SharedBumpArena<B> {}
 
+// SAFETY: as `BumpArena`: blocks come from `backing`. Not `Clone`.
+unsafe impl<B: FixedRange + forge_alloc_core::MoveStable> forge_alloc_core::MoveStable
+    for SharedBumpArena<B>
+{
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

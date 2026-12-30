@@ -433,6 +433,11 @@ impl<I: FixedRange> FixedRange for Statistics<I> {
     }
 }
 
+// SAFETY: every block comes from the inner allocator, stored by value; moving
+// the wrapper moves only that handle and the wrapper's own bookkeeping, so the
+// inner allocator's move-stability carries over. Not `Clone`.
+unsafe impl<I: forge_alloc_core::MoveStable> forge_alloc_core::MoveStable for Statistics<I> {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
