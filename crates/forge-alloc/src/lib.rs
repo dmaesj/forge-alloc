@@ -88,7 +88,7 @@ pub use layout::SharedBumpArena;
 
 #[cfg(target_has_atomic = "ptr")]
 #[doc(inline)]
-pub use layout::{SpanHeap, SpanHeapConfig, SpanHeapStats};
+pub use layout::{BulkFree, SpanHeap, SpanHeapConfig, SpanHeapStats};
 
 #[cfg(all(target_has_atomic = "ptr", feature = "std", any(unix, windows)))]
 #[doc(inline)]

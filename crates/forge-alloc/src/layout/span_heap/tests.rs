@@ -39,7 +39,7 @@ fn check_pages<P: PageSource>(h: &SpanHeap<P>, hp: &HeapPages) {
         assert_eq!(s.committed, c, "{s:?}");
     }
     assert_eq!(s.reserved, hp.reserved_bytes());
-    assert_eq!(s.segments, hp.live_reservations());
+    assert_eq!(s.segments + s.large_reservations, hp.live_reservations());
 }
 
 #[test]
@@ -429,7 +429,7 @@ fn alignment_of_every_class_and_align() {
 fn unserved_requests_fail_cleanly() {
     let hp = HeapPages::new();
     let h = SpanHeap::new(&hp);
-    for l in [lay((1 << 20) + 1, 1), lay(16, 2 * SPAN), lay(16, SEG)] {
+    for l in [lay(16, SEG), lay(3 << 20, 2 * SEG)] {
         assert_eq!(h.allocate(l), Err(AllocError));
         assert_eq!(SpanHeap::<&HeapPages>::class_size(l), None);
     }
@@ -537,9 +537,15 @@ fn fill(p: NonNull<u8>, n: usize, v: u8) {
     unsafe { core::ptr::write_bytes(p.as_ptr(), v, n) };
 }
 
+/// Every byte of the first `n` is `v`. Under Miri, past 4 KiB, a sample:
+/// every 251st byte and the last (a byte-wise sweep of MiBs is minutes).
 fn check(p: NonNull<u8>, n: usize, v: u8) {
     let s = unsafe { core::slice::from_raw_parts(p.as_ptr(), n) };
-    assert!(s.iter().all(|&b| b == v));
+    if cfg!(miri) && n > 4096 {
+        assert!(s.iter().step_by(251).all(|&b| b == v) && s[n - 1] == v);
+    } else {
+        assert!(s.iter().all(|&b| b == v));
+    }
 }
 
 #[test]
@@ -560,9 +566,11 @@ fn grow_and_shrink() {
     assert_ne!(g, p);
     check(g, 100, 0xA1);
     assert_eq!((h.stats().in_use, h.stats().requested), (512, 500));
-    // Growing past 1 MiB fails and leaves the block intact.
+    // A refused grow (here: the LARGE reservation) leaves the block intact.
     let before = h.stats();
+    hp.fail_reserve_after(Some(0));
     assert!(unsafe { h.grow(g, l500, lay(2 << 20, 8)) }.is_err());
+    hp.fail_reserve_after(None);
     assert_eq!(h.stats(), before);
     check(g, 100, 0xA1);
     // Shrink within the class: in place.
@@ -1360,7 +1368,8 @@ fn layout_mismatch_and_last_object_double_free_panic_cleanly() {
 
 /// Two heaps fed the same operation sequence place every block at the same
 /// (segment slot, offset) and make the same syscalls, through cached-run
-/// reuse, eviction, merged decommits and segment release.
+/// reuse, eviction, merged decommits, segment release, LARGE blocks (slot
+/// in the LARGE table), bulk-free scopes and `trim`.
 #[test]
 fn placement_is_deterministic_across_identical_runs() {
     use super::segment::{seg_of, SegmentHeader};
@@ -1380,10 +1389,20 @@ fn placement_is_deterministic_across_identical_runs() {
             x ^= x << 17;
             x
         };
-        let n = if cfg!(miri) { 150 } else { 3000 };
+        let n = if cfg!(miri) { 100 } else { 3000 };
         let mut live: Vec<(NonNull<u8>, NonZeroLayout)> = Vec::new();
         let mut trace = Vec::new();
+        let mut guard = None;
         for step in 0..n {
+            // Bulk-free scopes and trims at fixed steps.
+            match step % 250 {
+                100 => guard = Some(h.bulk_free()),
+                200 => guard = None,
+                _ => {}
+            }
+            if step % (n / 4) == n / 4 - 1 {
+                h.trim();
+            }
             let r = rnd();
             // Grow, then drain, then grow again.
             let free_bias = if (step / (n / 6)) % 2 == 0 { 3 } else { 7 };
@@ -1391,9 +1410,14 @@ fn placement_is_deterministic_across_identical_runs() {
                 let (p, l) = live.swap_remove((rnd() % live.len() as u64) as usize);
                 unsafe { h.deallocate(p, l) };
             } else {
-                let size = match r % 8 {
-                    0..=4 => 1 + (r >> 8) as usize % 1024,
-                    5 | 6 => 1 + (r >> 8) as usize % (16 << 10),
+                let size = match r % 16 {
+                    15 => {
+                        (1 << 20)
+                            + 1
+                            + (r >> 8) as usize % if cfg!(miri) { 8 << 10 } else { 2 << 20 }
+                    }
+                    0..=9 => 1 + (r >> 8) as usize % 1024,
+                    10..=13 => 1 + (r >> 8) as usize % (16 << 10),
                     _ => 1 + (r >> 8) as usize % (300 << 10),
                 };
                 let l = lay(size, 8);
@@ -1402,6 +1426,7 @@ fn placement_is_deterministic_across_identical_runs() {
                 live.push((p, l));
             }
         }
+        drop(guard);
         for (p, l) in live {
             unsafe { h.deallocate(p, l) };
         }
@@ -1411,7 +1436,13 @@ fn placement_is_deterministic_across_identical_runs() {
         (trace, s, c)
     }
 
-    for config in [SpanHeapConfig::default(), cfg(3, 0, 4), cfg(0, 0, 1)] {
+    // Under Miri, the two tight configurations only.
+    let configs: &[SpanHeapConfig] = if cfg!(miri) {
+        &[cfg(3, 0, 4), cfg(0, 0, 1)]
+    } else {
+        &[SpanHeapConfig::default(), cfg(3, 0, 4), cfg(0, 0, 1)]
+    };
+    for &config in configs {
         let a = run(config);
         let b = run(config);
         // The policy paths ran: eviction / decommit, and (with nothing
@@ -1476,25 +1507,36 @@ unsafe impl PageSource for Flaky<'_> {
 }
 
 /// Random alloc / free over many configurations (keep 0, 1, odd, default;
-/// commit-ahead; refused or panicking decommits and releases): after every
-/// operation the FIFO, the `queued` bitmaps, the cached runs, the segment
-/// table and the counters agree, `held <= keep` (when no pass was cut
-/// short), `committed` matches the source,
-/// and every live block keeps its contents (no decommit ever covers it).
+/// commit-ahead; refused or panicking decommits and releases), mixed with
+/// LARGE blocks (by size and by alignment), nested bulk-free guards and
+/// `trim` calls: after every operation the FIFO, the `queued` bitmaps, the
+/// cached runs, the segment table, the LARGE table and the counters agree,
+/// `held <= keep` (outside a guard, when no pass was cut short),
+/// `committed` matches the source, and every live block keeps its
+/// contents (no decommit ever covers it). At the end, with nothing live,
+/// a final `trim` leaves only header pages committed (when the source
+/// refused nothing).
 #[cfg(feature = "std")]
 #[test]
 fn policy_invariants_hold_under_random_ops() {
+    let (mut larges, mut trims, mut ends) = (0, 0, 0);
     let n = if cfg!(miri) { 60 } else { 3000 };
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     // Under Miri: fewer configurations and operations (each segment is a
     // 4 MiB `HeapPages` block).
     let keeps: &[usize] = if cfg!(miri) {
-        &[1, 3]
+        &[1]
     } else {
         &[0, 1, 2, 3, 5, 16, 64]
     };
     for &keep in keeps {
-        for (segs, ahead) in [(0, 1), (1, 4), (2, 16)] {
+        // Under Miri, one (keep-empty, commit-ahead) pair.
+        let pairs: &[(usize, usize)] = if cfg!(miri) {
+            &[(0, 1)]
+        } else {
+            &[(0, 1), (1, 4), (2, 16)]
+        };
+        for &(segs, ahead) in pairs {
             for explicit in [false, true] {
                 if cfg!(miri) && !explicit {
                     continue;
@@ -1525,46 +1567,117 @@ fn policy_invariants_hold_under_random_ops() {
                     // pass short; the budget is restored only by a later retire.
                     let strict = every == 0;
                     let mut live: Vec<(NonNull<u8>, NonZeroLayout, u8)> = Vec::new();
+                    let mut guards = Vec::new();
+
                     for step in 0..n {
                         let r = rnd();
                         let free_bias = if (step / (n / 8)) % 2 == 0 { 4 } else { 7 };
-                        let ok = if !live.is_empty() && r % 10 < free_bias {
-                            let (p, l, v) = live.swap_remove((rnd() % live.len() as u64) as usize);
-                            let len = l.size().get().min(64);
-                            check(p, len, v);
-                            catch(|| unsafe { h.deallocate(p, l) }).is_ok()
-                        } else {
-                            let size = match r % 8 {
-                                0..=4 => 1 + (r >> 8) as usize % 1024,
-                                5 | 6 => 1 + (r >> 8) as usize % (16 << 10),
-                                _ => 1 + (r >> 8) as usize % (1 << 20),
-                            };
-                            let align = 1 << ((r >> 40) % 8);
-                            let l = lay(size, align);
-                            let p = alloc(&h, l);
-                            assert_eq!(p.as_ptr() as usize % align, 0);
-                            let v = (r >> 32) as u8;
-                            fill(p, l.size().get().min(64), v);
-                            live.push((p, l, v));
-                            true
+                        // Under Miri, every path at fixed steps too, so the short run
+                        // covers each: LARGE, guard start, trim, guard end.
+                        let kind = match if cfg!(miri) { step % 20 } else { 0 } {
+                            5 => 0,
+                            9 => 2,
+                            14 => 4,
+                            17 => 3,
+                            _ => r % 32,
                         };
+                        let ok = match kind {
+                            0 | 1 => {
+                                // LARGE: by alignment (small size), or by size
+                                // (just over 1 MiB under Miri).
+                                let (size, align) = if r & 64 == 0 {
+                                    let a = if cfg!(miri) { 17 } else { 17 + (r >> 40) % 5 };
+                                    (1 + (r >> 8) as usize % (8 << 10), 1 << a)
+                                } else {
+                                    let extra = if cfg!(miri) { 8 << 10 } else { 2 << 20 };
+                                    (
+                                        (1 << 20) + 1 + (r >> 8) as usize % extra,
+                                        1 << ((r >> 40) % 8),
+                                    )
+                                };
+                                let l = lay(size, align);
+                                let p = alloc(&h, l);
+                                assert_eq!(p.as_ptr() as usize % align, 0);
+                                let v = (r >> 32) as u8;
+                                fill(p, size.min(64), v);
+                                live.push((p, l, v));
+                                larges += 1;
+                                true
+                            }
+                            2 if guards.len() < 3 => {
+                                guards.push(h.bulk_free());
+                                true
+                            }
+                            3 if !guards.is_empty() => {
+                                let g = guards.pop().unwrap();
+                                ends += 1;
+                                catch(move || drop(g)).is_ok()
+                            }
+                            4 => {
+                                trims += 1;
+                                catch(|| h.trim()).is_ok()
+                            }
+                            _ if !live.is_empty() && r % 10 < free_bias => {
+                                let (p, l, v) =
+                                    live.swap_remove((rnd() % live.len() as u64) as usize);
+                                let len = l.size().get().min(64);
+                                check(p, len, v);
+                                catch(|| unsafe { h.deallocate(p, l) }).is_ok()
+                            }
+                            _ => {
+                                let size = match r % 8 {
+                                    0..=4 => 1 + (r >> 8) as usize % 1024,
+                                    5 | 6 => 1 + (r >> 8) as usize % (16 << 10),
+                                    _ => 1 + (r >> 8) as usize % (1 << 20),
+                                };
+                                let align = 1 << ((r >> 40) % 8);
+                                let l = lay(size, align);
+                                let p = alloc(&h, l);
+                                assert_eq!(p.as_ptr() as usize % align, 0);
+                                let v = (r >> 32) as u8;
+                                fill(p, l.size().get().min(64), v);
+                                live.push((p, l, v));
+                                true
+                            }
+                        };
+                        assert_eq!(h.inner.bulk_depth(), guards.len());
                         h.inner.check_invariants(ok && strict);
-                        {
-                            check_pages(&h, &hp);
+                        check_pages(&h, &hp);
+                        // (Under Miri each block is checked when freed only.)
+                        for &(p, l, v) in live.iter().filter(|_| !cfg!(miri)) {
+                            check(p, l.size().get().min(64), v);
                         }
                     }
+
                     for (p, l, v) in live {
                         check(p, l.size().get().min(64), v);
                         let ok = catch(|| unsafe { h.deallocate(p, l) }).is_ok();
                         h.inner.check_invariants(ok && strict);
                     }
+                    for g in guards {
+                        let ok = catch(move || drop(g)).is_ok();
+                        h.inner.check_invariants(ok && strict);
+                    }
                     assert_eq!(h.stats().in_use, 0);
+                    let ok = catch(|| h.trim()).is_ok();
+                    h.inner.check_invariants(ok && strict);
+                    check_pages(&h, &hp);
+                    let s = h.stats();
+                    if strict {
+                        assert_eq!(s.committed, s.segments * HDR, "{s:?}");
+                        assert!(s.segments <= segs, "{s:?}");
+                        assert_eq!(s.large_reservations, 0, "{s:?}");
+                    }
                     // Drop reports a refused release with a debug assertion.
                     let _ = catch(move || drop(h));
+                    if strict {
+                        assert_eq!(hp.live_reservations(), 0);
+                    }
                 }
             }
         }
     }
+    assert!(larges > 0 && trims > 0 && ends > 0);
 }
 
 /// Every free entry point accepts every servable layout: at each class
@@ -1635,7 +1748,7 @@ fn every_free_entry_point_at_every_class_boundary_and_alignment() {
                 bad.push(up);
             }
             for bl in bad {
-                panics_with(|| unsafe { h.deallocate(a, bl) }, mismatch);
+                panics_with(|| unsafe { Deallocator::deallocate(&h, a, bl) }, mismatch);
                 panics_with(
                     || unsafe { SpanHeap::<&HeapPages>::deallocate_unowned(a, bl) },
                     mismatch,
@@ -1644,7 +1757,7 @@ fn every_free_entry_point_at_every_class_boundary_and_alignment() {
                 assert_eq!(h.stats(), full, "size {size} align {align} bad {bl:?}");
             }
             unsafe {
-                h.deallocate(a, l);
+                Deallocator::deallocate(&h, a, l);
                 SpanHeap::<&HeapPages>::deallocate_unowned(b, l);
                 std.deallocate(s, l.to_layout());
             }
@@ -1659,4 +1772,648 @@ fn every_free_entry_point_at_every_class_boundary_and_alignment() {
     }
     assert_eq!(h.stats().in_use, 0);
     h.inner.check_invariants(true);
+}
+
+// ----------------------------------------------------------------------
+// LARGE path (design §3.4)
+// ----------------------------------------------------------------------
+
+/// Offset of `p` from the start of its `SEG` window (where the header is).
+fn seg_off(p: NonNull<u8>) -> usize {
+    p.as_ptr() as usize & (SEG - 1)
+}
+
+/// A LARGE block is its own reservation: header page, then the object;
+/// committed whole in one call; counted in `in_use` 4096-rounded, in
+/// `committed` / `reserved` by its reservation; freeing it releases the
+/// reservation in one call.
+#[test]
+fn large_block_layout_and_counters() {
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::new(&hp);
+    let size = (2 << 20) + 5;
+    let l = lay(size, 8);
+    let cls = (2 << 20) + 4096;
+    let b = h.allocate(l).unwrap();
+    assert_eq!(b.len(), cls);
+    let p = b.cast::<u8>();
+    assert_eq!(seg_off(p), HDR);
+    let s = h.stats();
+    assert_eq!((s.in_use, s.requested), (cls, size));
+    assert_eq!((s.committed, s.reserved), (HDR + cls, HDR + cls));
+    assert_eq!((s.segments, s.large_reservations), (0, 1));
+    assert_eq!(s.commit_calls, 1);
+    assert_eq!((hp.calls().reserve, hp.calls().commit), (1, 1));
+    assert!(hp.is_committed(p, cls));
+    check_pages(&h, &hp);
+    h.inner.check_invariants(true);
+    fill(p, size, 0x3C);
+    unsafe {
+        assert_eq!(SpanHeap::<&HeapPages>::owner_id(p), h.id());
+        assert_eq!(h.usable_size(p, l), Some(cls));
+        SpanHeap::<&HeapPages>::deallocate_unowned(p, l);
+    }
+    let s = h.stats();
+    assert_eq!(
+        (s.in_use, s.requested, s.committed, s.reserved),
+        (0, 0, 0, 0)
+    );
+    assert_eq!((s.large_reservations, s.release_calls), (0, 1));
+    assert_eq!(hp.live_reservations(), 0);
+    h.inner.check_invariants(true);
+    // Implicit commit: no commit call, the reservation still counts.
+    let hp = HeapPages::new();
+    let h = SpanHeap::new(&hp);
+    let p = alloc(&h, l);
+    let s = h.stats();
+    assert_eq!((s.committed, s.commit_calls), (HDR + cls, 0));
+    unsafe { h.deallocate(p, l) };
+    assert_eq!(hp.calls().commit, 0);
+}
+
+/// Every power-of-two alignment from 1 to `SEG / 2`: the object is aligned
+/// and starts inside the first `SEG` window (so the free path finds the
+/// header), at `max(header, align)`. Alignment `SEG` and above is refused.
+#[test]
+fn large_start_bound_for_every_alignment() {
+    let hp = HeapPages::new();
+    let h = SpanHeap::new(&hp);
+    let mut align = 1;
+    while align <= SEG / 2 {
+        for size in [(1 << 20) + 1, 100] {
+            let l = lay(size, align);
+            if align <= SPAN && size <= 1 << 20 {
+                continue; // a size class
+            }
+            let p = alloc(&h, l);
+            assert_eq!(p.as_ptr() as usize % align, 0, "align {align}");
+            assert_eq!(seg_off(p), HDR.max(align), "align {align}");
+            assert!(seg_off(p) < SEG);
+            assert_eq!(h.stats().large_reservations, 1);
+            unsafe { h.deallocate(p, l) };
+        }
+        align <<= 1;
+    }
+    for l in [lay(100, SEG), lay(5 << 20, SEG)] {
+        assert_eq!(h.allocate(l), Err(AllocError));
+        assert_eq!(SpanHeap::<&HeapPages>::class_size(l), None);
+    }
+    assert_eq!(hp.live_reservations(), 0);
+}
+
+/// `class_size` of a LARGE layout is the size rounded up to 4096 (not the
+/// page size); the reservation is page-rounded and always covers it.
+#[test]
+fn large_class_size_is_4096_rounded_on_any_page_size() {
+    for page in [1024, 4096, 16 << 10, 64 << 10] {
+        let hp = HeapPages::with_page_size(page).explicit_commit();
+        let h = SpanHeap::new(&hp);
+        let l = lay((1 << 20) + 1, 16);
+        let cls = (1 << 20) + 4096;
+        assert_eq!(SpanHeap::<&HeapPages>::class_size(l), Some(cls));
+        let b = h.allocate(l).unwrap();
+        assert_eq!(b.len(), cls);
+        let p = b.cast::<u8>();
+        assert!(hp.is_committed(
+            NonNull::new(p.as_ptr().wrapping_sub(seg_off(p) % page)).unwrap(),
+            (seg_off(p) % page + cls).next_multiple_of(page)
+        ));
+        let s = h.stats();
+        assert_eq!(s.in_use, cls, "page {page}");
+        assert_eq!(s.committed, hp.committed_bytes().unwrap(), "page {page}");
+        assert!(s.committed >= seg_off(p) + cls);
+        fill(p, cls, 1);
+        unsafe { h.deallocate(p, l) };
+        assert_eq!(h.stats().committed, 0);
+    }
+}
+
+/// Every `PageSource` failure on the LARGE path is an `AllocError` with
+/// the heap unchanged; a refused commit releases the fresh reservation.
+#[test]
+fn large_allocation_failures_leave_heap_unchanged() {
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::new(&hp);
+    let l = lay(3 << 20, 64);
+    hp.fail_reserve_after(Some(0));
+    assert_eq!(h.allocate(l), Err(AllocError));
+    hp.fail_reserve_after(None);
+    assert_eq!(h.stats(), SpanHeapStats::default());
+    hp.fail_commit_after(Some(0));
+    assert_eq!(h.allocate(l), Err(AllocError));
+    hp.fail_commit_after(None);
+    assert_eq!(h.stats(), SpanHeapStats::default());
+    assert_eq!(hp.live_reservations(), 0);
+    let p = alloc(&h, l);
+    unsafe { h.deallocate(p, l) };
+    assert_eq!(hp.live_reservations(), 0);
+}
+
+/// A refused release of a freed LARGE block (safety clause 7: the
+/// reservation is unchanged): the block is freed, the reservation stays
+/// counted and flagged, a second free panics, `trim` releases it, and if
+/// `trim` is refused too, dropping the heap releases it.
+#[cfg(feature = "std")]
+#[test]
+fn large_release_refused_then_trim_and_drop() {
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::new(&hp);
+    let l = lay(2 << 20, 8);
+    let p = alloc(&h, l);
+    let q = alloc(&h, l);
+    hp.fail_release_after(Some(0));
+    let r = catch(|| unsafe { h.deallocate(p, l) });
+    assert_eq!(r.is_err(), cfg!(debug_assertions));
+    let s = h.stats();
+    assert_eq!((s.in_use, s.os_failures), (2 << 20, 1));
+    assert_eq!(
+        (s.large_reservations, s.reserved),
+        (2, 2 * (HDR + (2 << 20)))
+    );
+    check_pages(&h, &hp);
+    h.inner.check_invariants(true);
+    // A second free of the same block: caught, nothing changes.
+    let before = h.stats();
+    let e = catch(|| unsafe { h.deallocate(p, l) }).unwrap_err();
+    let msg = e.downcast_ref::<&str>().copied().unwrap_or_default();
+    assert!(msg.contains("double free"), "{msg}");
+    assert_eq!(h.stats(), before);
+    // `trim` retries: refused again, then accepted.
+    let r = catch(|| h.trim());
+    assert_eq!(r.is_err(), cfg!(debug_assertions));
+    assert_eq!(h.stats().large_reservations, 2);
+    assert_eq!(h.stats().os_failures, 2);
+    hp.fail_release_after(None);
+    h.trim();
+    let s = h.stats();
+    assert_eq!((s.large_reservations, s.reserved), (1, HDR + (2 << 20)));
+    check_pages(&h, &hp);
+    h.inner.check_invariants(true);
+    // Refused once more, then the heap drops: released there.
+    hp.fail_release_after(Some(0));
+    let _ = catch(|| unsafe { h.deallocate(q, l) });
+    assert_eq!(hp.live_reservations(), 1);
+    hp.fail_release_after(None);
+    drop(h);
+    assert_eq!(hp.live_reservations(), 0);
+}
+
+#[cfg(feature = "std")]
+fn panic_msg(e: std::boxed::Box<dyn core::any::Any + Send>) -> String {
+    e.downcast_ref::<String>()
+        .cloned()
+        .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+/// Mismatched layouts on LARGE blocks, and LARGE layouts on size-class
+/// blocks, panic in every build before any counter changes (design §4.4);
+/// the block can still be freed correctly afterwards.
+#[cfg(feature = "std")]
+#[test]
+fn large_layout_mismatch_panics_before_any_change() {
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::new(&hp);
+    let big = lay((2 << 20) + 100, 8);
+    let aligned = lay(100, 4 * SPAN);
+    let small = lay(100, 8);
+    let pb = alloc(&h, big);
+    let pa = alloc(&h, aligned);
+    let ps = alloc(&h, small);
+    let _keep = alloc(&h, small);
+    let before = h.stats();
+    let calls = hp.calls();
+    let cases = [
+        (pb, small),                          // a size class for a LARGE block
+        (pb, lay(1 << 20, 8)),                // the 1 MiB class for a LARGE block
+        (pb, lay((2 << 20) + 5000, 8)),       // another 4096-rounded size
+        (pb, lay((2 << 20) + 100, 2 * SPAN)), // another offset
+        (pb, lay((2 << 20) + 100, SEG)),      // no block can have it
+        (pa, lay(100, 2 * SPAN)),             // another offset
+        (pa, lay(100, 64)),                   // a size class for a LARGE block
+        (ps, big),                            // LARGE for a size-class block
+        (ps, aligned),                        // LARGE (alignment) for a size-class block
+        (ps, lay(100, SEG)),                  // no block can have it
+    ];
+    for (p, bad) in cases {
+        let msg = panic_msg(catch(|| unsafe { h.deallocate(p, bad) }).unwrap_err());
+        assert!(
+            msg.contains("does not match the allocation's size class"),
+            "{bad:?}: {msg}"
+        );
+        assert_eq!(h.stats(), before, "{bad:?}");
+        assert_eq!(hp.calls(), calls, "{bad:?}");
+    }
+    // The right layouts free them.
+    unsafe {
+        h.deallocate(pb, big);
+        h.deallocate(pa, aligned);
+        h.deallocate(ps, small);
+        h.deallocate(_keep, small);
+    }
+    assert_eq!(h.stats().in_use, 0);
+    h.inner.check_invariants(true);
+}
+
+/// `grow` / `shrink` across the LARGE boundary keep the contents; a LARGE
+/// resize that needs the same reservation length stays in place (only
+/// the counters change), anything else moves (shrinking too, so the
+/// spare pages go back).
+#[test]
+fn large_grow_and_shrink() {
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::new(&hp);
+    let l1 = lay(1000, 8);
+    let p = alloc(&h, l1);
+    fill(p, 1000, 0x77);
+    // Small -> LARGE: moves.
+    let l2 = lay((2 << 20) + 1, 8);
+    let g = unsafe { h.grow(p, l1, l2) }.unwrap();
+    assert_eq!(g.len(), (2 << 20) + 4096);
+    let g = g.cast::<u8>();
+    check(g, 1000, 0x77);
+    fill(g, (2 << 20) + 1, 0x78);
+    assert_eq!(h.stats().large_reservations, 1);
+    // Same 4096-rounded size: in place, no call.
+    let calls = hp.calls();
+    let l3 = lay((2 << 20) + 4096, 8);
+    let g3 = unsafe { h.grow(g, l2, l3) }.unwrap();
+    assert_eq!(g3.cast::<u8>(), g);
+    assert_eq!(hp.calls(), calls);
+    assert_eq!(
+        (h.stats().in_use, h.stats().requested),
+        ((2 << 20) + 4096, (2 << 20) + 4096)
+    );
+    // Shrink within the same reservation length: in place.
+    let l3b = lay((2 << 20) + 1, 8);
+    let g3b = unsafe { h.shrink(g, l3, l3b) }.unwrap();
+    assert_eq!(g3b.cast::<u8>(), g);
+    assert_eq!(h.stats().requested, (2 << 20) + 1);
+    // Bigger: moves (one reserve + commit, one release).
+    let l4 = lay(3 << 20, 8);
+    let g4 = unsafe { h.grow(g, l3b, l4) }.unwrap().cast::<u8>();
+    assert_ne!(g4, g);
+    check(g4, (2 << 20) + 1, 0x78);
+    assert_eq!(h.stats().large_reservations, 1);
+    // (The size-class segment keeps its header and 16 committed spans.)
+    let seg = HDR + 16 * SPAN;
+    assert_eq!(h.stats().committed, seg + HDR + (3 << 20));
+    // Smaller LARGE: moves too, and the committed bytes shrink.
+    let l5 = lay((1 << 20) + 10, 8);
+    let g5 = unsafe { h.shrink(g4, l4, l5) }.unwrap().cast::<u8>();
+    assert_ne!(g5, g4);
+    check(g5, (1 << 20) + 10, 0x78);
+    assert_eq!(h.stats().committed, seg + HDR + (1 << 20) + 4096);
+    // LARGE -> small: moves into a size class.
+    let l6 = lay(500, 8);
+    let g6 = unsafe { h.shrink(g5, l5, l6) }.unwrap().cast::<u8>();
+    check(g6, 500, 0x78);
+    assert_eq!(h.stats().large_reservations, 0);
+    assert_eq!((h.stats().in_use, h.stats().requested), (512, 500));
+    unsafe { h.deallocate(g6, l6) };
+    check_pages(&h, &hp);
+    h.inner.check_invariants(true);
+}
+
+// ----------------------------------------------------------------------
+// Bulk free (design §4.3)
+// ----------------------------------------------------------------------
+
+/// Inside a guard, freeing makes no decommit or release call; when the
+/// guard ends, the budget is applied once with one call per segment. At
+/// keep 0 that returns everything: three segments, three calls (the
+/// cached run's call covers its whole segment), two releases. Without a
+/// guard, keep 0 costs one call per span.
+#[test]
+fn bulk_free_defers_to_one_call_per_segment() {
+    let l = lay(K64, 1);
+    for guarded in [true, false] {
+        let hp = HeapPages::new().explicit_commit();
+        let h = SpanHeap::with_config(&hp, cfg(0, 1, 1));
+        // Three segments (two under Miri).
+        let nseg = if cfg!(miri) { 2 } else { 3 };
+        let ps: Vec<_> = (0..nseg * 63).map(|_| alloc(&h, l)).collect();
+        let base = h.stats();
+        let guard = guarded.then(|| h.bulk_free());
+        for (k, p) in ps.into_iter().enumerate() {
+            unsafe { h.deallocate(p, l) };
+            if !cfg!(miri) || k % 16 == 0 {
+                h.inner.check_invariants(true);
+            }
+        }
+        if guarded {
+            let s = h.stats();
+            assert_eq!(s.decommit_calls, base.decommit_calls);
+            assert_eq!(s.release_calls, base.release_calls);
+            assert_eq!(s.committed, base.committed);
+            assert_eq!(h.inner.bulk_depth(), 1);
+        }
+        drop(guard);
+        let s = h.stats();
+        assert_eq!(h.inner.bulk_depth(), 0);
+        assert_eq!(
+            s.decommit_calls,
+            if guarded { nseg } else { nseg * 63 },
+            "guarded {guarded}"
+        );
+        assert_eq!(
+            (s.segments, s.release_calls, s.committed),
+            (1, nseg - 1, HDR)
+        );
+        check_pages(&h, &hp);
+        h.inner.check_invariants(true);
+    }
+}
+
+/// With the default budget (64, target 32) the end-of-guard pass keeps 32
+/// spans committed: cached run plus its segment in one call, the next
+/// segment in one call (then released), half of the third in one call.
+#[test]
+fn bulk_free_default_budget_keeps_half() {
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::with_config(&hp, cfg(64, 1, 1));
+    let l = lay(K64, 1);
+    let ps: Vec<_> = (0..3 * 63).map(|_| alloc(&h, l)).collect();
+    let guard = h.bulk_free();
+    for p in &ps {
+        unsafe { h.deallocate(*p, l) };
+    }
+    assert_eq!(h.stats().decommit_calls, 0);
+    drop(guard);
+    let s = h.stats();
+    assert_eq!((s.decommit_calls, s.release_calls), (3, 1));
+    assert_eq!(s.committed, 2 * HDR + 32 * SPAN);
+    // The youngest retired spans stay: the top of the third segment.
+    assert!(hp.is_committed(ps[3 * 63 - 1], SPAN));
+    assert!(!hp.is_committed(ps[2 * 63], SPAN));
+    check_pages(&h, &hp);
+    h.inner.check_invariants(true);
+    // And `trim` right after the guard returns the rest.
+    h.trim();
+    let s = h.stats();
+    assert_eq!((s.committed, s.segments), (HDR, 1));
+    check_pages(&h, &hp);
+    h.inner.check_invariants(true);
+}
+
+/// Guards nest: only the outermost one's end runs the pass. A guard during
+/// which nothing was retired past the budget costs nothing.
+#[test]
+fn bulk_free_nests_and_is_free_when_idle() {
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::with_config(&hp, cfg(0, 1, 1));
+    let l = lay(K64, 1);
+    let ps: Vec<_> = (0..10).map(|_| alloc(&h, l)).collect();
+    let (stats, calls) = (h.stats(), hp.calls());
+    drop(h.bulk_free());
+    assert_eq!((h.stats(), hp.calls()), (stats, calls));
+    let outer = h.bulk_free();
+    let inner = outer.heap().bulk_free();
+    assert_eq!(h.inner.bulk_depth(), 2);
+    for p in &ps[..5] {
+        unsafe { h.deallocate(*p, l) };
+    }
+    drop(inner);
+    assert_eq!(h.stats().decommit_calls, 0);
+    for p in &ps[5..] {
+        unsafe { h.deallocate(*p, l) };
+    }
+    drop(outer);
+    let s = h.stats();
+    assert_eq!(s.decommit_calls, 1);
+    assert_eq!(s.committed, HDR);
+    h.inner.check_invariants(true);
+}
+
+/// A LARGE block freed inside a guard is released at once.
+#[test]
+fn bulk_free_releases_large_blocks_at_once() {
+    let hp = HeapPages::new();
+    let h = SpanHeap::new(&hp);
+    let l = lay(2 << 20, 8);
+    let p = alloc(&h, l);
+    let g = h.bulk_free();
+    unsafe { h.deallocate(p, l) };
+    assert_eq!(h.stats().large_reservations, 0);
+    assert_eq!(hp.live_reservations(), 0);
+    drop(g);
+}
+
+/// The guard's pass also runs when it drops during unwinding.
+#[cfg(feature = "std")]
+#[test]
+fn bulk_free_pass_runs_during_unwinding() {
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::with_config(&hp, cfg(0, 1, 1));
+    let l = lay(K64, 1);
+    let ps: Vec<_> = (0..63).map(|_| alloc(&h, l)).collect();
+    let r = catch(|| {
+        let _g = h.bulk_free();
+        for p in &ps {
+            unsafe { h.deallocate(*p, l) };
+        }
+        panic!("teardown failed");
+    });
+    assert!(r.is_err());
+    assert_eq!(h.inner.bulk_depth(), 0);
+    let s = h.stats();
+    assert_eq!((s.decommit_calls, s.committed), (1, HDR));
+    h.inner.check_invariants(true);
+}
+
+// ----------------------------------------------------------------------
+// trim (design §4.3)
+// ----------------------------------------------------------------------
+
+/// `trim` returns every cached run, every retired span and every span
+/// committed ahead, merged by address: a live run's prefetched neighbours
+/// and an adjacent cached run go in one call. Only the live run and the
+/// header stay committed.
+#[test]
+fn trim_returns_cached_queued_and_prefetched_spans() {
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::new(&hp); // keep 64, commit-ahead 16
+    let a = alloc(&h, lay(16, 1)); // span 1; spans 2..=16 prefetched
+    let b = alloc(&h, lay(64, 1)); // span 2 (prefetched, no commit)
+    unsafe { h.deallocate(b, lay(64, 1)) }; // cached
+    assert_eq!(h.stats().committed, HDR + 16 * SPAN);
+    assert_eq!(h.stats().decommit_calls, 0);
+    h.trim();
+    let s = h.stats();
+    assert_eq!(s.decommit_calls, 1);
+    assert_eq!(s.committed, HDR + SPAN);
+    assert_eq!(h.inner.cached_spans(), 0);
+    check_pages(&h, &hp);
+    h.inner.check_invariants(true);
+    // Idempotent.
+    let (stats, calls) = (h.stats(), hp.calls());
+    h.trim();
+    assert_eq!((h.stats(), hp.calls()), (stats, calls));
+    unsafe { h.deallocate(a, lay(16, 1)) };
+    h.trim();
+    let s = h.stats();
+    assert_eq!((s.committed, s.segments), (HDR, 1));
+    check_pages(&h, &hp);
+}
+
+/// `trim` inside a guard returns what the guard has let accumulate so far;
+/// frees after it stay deferred until the guard ends, which applies the
+/// budget; `trim` right after the guard returns the rest.
+#[test]
+fn trim_inside_and_right_after_a_guard() {
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::with_config(&hp, cfg(64, 1, 1));
+    let l = lay(K64, 1);
+    let ps: Vec<_> = (0..2 * 63).map(|_| alloc(&h, l)).collect();
+    let g = h.bulk_free();
+    // Free segment 1.
+    for p in &ps[..63] {
+        unsafe { h.deallocate(*p, l) };
+    }
+    assert_eq!(h.stats().decommit_calls, 0);
+    h.trim();
+    let s = h.stats();
+    // Segment 1 decommitted in one call and kept (keep_empty_segments 1);
+    // segment 2 untouched.
+    assert_eq!((s.decommit_calls, s.release_calls), (1, 0));
+    assert_eq!(s.committed, 2 * HDR + 63 * SPAN);
+    assert_eq!(h.inner.bulk_depth(), 1);
+    h.inner.check_invariants(true);
+    // Half of segment 2, still inside the guard: deferred.
+    for p in &ps[63..95] {
+        unsafe { h.deallocate(*p, l) };
+    }
+    assert_eq!(h.stats().decommit_calls, 1);
+    drop(g);
+    // 32 held, within the budget of 64: the pass makes no call.
+    assert_eq!(h.stats().decommit_calls, 1);
+    assert_eq!(h.stats().committed, 2 * HDR + 63 * SPAN);
+    h.trim();
+    let s = h.stats();
+    assert_eq!((s.decommit_calls, s.committed), (2, 2 * HDR + 31 * SPAN));
+    check_pages(&h, &hp);
+    for p in &ps[95..] {
+        unsafe { h.deallocate(*p, l) };
+    }
+    h.trim();
+    let s = h.stats();
+    // Both segments empty: one is kept, the other released.
+    assert_eq!((s.segments, s.committed, s.release_calls), (1, HDR, 1));
+    check_pages(&h, &hp);
+    h.inner.check_invariants(true);
+}
+
+/// `trim` finishes the whole pass even when the source refuses a decommit
+/// or a release on the way (counted; in debug builds one panic after the
+/// pass), and retries a segment release refused earlier.
+#[cfg(feature = "std")]
+#[test]
+fn trim_completes_despite_refusals() {
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::with_config(&hp, cfg(64, 0, 1));
+    let l = lay(K64, 1);
+    let ps: Vec<_> = (0..3 * 63).map(|_| alloc(&h, l)).collect();
+    for p in ps {
+        unsafe { h.deallocate(p, l) };
+    }
+    // No refusal: keep_empty_segments 0 releases every segment.
+    h.trim();
+    let s = h.stats();
+    assert_eq!((s.segments, s.committed, s.release_calls), (0, 0, 3));
+    // A refused release: the segment stays; the next `trim` releases it.
+    let ps: Vec<_> = (0..2 * 63).map(|_| alloc(&h, l)).collect();
+    let g = h.bulk_free();
+    for p in ps {
+        unsafe { h.deallocate(p, l) };
+    }
+    hp.fail_release_after(Some(0));
+    hp.fail_decommit_after(Some(1));
+    let r = catch(|| h.trim());
+    assert_eq!(r.is_err(), cfg!(debug_assertions));
+    let s = h.stats();
+    // One segment decommitted (release refused), the other's decommit
+    // refused: both stay, counted.
+    assert_eq!(s.segments, 2);
+    assert_eq!(s.os_failures, 2);
+    check_pages(&h, &hp);
+    h.inner.check_invariants(true);
+    hp.fail_release_after(None);
+    hp.fail_decommit_after(None);
+    h.trim();
+    let s = h.stats();
+    assert_eq!((s.segments, s.committed, s.reserved), (0, 0, 0));
+    drop(g);
+    assert_eq!(hp.live_reservations(), 0);
+}
+
+/// Determ's case (design §4.3): 17 heaps (2 under Miri) over one explicit-commit
+/// `HeapPages`, each filled with mixed sizes (16 B .. 1 MiB and LARGE),
+/// all freed (half of the heaps inside a bulk-free guard, one of them
+/// trimmed while its guard is still active), then trimmed. Afterwards each
+/// heap commits at most one header page per remaining segment, keeps at
+/// most `keep_empty_segments` segments, and `HeapPages`' own commit and
+/// reservation counts equal the sum over the heaps.
+#[test]
+fn seventeen_heaps_trim_to_headers() {
+    let hp = HeapPages::new().explicit_commit();
+    // Under Miri, two heaps (each case below still runs).
+    let n_heaps = if cfg!(miri) { 2 } else { 17 };
+    let heaps: Vec<_> = (0..n_heaps).map(|_| SpanHeap::new(&hp)).collect();
+    let per_heap = if cfg!(miri) { 24 } else { 1500 };
+    let mut x = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    for (i, h) in heaps.iter().enumerate() {
+        let mut live = Vec::new();
+        for _ in 0..per_heap {
+            let r = rnd();
+            let size = match r % 16 {
+                0..=9 => 16 + (r >> 8) as usize % 1009,
+                10..=13 => 1 + (r >> 8) as usize % (64 << 10),
+                14 => 1 + (r >> 8) as usize % (1 << 20),
+                _ if cfg!(miri) => (1 << 20) + 1 + (r >> 8) as usize % (8 << 10),
+                _ => (1 << 20) + 1 + (r >> 8) as usize % (2 << 20),
+            };
+            let l = lay(size, 8);
+            live.push((alloc(h, l), l));
+        }
+        // Scattered free order.
+        for k in (1..live.len()).rev() {
+            live.swap(k, (rnd() % (k as u64 + 1)) as usize);
+        }
+        let guard = (i % 2 == 0).then(|| h.bulk_free());
+        if i == if cfg!(miri) { 0 } else { 4 } {
+            // Trim with the guard still active, half freed.
+            let rest = live.split_off(live.len() / 2);
+            for (p, l) in rest {
+                unsafe { h.deallocate(p, l) };
+            }
+            h.trim();
+            h.inner.check_invariants(true);
+        }
+        for (p, l) in live {
+            unsafe { h.deallocate(p, l) };
+        }
+        drop(guard);
+        h.trim();
+        h.inner.check_invariants(true);
+    }
+    let (mut committed, mut reserved) = (0, 0);
+    for h in &heaps {
+        let s = h.stats();
+        assert_eq!((s.in_use, s.requested, s.large_reservations), (0, 0, 0));
+        assert!(s.segments <= h.config().keep_empty_segments, "{s:?}");
+        assert!(s.committed <= s.segments * HDR, "{s:?}");
+        assert_eq!(s.committed, s.segments * HDR, "{s:?}");
+        committed += s.committed;
+        reserved += s.reserved;
+    }
+    assert_eq!(hp.committed_bytes(), Some(committed));
+    assert_eq!(hp.reserved_bytes(), reserved);
+    drop(heaps);
+    assert_eq!(hp.live_reservations(), 0);
 }

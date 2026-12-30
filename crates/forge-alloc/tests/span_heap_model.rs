@@ -1,13 +1,17 @@
 //! `SpanHeap` against a model, over `HeapPages` (explicit and implicit
 //! commit, random policy budgets): random alloc / free / grow / shrink
-//! sequences with mixed sizes and alignments and frees in random order.
+//! sequences with mixed sizes and alignments (LARGE blocks by size and by
+//! alignment included) and frees in random order, mixed with nested
+//! bulk-free guards and `trim` calls.
 //!
 //! After every step: live blocks never overlap (class-rounded extents),
 //! alignment holds, every block keeps its fill pattern, `in_use` and
-//! `requested` equal the model (an independent class table), `reserved`
-//! and the segment count equal `HeapPages`' live reservations, and in
-//! explicit-commit mode `committed` equals `HeapPages::committed_bytes()`
-//! and every live block lies in committed pages.
+//! `requested` equal the model (an independent class table and LARGE
+//! rounding), `reserved` and the segment plus LARGE reservation count
+//! equal `HeapPages`' live reservations, and in explicit-commit mode
+//! `committed` equals `HeapPages::committed_bytes()` and every live block
+//! lies in committed pages. After a `trim` with nothing live, only header
+//! pages of at most `keep_empty_segments` segments stay committed.
 //!
 //! Runs under Miri with fewer, shorter cases.
 
@@ -17,12 +21,16 @@ use std::collections::BTreeMap;
 use std::ptr::NonNull;
 
 use forge_alloc::{
-    Allocator, Deallocator, HeapPages, NonZeroLayout, SpanHeap, SpanHeapConfig, SpanHeapStats,
+    Allocator, BulkFree, Deallocator, HeapPages, NonZeroLayout, SpanHeap, SpanHeapConfig,
+    SpanHeapStats,
 };
 use proptest::prelude::*;
 
 const SPAN: usize = 64 << 10;
+const SEG: usize = 4 << 20;
 const MAX_SMALL: usize = 1 << 20;
+/// `HeapPages`' page size, and the size the 2144-byte header rounds to.
+const PAGE: usize = 4096;
 
 /// The design's class table, built independently of the implementation.
 fn ref_classes() -> Vec<usize> {
@@ -39,31 +47,47 @@ fn ref_classes() -> Vec<usize> {
     v
 }
 
-/// Smallest class that fits `size` and whose objects (at multiples of the
-/// class from a 64 KiB-aligned run) are `align`-aligned.
+/// What a block of `size` / `align` counts in `in_use`: the smallest class
+/// that fits `size` and whose objects (at multiples of the class from a
+/// 64 KiB-aligned run) are `align`-aligned; past the classes (LARGE), the
+/// size rounded up to 4096; `None` for an alignment of 4 MiB or more.
 fn ref_class(classes: &[usize], size: usize, align: usize) -> Option<usize> {
-    if align > SPAN {
+    if align >= SEG {
         return None;
     }
-    classes
-        .iter()
-        .copied()
-        .find(|&c| c >= size && (c & c.wrapping_neg()).min(SPAN) >= align)
+    if align <= SPAN {
+        if let Some(c) = classes
+            .iter()
+            .copied()
+            .find(|&c| c >= size && (c & c.wrapping_neg()).min(SPAN) >= align)
+        {
+            return Some(c);
+        }
+    }
+    Some(size.next_multiple_of(4096))
 }
 
 #[derive(Clone, Debug)]
 enum Op {
-    Alloc { size: usize, align_log2: u32 },
+    Alloc {
+        size: usize,
+        align_log2: u32,
+    },
     Free(usize),
     Grow(usize, usize),
     Shrink(usize, usize),
+    /// Start a bulk-free guard (at most three nested).
+    BulkBegin,
+    /// End the innermost guard.
+    BulkEnd,
+    Trim,
 }
 
 fn max_size() -> usize {
     if cfg!(miri) {
         20 << 10
     } else {
-        MAX_SMALL + 4096
+        3 * MAX_SMALL
     }
 }
 
@@ -73,17 +97,23 @@ fn size_strategy() -> impl Strategy<Value = usize> {
         6 => 1usize..=128,
         6 => 1usize..=1024,
         3 => 1usize..=16 << 10,
+        1 => 1usize..=big.min(MAX_SMALL + 4096),
         1 => 1usize..=big,
     ]
 }
 
 fn op_strategy() -> impl Strategy<Value = Op> {
+    // Under Miri, LARGE by alignment stays at 128 KiB (small reservations).
+    let top = if cfg!(miri) { 17 } else { 22 };
     prop_oneof![
-        5 => (size_strategy(), prop_oneof![4 => 0u32..=4, 1 => 0u32..=17])
+        5 => (size_strategy(), prop_oneof![8 => 0u32..=4, 2 => 0u32..=17, 1 => 17u32..=top])
             .prop_map(|(size, align_log2)| Op::Alloc { size, align_log2 }),
         4 => any::<usize>().prop_map(Op::Free),
         1 => (any::<usize>(), size_strategy()).prop_map(|(i, s)| Op::Grow(i, s)),
         1 => (any::<usize>(), size_strategy()).prop_map(|(i, s)| Op::Shrink(i, s)),
+        1 => Just(Op::BulkBegin),
+        1 => Just(Op::BulkEnd),
+        1 => Just(Op::Trim),
     ]
 }
 
@@ -187,6 +217,7 @@ fn run(explicit: bool, cfg: SpanHeapConfig, ops: Vec<Op>) -> SpanHeapStats {
         HeapPages::new()
     };
     let h = SpanHeap::with_config(&hp, cfg);
+    let mut guards: Vec<BulkFree<&HeapPages>> = Vec::new();
     let mut m = Model {
         classes: ref_classes(),
         blocks: Vec::new(),
@@ -258,6 +289,8 @@ fn run(explicit: bool, cfg: SpanHeapConfig, ops: Vec<Op>) -> SpanHeapStats {
                         assert_eq!(p.len(), class);
                         if class == b.class {
                             assert_eq!(p.cast::<u8>(), b.ptr, "same class must stay in place");
+                        } else {
+                            assert_ne!(p.cast::<u8>(), b.ptr, "a new class must move");
                         }
                         let nb = Block {
                             ptr: p.cast(),
@@ -278,13 +311,30 @@ fn run(explicit: bool, cfg: SpanHeapConfig, ops: Vec<Op>) -> SpanHeapStats {
                     }
                 }
             }
+            Op::BulkBegin => {
+                if guards.len() < 3 {
+                    guards.push(h.bulk_free());
+                }
+            }
+            Op::BulkEnd => {
+                guards.pop();
+            }
+            Op::Trim => {
+                h.trim();
+                let s = h.stats();
+                if m.blocks.is_empty() {
+                    assert_eq!(s.committed, s.segments * PAGE, "{s:?}");
+                    assert!(s.segments <= cfg.keep_empty_segments, "{s:?}");
+                    assert_eq!(s.large_reservations, 0);
+                }
+            }
         }
         // Per-step invariants.
         let s = h.stats();
         assert_eq!(s.in_use, m.in_use);
         assert_eq!(s.requested, m.requested);
         assert_eq!(s.reserved, hp.reserved_bytes());
-        assert_eq!(s.segments, hp.live_reservations());
+        assert_eq!(s.segments + s.large_reservations, hp.live_reservations());
         assert_eq!(s.os_failures, 0);
         assert!(s.committed <= s.reserved);
         if let Some(c) = hp.committed_bytes() {
@@ -306,11 +356,18 @@ fn run(explicit: bool, cfg: SpanHeapConfig, ops: Vec<Op>) -> SpanHeapStats {
         check_full(&b, b.layout.size().get());
         unsafe { h.deallocate(b.ptr, b.layout) };
     }
+    drop(guards);
     let s = h.stats();
     assert_eq!((s.in_use, s.requested), (0, 0));
     if let Some(c) = hp.committed_bytes() {
         assert_eq!(s.committed, c);
     }
+    // Everything back but the kept segments' header pages.
+    h.trim();
+    let t = h.stats();
+    assert_eq!(t.committed, t.segments * PAGE, "{t:?}");
+    assert!(t.segments <= cfg.keep_empty_segments, "{t:?}");
+    assert_eq!(t.reserved, t.segments * SEG);
     drop(h);
     assert_eq!(hp.live_reservations(), 0);
     s
@@ -319,7 +376,7 @@ fn run(explicit: bool, cfg: SpanHeapConfig, ops: Vec<Op>) -> SpanHeapStats {
 fn config() -> ProptestConfig {
     if cfg!(miri) {
         ProptestConfig {
-            cases: 4,
+            cases: 2,
             failure_persistence: None,
             ..ProptestConfig::default()
         }
@@ -355,7 +412,7 @@ proptest! {
 /// times with tight budgets, so retire / decommit / release all happen.
 #[test]
 fn churn_with_tight_budgets() {
-    let n = if cfg!(miri) { 60 } else { 3000 };
+    let n = if cfg!(miri) { 25 } else { 3000 };
     let mut ops = Vec::new();
     let mut x = 0x1234_5678_9ABC_DEF1u64;
     let mut rnd = || {
@@ -387,7 +444,11 @@ fn churn_with_tight_budgets() {
         }
         let _ = round;
     }
+    // Under Miri, explicit commit only.
     for explicit in [true, false] {
+        if cfg!(miri) && !explicit {
+            continue;
+        }
         let s = run(
             explicit,
             SpanHeapConfig {

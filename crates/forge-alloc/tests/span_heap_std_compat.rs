@@ -1,4 +1,5 @@
-//! `SpanHeap` through `StdCompat` as an `allocator_api2` allocator: `Vec`
+//! `SpanHeap` as an `allocator_api2` allocator, through `StdCompat` and
+//! directly: `Vec`
 //! growth across classes, `Box` (whose pointer Miri retags, so the free
 //! path must not rely on the caller's provenance reaching the segment
 //! header), moves of the owning collection, and clones of the handle.
@@ -6,6 +7,9 @@
 
 #![cfg(target_has_atomic = "ptr")]
 
+use std::alloc::Layout;
+
+use allocator_api2::alloc::Allocator as Api2;
 use allocator_api2::boxed::Box as ABox;
 use allocator_api2::vec::Vec as AVec;
 use forge_alloc::{HeapPages, SpanHeap, StdCompat};
@@ -41,15 +45,84 @@ fn vec_grows_across_classes() {
 }
 
 #[test]
-fn oversized_reserve_fails_without_abort() {
-    let h = heap();
-    let mut v: AVec<u8, StdCompat<Heap>> = AVec::new_in(StdCompat::new(h.clone()));
+fn refused_large_reserve_fails_without_abort() {
+    let hp = HeapPages::new();
+    let h = SpanHeap::new(&hp);
+    let mut v: AVec<u8, StdCompat<SpanHeap<&HeapPages>>> = AVec::new_in(StdCompat::new(h.clone()));
     v.push(1);
-    // LARGE (> 1 MiB) is not served yet: an error, not an abort.
+    // A LARGE reservation the source refuses: an error, not an abort.
+    hp.fail_reserve_after(Some(0));
     assert!(v.try_reserve_exact(2 << 20).is_err());
+    hp.fail_reserve_after(None);
+    assert_eq!(v[0], 1);
+    // Accepted: the Vec moves into a LARGE block, contents kept.
+    v.try_reserve_exact(2 << 20).unwrap();
+    assert_eq!(h.stats().large_reservations, 1);
     assert_eq!(v[0], 1);
     drop(v);
     assert_eq!(h.stats().in_use, 0);
+    assert_eq!(hp.live_reservations(), 1); // the size-class segment
+}
+
+/// `SpanHeap` is an `allocator_api2` allocator itself (no `StdCompat`):
+/// a `Vec` grows through every class into LARGE and back down, `Box`es
+/// free through clones, and the reported lengths are exact (`requested`
+/// tracks `Vec` capacity, which it could not if the heap reported the
+/// class size).
+#[test]
+fn direct_allocator_api2_impl() {
+    let h = heap();
+    let n = if cfg!(miri) { 1 << 12 } else { 1 << 19 };
+    let mut v: AVec<u64, Heap> = AVec::new_in(h.clone());
+    for i in 0..n {
+        v.push(i);
+    }
+    assert_eq!(h.stats().requested, v.capacity() * 8);
+    if !cfg!(miri) {
+        // 4 MiB of `u64`: a LARGE block.
+        assert_eq!(h.stats().large_reservations, 1);
+    }
+    v.truncate(3);
+    v.shrink_to_fit();
+    assert_eq!(h.stats().requested, 24);
+    assert_eq!(h.stats().large_reservations, 0);
+    assert_eq!(v.iter().sum::<u64>(), 3);
+    // A LARGE block through the direct impl, by alignment. (Through the
+    // trait rather than a `Box` of an over-aligned type: a 128 KiB-aligned
+    // stack temporary can skip the Windows stack probe.)
+    let l = Layout::from_size_align(64, 128 << 10).unwrap();
+    let b = Api2::allocate_zeroed(&h, l).unwrap();
+    assert_eq!(b.len(), 64);
+    assert_eq!(b.cast::<u8>().as_ptr() as usize % (128 << 10), 0);
+    assert_eq!(h.stats().large_reservations, 1);
+    let b = unsafe {
+        Api2::grow(
+            &h,
+            b.cast(),
+            l,
+            Layout::from_size_align(5000, 128 << 10).unwrap(),
+        )
+    }
+    .unwrap();
+    assert_eq!(b.len(), 5000);
+    assert_eq!(h.stats().large_reservations, 1);
+    unsafe {
+        Api2::deallocate(
+            &h,
+            b.cast(),
+            Layout::from_size_align(5000, 128 << 10).unwrap(),
+        )
+    };
+    assert_eq!(h.stats().large_reservations, 0);
+    // Zero-sized values never reach the heap.
+    let z = ABox::new_in((), h.clone());
+    drop(z);
+    let boxes: Vec<_> = (0..100u32).map(|i| ABox::new_in(i, h.clone())).collect();
+    assert_eq!(h.stats().requested, 24 + 400);
+    drop(boxes);
+    drop(v);
+    let s = h.stats();
+    assert_eq!((s.in_use, s.requested, s.large_reservations), (0, 0, 0));
 }
 
 #[test]

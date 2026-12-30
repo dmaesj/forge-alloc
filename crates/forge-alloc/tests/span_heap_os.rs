@@ -263,3 +263,55 @@ fn thp_rss_always_no_advise() {
 fn thp_rss_always_advise() {
     thp::measure("emulated always", thp::HugeEligible, true);
 }
+
+/// LARGE blocks (by size and by alignment) over the OS: each is its own
+/// reservation, readable and writable end to end, released on free; a
+/// bulk-free teardown followed by `trim` leaves only the kept segment's
+/// header committed.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn os_heap_large_blocks_bulk_free_and_trim() {
+    let h = OsSpanHeap::new(OsPages::new());
+    let mut live = Vec::new();
+    for (size, align) in [
+        ((1 << 20) + 1, 8),
+        (5 << 20, 4096),
+        (100, 128 << 10),
+        (3 << 20, 2 << 20),
+    ] {
+        let l = lay(size, align);
+        let p = h.allocate(l).unwrap().cast::<u8>();
+        assert_eq!(p.as_ptr() as usize % align, 0);
+        unsafe { core::ptr::write_bytes(p.as_ptr(), 0x5A, size) };
+        live.push((p, l));
+    }
+    assert_eq!(h.stats().large_reservations, 4);
+    let mut x = 0x2545_F491_4F6C_DD1Du64;
+    for _ in 0..50_000 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let l = lay(16 + (x % 1009) as usize, 8);
+        let p = h.allocate(l).unwrap().cast::<u8>();
+        unsafe { p.as_ptr().write(1) };
+        live.push((p, l));
+    }
+    let guard = h.bulk_free();
+    for (p, l) in live {
+        unsafe {
+            if l.size().get() > 1 << 16 || l.align().get() > 1 << 16 {
+                assert_eq!(*p.as_ptr().add(l.size().get() - 1), 0x5A);
+            }
+            h.deallocate(p, l);
+        }
+    }
+    let during = h.stats();
+    assert_eq!(during.large_reservations, 0);
+    drop(guard);
+    h.trim();
+    let s = h.stats();
+    assert_eq!((s.in_use, s.requested, s.os_failures), (0, 0, 0));
+    assert_eq!(s.segments, 1);
+    assert!(s.committed <= OsPages::new().page_size().max(4096), "{s:?}");
+    assert_eq!(s.reserved, 4 << 20);
+}

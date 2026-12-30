@@ -68,7 +68,7 @@ mod span_heap;
 #[cfg(all(target_has_atomic = "ptr", feature = "std", any(unix, windows)))]
 pub use span_heap::OsSpanHeap;
 #[cfg(target_has_atomic = "ptr")]
-pub use span_heap::{SpanHeap, SpanHeapConfig, SpanHeapStats};
+pub use span_heap::{BulkFree, SpanHeap, SpanHeapConfig, SpanHeapStats};
 
 #[cfg(target_has_atomic = "ptr")]
 mod shared_bump;

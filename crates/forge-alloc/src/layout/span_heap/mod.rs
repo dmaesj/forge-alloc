@@ -7,6 +7,9 @@
 //!
 //! # Safety invariants
 //!
+//! - A LARGE block's reservation starts with the same header (magic
+//!   `LARGE`), and the block starts in the reservation's first `SEG`
+//!   window, so the free path reaches it with the same mask.
 //! - Each segment header stores a back-pointer to the heap state inside
 //!   the `Rc`, which never moves while any handle lives; segments are
 //!   released when the last handle drops, so a pointer may only be freed
@@ -28,13 +31,17 @@ mod segment;
 mod tests;
 
 use alloc::rc::Rc;
+use core::alloc::Layout;
 use core::fmt;
 use core::ptr::NonNull;
 
-use forge_alloc_core::{AllocError, Allocator, Deallocator, MoveStable, NonZeroLayout, PageSource};
+use forge_alloc_core::{
+    AllocError, Allocator, Deallocator, MoveStable, NonZeroLayout, PageSource, StdCompat,
+};
 
 use class::{class_index, CLASS_SIZE};
 use heap::HeapInner;
+use segment::{LARGE_GRAIN, SEG};
 
 /// Tuning for a [`SpanHeap`]. The defaults are the design's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,18 +89,24 @@ impl Default for SpanHeapConfig {
 #[non_exhaustive]
 pub struct SpanHeapStats {
     /// Σ class size of live objects (what [`SpanHeap::class_size`] reports
-    /// per object).
+    /// per object: the size class, or `size` rounded up to 4096 for a
+    /// LARGE block).
     pub in_use: usize,
     /// Σ requested `layout.size()` of live objects.
     pub requested: usize,
-    /// Bytes committed: committed data spans · 64 KiB + header pages. With
-    /// an implicit-commit source (Unix) this counts the spans the heap
-    /// treats as committed: spans it has used and not yet decommitted.
+    /// Bytes committed: committed data spans · 64 KiB + segment header
+    /// pages + LARGE reservations (each wholly committed). With an
+    /// implicit-commit source (Unix) this counts the spans the heap treats
+    /// as committed: spans it has used and not yet decommitted.
     pub committed: usize,
-    /// Bytes reserved: segments · 4 MiB.
+    /// Bytes reserved: segments · 4 MiB + LARGE reservations.
     pub reserved: usize,
-    /// Live segments.
+    /// Live segments (LARGE reservations not included).
     pub segments: usize,
+    /// LARGE reservations held: one per live LARGE block, plus any freed
+    /// one whose release the source refused (retried by
+    /// [`trim`](SpanHeap::trim) and when the heap drops).
+    pub large_reservations: usize,
     /// Successful `commit` calls (none with an implicit-commit source).
     /// A failed allocation counts none: when a fresh segment's run commit
     /// is refused, its already-committed header is not counted either.
@@ -114,8 +127,12 @@ pub struct SpanHeapStats {
 /// A growable, decommitting, size-classed heap over a [`PageSource`].
 /// Design: `docs/design/SPAN_HEAP.md`.
 ///
-/// Serves any request up to 1 MiB from 60 size classes (every power of two
-/// from 16 B to 1 MiB is an exact class). Memory comes from 4 MiB-aligned
+/// Serves any request up to 1 MiB (aligned up to 64 KiB) from 60 size
+/// classes (every power of two from 16 B to 1 MiB is an exact class).
+/// Larger or more aligned requests (alignment below 4 MiB) are *LARGE*:
+/// each is its own 4 MiB-aligned reservation from `P`, committed whole,
+/// with a header page in front, and freeing it releases the reservation.
+/// Memory for the size classes comes from 4 MiB-aligned
 /// 4 MiB *segments* reserved from `P`, split into 64 KiB *spans*; a *run*
 /// of 1..=16 spans holds objects of one class. Allocation pops a free list
 /// or bumps a cursor in the run at the head of the class's non-full list;
@@ -138,9 +155,10 @@ pub struct SpanHeapStats {
 /// [counters](SpanHeapStats). Memory freed in a scattered pattern that
 /// leaves every run partly used stays committed: only empty runs go back.
 ///
-/// **Not built yet** (milestone M-C): requests above 1 MiB or with an
-/// alignment above 64 KiB (the LARGE path) return [`AllocError`]; there is
-/// no bulk-free guard and no `trim`.
+/// Tearing down a large structure can run inside a [`bulk_free`](Self::bulk_free)
+/// guard: the budget is applied once when the guard ends, so adjacent
+/// spans merge into about one decommit per segment. [`trim`](Self::trim)
+/// returns every free committed span regardless of the budget.
 ///
 /// # Backing
 ///
@@ -152,9 +170,12 @@ pub struct SpanHeapStats {
 /// # Handles and threads
 ///
 /// A cheap clonable handle (`Rc`); clones are the same heap. Neither `Send`
-/// nor `Sync`: one heap per thread. Implements the forge [`Allocator`], and
-/// through [`StdCompat`](forge_alloc_core::StdCompat) (it is
-/// [`MoveStable`]) `allocator_api2::alloc::Allocator`.
+/// nor `Sync`: one heap per thread. Implements the forge [`Allocator`] and
+/// `allocator_api2::alloc::Allocator` directly (the latter behaves exactly
+/// as [`StdCompat`](forge_alloc_core::StdCompat)`<SpanHeap>`, which also
+/// works since it is [`MoveStable`]: blocks report exactly
+/// `layout.size()` bytes). With both traits in scope, call through the
+/// trait path (`Allocator::allocate(&heap, layout)`) to pick one.
 ///
 /// ```
 /// use forge_alloc::{Allocator, Deallocator, HeapPages, NonZeroLayout, SpanHeap};
@@ -170,7 +191,8 @@ pub struct SpanHeapStats {
 ///
 /// # Dropping
 ///
-/// Dropping the last handle releases every segment. In debug builds with
+/// Dropping the last handle releases every segment and LARGE reservation.
+/// A live [`BulkFree`] guard holds a handle. In debug builds with
 /// the `std` feature it panics if objects are still allocated (unless the
 /// thread is already panicking); otherwise any still-held pointer dangles.
 pub struct SpanHeap<P: PageSource> {
@@ -195,16 +217,13 @@ fn next_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed) as u64
 }
 
-/// `deallocate` with a layout no class serves (so no block was ever issued
-/// with it): panics in every build, like a class mismatch (design §4.4).
-#[cold]
-#[inline(never)]
-#[track_caller]
-fn unserved_layout(layout: NonZeroLayout) -> ! {
-    panic!(
-        "SpanHeap: deallocate layout does not match the allocation's size class \
-         ({layout:?} maps to no class)"
-    );
+/// The in-use size of a LARGE block of `layout` (`size` rounded up to
+/// 4096), or `None` if no block can have it (alignment of 4 MiB or more).
+fn large_class_size(size: usize, align: usize) -> Option<usize> {
+    if align >= SEG {
+        return None;
+    }
+    size.checked_next_multiple_of(LARGE_GRAIN)
 }
 
 impl<P: PageSource> SpanHeap<P> {
@@ -259,13 +278,86 @@ impl<P: PageSource> SpanHeap<P> {
     }
 
     /// The class-rounded size a block with `layout` gets: exactly what it
-    /// adds to [`SpanHeapStats::in_use`], and its
-    /// [`usable_size`](Allocator::usable_size). `None` if this heap cannot
-    /// serve `layout` (size above 1 MiB or alignment above 64 KiB; the
-    /// LARGE path that will serve them is not built yet). A pure function
-    /// of the class table.
+    /// adds to [`SpanHeapStats::in_use`], its
+    /// [`usable_size`](Allocator::usable_size) and the length the forge
+    /// [`Allocator::allocate`] reports. For a LARGE layout (size above
+    /// 1 MiB or alignment above 64 KiB) it is the size rounded up to 4096
+    /// (a fixed constant, not the page size). `None` if no block can have
+    /// `layout` (alignment of 4 MiB or more). A pure function of the class
+    /// table.
     pub fn class_size(layout: NonZeroLayout) -> Option<usize> {
-        class_index(layout.size().get(), layout.align().get()).map(|c| CLASS_SIZE[c] as usize)
+        let (size, align) = (layout.size().get(), layout.align().get());
+        match class_index(size, align) {
+            Some(c) => Some(CLASS_SIZE[c] as usize),
+            None => large_class_size(size, align),
+        }
+    }
+
+    /// Start a bulk-free scope (design §4.3) for tearing down a large
+    /// structure: until the guard drops, freeing makes no decommit or
+    /// release call for size-class blocks (an emptied run is still cached
+    /// or queued, as usual, but the keep budget is not applied). When the
+    /// last active guard drops, the budget is applied once:
+    /// cached runs first, then queued spans segment by segment, adjacent
+    /// spans merged, so the teardown costs about one decommit call per
+    /// segment instead of one per budget overflow; segments left fully
+    /// decommitted are released beyond
+    /// [`keep_empty_segments`](SpanHeapConfig::keep_empty_segments).
+    ///
+    /// Guards nest (a depth counter) and own a handle, so a guard has no
+    /// lifetime and keeps the heap alive. A LARGE block freed inside a
+    /// guard is still released at once (one call either way).
+    /// [`trim`](Self::trim) may be called inside a guard.
+    ///
+    /// Ending a guard costs one branch when the budget is not exceeded. The
+    /// pass also runs when the guard drops during unwinding; there it makes
+    /// no debug assertion of its own (refusals are only counted in
+    /// [`os_failures`](SpanHeapStats::os_failures)). Leaking a guard
+    /// (`mem::forget`) leaves the budget suspended for the heap's lifetime;
+    /// `trim` still works.
+    ///
+    /// ```
+    /// use forge_alloc::{Allocator, Deallocator, HeapPages, NonZeroLayout, SpanHeap};
+    ///
+    /// let heap = SpanHeap::new(HeapPages::new());
+    /// let l = NonZeroLayout::from_size_align(64 << 10, 8).unwrap();
+    /// let blocks: Vec<_> = (0..200).map(|_| heap.allocate(l).unwrap()).collect();
+    /// let guard = heap.bulk_free();
+    /// for b in blocks {
+    ///     unsafe { heap.deallocate(b.cast(), l) };
+    /// }
+    /// assert_eq!(heap.stats().decommit_calls, 0);
+    /// drop(guard); // one pass, merged by address
+    /// assert!(heap.stats().decommit_calls <= 8);
+    /// ```
+    pub fn bulk_free(&self) -> BulkFree<P> {
+        self.inner.begin_bulk();
+        BulkFree { heap: self.clone() }
+    }
+
+    /// Return every free committed span to the source now, ignoring
+    /// [`keep_committed_spans`](SpanHeapConfig::keep_committed_spans):
+    /// every cached empty run is evicted, then each segment's free
+    /// committed spans (cached, retired, or committed ahead) are
+    /// decommitted in address order, one call per maximal contiguous
+    /// range, segments in creation order; segments left fully decommitted
+    /// are released down to
+    /// [`keep_empty_segments`](SpanHeapConfig::keep_empty_segments), and a
+    /// freed LARGE block whose release the source refused earlier is
+    /// released again.
+    ///
+    /// Afterwards only the spans of runs with live objects, one header page
+    /// range per remaining segment, live LARGE blocks, and ranges the
+    /// source refused stay committed; with nothing live, `committed` is
+    /// `segments ·` header pages and `segments <= keep_empty_segments`.
+    ///
+    /// Inside a [`bulk_free`](Self::bulk_free) guard it returns what the
+    /// guard has let accumulate so far; blocks freed after it, still inside
+    /// the guard, are handled when the guard ends. A refusal is counted in
+    /// [`os_failures`](SpanHeapStats::os_failures) and, in debug builds,
+    /// panics once the whole pass is done (the heap is consistent).
+    pub fn trim(&self) {
+        self.inner.trim();
     }
 
     /// Free a block without a handle: the heap is found from the pointer
@@ -299,12 +391,17 @@ impl<P: PageSource> SpanHeap<P> {
     /// # Panics
     ///
     /// In every build, if `layout` maps to a different size class than the
-    /// block's run, or to no class at all ("deallocate layout does not
-    /// match the allocation's size class"), or if the block's run is
+    /// block's run ("deallocate layout does not match the allocation's
+    /// size class"; a LARGE layout for a size-class block, a size-class
+    /// layout for a LARGE block, a LARGE layout whose 4096-rounded size or
+    /// alignment-derived offset differs from the LARGE block's, and an
+    /// alignment of 4 MiB or more all count), or if the block's run is
     /// already empty (a double free of its last object; caught until its
     /// spans are reused or its segment is released, after which the
-    /// double free is undefined behaviour like any other). All three are
-    /// checked before any counter changes.
+    /// double free is undefined behaviour like any other). A double free
+    /// of a LARGE block is caught only while its reservation is kept
+    /// (its release was refused); once released it is undefined behaviour.
+    /// All of these are checked before any counter changes.
     /// Debug builds also check the segment header's magic, the object
     /// start and the live count, so most other violations panic in tests
     /// instead of corrupting the heap. Debug builds also panic if the
@@ -314,18 +411,20 @@ impl<P: PageSource> SpanHeap<P> {
     /// is consistent again, and the block is freed).
     #[inline]
     pub unsafe fn deallocate_unowned(ptr: NonNull<u8>, layout: NonZeroLayout) {
-        let size = layout.size().get();
-        let Some(c) = class_index(size, layout.align().get()) else {
-            // No block was ever issued with this layout, so it cannot be the
-            // allocation's: the same check, and panic, as a class mismatch.
-            unserved_layout(layout)
+        let (size, align) = (layout.size().get(), layout.align().get());
+        let Some(c) = class_index(size, align) else {
+            // The branch that used to reject an unserved layout: LARGE (or
+            // a layout no block can have, which panics there).
+            // SAFETY: forwarded (caller).
+            return unsafe { HeapInner::<P>::free_large(ptr, size, align) };
         };
         // SAFETY: forwarded (caller).
         unsafe { HeapInner::<P>::free(ptr, c, size) }
     }
 
     /// Resize `ptr` from `old` to `new` (same alignment): in place when both
-    /// map to the same class, else allocate, copy, free.
+    /// map to the same class, or are LARGE and need the same reservation
+    /// length; else allocate, copy, free.
     ///
     /// # Safety: `ptr` is live from `self` with layout `old`.
     #[inline]
@@ -338,11 +437,18 @@ impl<P: PageSource> SpanHeap<P> {
         debug_assert_eq!(old.align(), new.align());
         let (os, ns) = (old.size().get(), new.size().get());
         let align = new.align().get();
-        if let Some(c) = class_index(ns, align) {
-            if class_index(os, align) == Some(c) {
+        match (class_index(os, align), class_index(ns, align)) {
+            (Some(a), Some(c)) if a == c => {
                 self.inner.resize_in_place(os, ns);
                 return Ok(NonNull::slice_from_raw_parts(ptr, CLASS_SIZE[c] as usize));
             }
+            (None, None) => {
+                // SAFETY: `ptr` is a live LARGE block (caller).
+                if let Some(cls) = unsafe { self.inner.resize_large_in_place(ptr, os, ns, align) } {
+                    return Ok(NonNull::slice_from_raw_parts(ptr, cls));
+                }
+            }
+            _ => {}
         }
         let dst = self.allocate(new)?;
         // SAFETY: `ptr` holds `os` bytes, `dst` at least `ns`; disjoint
@@ -426,8 +532,12 @@ unsafe impl<P: PageSource> Deallocator for SpanHeap<P> {
 unsafe impl<P: PageSource> Allocator for SpanHeap<P> {
     #[inline]
     fn allocate(&self, layout: NonZeroLayout) -> Result<NonNull<[u8]>, AllocError> {
-        let size = layout.size().get();
-        let c = class_index(size, layout.align().get()).ok_or(AllocError)?;
+        let (size, align) = (layout.size().get(), layout.align().get());
+        let Some(c) = class_index(size, align) else {
+            // The branch that used to return `AllocError`: LARGE.
+            let (p, cls) = self.inner.alloc_large(size, align)?;
+            return Ok(NonNull::slice_from_raw_parts(p, cls));
+        };
         let p = self.inner.alloc(c, size)?;
         Ok(NonNull::slice_from_raw_parts(p, CLASS_SIZE[c] as usize))
     }
@@ -460,5 +570,94 @@ unsafe impl<P: PageSource> Allocator for SpanHeap<P> {
     #[inline]
     unsafe fn usable_size(&self, _ptr: NonNull<u8>, layout: NonZeroLayout) -> Option<usize> {
         Self::class_size(layout)
+    }
+}
+
+// SAFETY: every method forwards to `StdCompat<&SpanHeap<P>>`, whose
+// `allocator_api2` impl is sound for any `MoveStable` forge allocator (a
+// reference is one); the blocks are this heap's, so any clone may free or
+// resize them (`MoveStable` clause 2 above), and moving the handle moves
+// only the `Rc`.
+unsafe impl<P: PageSource> allocator_api2::alloc::Allocator for SpanHeap<P> {
+    #[inline]
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        allocator_api2::alloc::Allocator::allocate(&StdCompat::new(self), layout)
+    }
+
+    #[inline]
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        allocator_api2::alloc::Allocator::allocate_zeroed(&StdCompat::new(self), layout)
+    }
+
+    #[inline]
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        // SAFETY: forwarded (caller).
+        unsafe { allocator_api2::alloc::Allocator::deallocate(&StdCompat::new(self), ptr, layout) }
+    }
+
+    #[inline]
+    unsafe fn grow(
+        &self,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: forwarded (caller).
+        unsafe { allocator_api2::alloc::Allocator::grow(&StdCompat::new(self), ptr, old, new) }
+    }
+
+    #[inline]
+    unsafe fn grow_zeroed(
+        &self,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: forwarded (caller).
+        unsafe {
+            allocator_api2::alloc::Allocator::grow_zeroed(&StdCompat::new(self), ptr, old, new)
+        }
+    }
+
+    #[inline]
+    unsafe fn shrink(
+        &self,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: forwarded (caller).
+        unsafe { allocator_api2::alloc::Allocator::shrink(&StdCompat::new(self), ptr, old, new) }
+    }
+}
+
+/// A bulk-free scope of a [`SpanHeap`], from [`SpanHeap::bulk_free`]: while
+/// any guard is alive, freeing makes no decommit or release call for
+/// size-class blocks; when the last one drops, the keep budget is applied
+/// once (design §4.3). Owns a handle (no lifetime), so it can be kept
+/// across calls that borrow the structure being torn down.
+#[must_use = "dropping the guard at once ends the bulk-free scope"]
+pub struct BulkFree<P: PageSource> {
+    heap: SpanHeap<P>,
+}
+
+impl<P: PageSource> BulkFree<P> {
+    /// The heap this guard belongs to.
+    pub fn heap(&self) -> &SpanHeap<P> {
+        &self.heap
+    }
+}
+
+impl<P: PageSource> Drop for BulkFree<P> {
+    fn drop(&mut self) {
+        self.heap.inner.end_bulk();
+    }
+}
+
+impl<P: PageSource> fmt::Debug for BulkFree<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BulkFree")
+            .field("heap", &self.heap.id())
+            .finish()
     }
 }

@@ -7,6 +7,10 @@
 //! first `round_up(size_of::<SegmentHeader>(), page)` bytes are ever
 //! committed); spans 1..=63 hold runs.
 //!
+//! A LARGE block (design §3.4) is its own `SEG`-aligned reservation, also
+//! headed by a [`SegmentHeader`] (magic [`MAGIC_LARGE`]), so the same
+//! `ptr & !(SEG - 1)` reaches it from the object pointer.
+//!
 //! Every header access goes through raw place expressions
 //! (`(*seg).field`), never through a `&`/`&mut SegmentHeader`, so no
 //! reference ever covers memory that a concurrent raw pointer also uses.
@@ -30,8 +34,21 @@ pub(crate) const DATA_MASK: u64 = !1;
 /// `SegmentHeader::magic` of a small/medium segment.
 pub(crate) const MAGIC_SEGMENT: u32 = 0x5350_4E31; // "SPN1"
 
+/// `SegmentHeader::magic` of a LARGE block's reservation.
+pub(crate) const MAGIC_LARGE: u32 = 0x5350_4E4C; // "SPNL"
+
 /// `SpanMeta::class` of a span that is not part of a run.
 pub(crate) const FREE_CLASS: u8 = 0xFF;
+
+/// `SpanMeta::class` of every span entry in a LARGE header: no size class
+/// matches it, so a free of a LARGE block with a small-class layout fails
+/// the free path's class check (design §4.4).
+pub(crate) const LARGE_CLASS: u8 = 0xFE;
+
+/// LARGE in-use granule: a LARGE block counts `round_up(size, 4096)` in
+/// `in_use` (a fixed constant, not the page size, so the counter does not
+/// depend on the platform; design §5).
+pub(crate) const LARGE_GRAIN: usize = 4096;
 
 /// `SpanMeta::flags` of a run head: the run is empty and is its class's
 /// cached run (design §4.2). While cached, the head's `class` is
@@ -68,20 +85,26 @@ pub(crate) struct SpanMeta {
 }
 const _: () = assert!(size_of::<SpanMeta>() == 32);
 
-/// Header at the base of every segment, inside span 0.
+/// Header at the base of every segment, inside span 0, and of every LARGE
+/// reservation.
 #[repr(C)]
 pub(crate) struct SegmentHeader {
-    /// [`MAGIC_SEGMENT`]; checked in debug builds on every free.
+    /// [`MAGIC_SEGMENT`] or [`MAGIC_LARGE`]. A small free checks it in
+    /// debug builds; a LARGE free checks it in every build.
     pub magic: u32,
-    /// All data spans free and decommitted (design §4.2).
+    /// All data spans free and decommitted (design §4.2). Segments only.
     pub empty: bool,
+    /// LARGE only: the block was freed but the source refused to release
+    /// its reservation (retried by `trim` and on drop).
+    pub large_freed: bool,
     /// The owning `HeapInner<P>` (type-erased; it lives in an `Rc` and
     /// never moves).
     pub heap: *const (),
     /// The owning heap's [`id`](super::SpanHeap::id).
     pub heap_id: u64,
     /// This segment's index in the heap's segment table (creation order;
-    /// renumbered when an earlier segment is released).
+    /// renumbered when an earlier segment is released). For a LARGE
+    /// header, its index in the heap's LARGE table.
     pub slot: u32,
     /// Bit `i`: span `i` is not part of a run.
     pub free_spans: u64,
@@ -91,6 +114,13 @@ pub(crate) struct SegmentHeader {
     /// `committed_free`; the rest of `committed_free` was committed ahead
     /// of need, design §4.1, or had its decommit refused).
     pub queued: u64,
+    /// LARGE only: bytes of the reservation (header and object, all
+    /// committed).
+    pub large_len: usize,
+    /// LARGE only: the block's in-use size, `round_up(size, LARGE_GRAIN)`.
+    pub large_size: usize,
+    /// Span metadata. In a LARGE header every entry is a [`LARGE_CLASS`]
+    /// marker.
     pub span: [SpanMeta; SPANS],
 }
 const _: () = assert!(size_of::<SegmentHeader>() <= 4096);
@@ -170,7 +200,7 @@ mod tests {
         assert_eq!(size_of::<SpanMeta>(), 32);
         assert!(size_of::<SegmentHeader>() <= 4096);
         #[cfg(target_pointer_width = "64")]
-        assert_eq!(size_of::<SegmentHeader>(), 2112);
+        assert_eq!(size_of::<SegmentHeader>(), 2144);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! `HeapInner`: the state behind a `SpanHeap` handle, the small/medium hot
-//! path (design §3.3) and the span policy (design §4.1, §4.2).
+//! path (design §3.3), the span policy (design §4.1, §4.2), bulk free and
+//! `trim` (design §4.3) and the LARGE path (design §3.4).
 //!
 //! All state is in `Cell`s or in segment headers reached through raw
 //! pointers, so no `&mut` is ever held across a call into the
@@ -14,7 +15,8 @@ use forge_alloc_core::{AllocError, PageHint, PageSource};
 use super::class::{object_index, CAPACITY, CLASS_SIZE, NUM_CLASSES, RUN_SPANS};
 use super::segment::{
     first_fit, meta, range_mask, run_base, seg_of, span_base, SegmentHeader, SpanMeta, DATA_MASK,
-    FLAG_CACHED, FREE_CLASS, MAGIC_SEGMENT, SEG, SPAN, SPANS, SPAN_SHIFT,
+    FLAG_CACHED, FREE_CLASS, LARGE_CLASS, LARGE_GRAIN, MAGIC_LARGE, MAGIC_SEGMENT, SEG, SPAN,
+    SPANS, SPAN_SHIFT,
 };
 use super::{SpanHeapConfig, SpanHeapStats};
 
@@ -74,6 +76,16 @@ fn class_mismatch(found: u8) -> ! {
     panic!("SpanHeap: deallocate layout does not match the allocation's size class");
 }
 
+/// A LARGE-layout free whose block is not a LARGE block of that size and
+/// alignment (or whose layout no LARGE block can have): panics in every
+/// build, before any counter changes (design §4.4).
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn large_mismatch(why: &str) -> ! {
+    panic!("SpanHeap: deallocate layout does not match the allocation's size class ({why})");
+}
+
 /// One call into the page source (see [`HeapInner::src`]). Derefs to `P`; in
 /// debug builds dropping it clears the heap's `in_source` flag.
 struct SourceCall<'a, P: PageSource> {
@@ -113,6 +125,16 @@ pub(crate) struct HeapInner<P: PageSource> {
     /// rounded); 0 if the page size exceeds `SPAN`, which makes every
     /// allocation fail.
     hdr_bytes: usize,
+    /// `pages.page_size()`, cached (constant by contract).
+    page: usize,
+    /// Active [`BulkFree`](super::BulkFree) guards (design §4.3). While
+    /// non-zero a retire applies no keep budget, so the free path makes no
+    /// decommit or release call for small blocks.
+    bulk_depth: Cell<usize>,
+    /// Every LARGE reservation (live block, or freed with its release
+    /// refused), indexed by its header's `slot`. Accessed only through
+    /// short borrows, like `segs`.
+    large: UnsafeCell<Vec<NonNull<SegmentHeader>>>,
     cfg: SpanHeapConfig,
     pub(crate) id: u64,
     /// The segment table: every live segment, in creation order, with a
@@ -160,6 +182,9 @@ impl<P: PageSource> HeapInner<P> {
             #[cfg(debug_assertions)]
             in_source: Cell::new(false),
             hdr_bytes,
+            page,
+            bulk_depth: Cell::new(0),
+            large: UnsafeCell::new(Vec::new()),
             cfg,
             id,
             segs: UnsafeCell::new(Vec::new()),
@@ -224,7 +249,15 @@ impl<P: PageSource> HeapInner<P> {
             decommit_calls: self.decommit_calls.get(),
             release_calls: self.release_calls.get(),
             os_failures: self.os_failures.get(),
+            // SAFETY: a short borrow of the LARGE table.
+            large_reservations: unsafe { self.large_table() }.len(),
         }
+    }
+
+    /// Active bulk-free guards.
+    #[cfg(test)]
+    pub(crate) fn bulk_depth(&self) -> usize {
+        self.bulk_depth.get()
     }
 
     /// Runs built so far (cache hits excluded).
@@ -240,9 +273,11 @@ impl<P: PageSource> HeapInner<P> {
     }
 
     /// Test builds: check every cross-structure invariant of the span
-    /// policy (design §4.1, §4.2) and panic on the first violation. `keep`
-    /// says whether `held <= keep_committed_spans` must hold (it may not
-    /// after a debug panic on a refused decommit cut a pass short).
+    /// policy (design §4.1, §4.2), the LARGE table (§3.4) and the counters,
+    /// and panic on the first violation. `keep` says whether
+    /// `held <= keep_committed_spans` must hold (it may not after a debug
+    /// panic on a refused decommit cut a pass short); it is not checked
+    /// while a bulk-free guard is active, which suspends the budget.
     #[cfg(test)]
     pub(crate) fn check_invariants(&self, keep: bool) {
         // SAFETY: test-only walk of live structures; no `PageSource` call
@@ -272,7 +307,39 @@ impl<P: PageSource> HeapInner<P> {
                     }
                 }
             }
-            assert_eq!(committed, self.committed.get(), "committed counter");
+            // LARGE reservations: table links, headers, and their share of
+            // the counters.
+            let (mut large_bytes, mut large_live) = (0usize, 0usize);
+            for (i, &seg) in self.large_table().iter().enumerate() {
+                let seg = seg.as_ptr();
+                assert_eq!((*seg).magic, MAGIC_LARGE, "LARGE magic (slot {i})");
+                assert_eq!((*seg).slot as usize, i, "LARGE slot");
+                assert_eq!((*seg).heap, (self as *const Self).cast(), "LARGE heap");
+                assert_eq!((*seg).heap_id, self.id);
+                let (len, size) = ((*seg).large_len, (*seg).large_size);
+                assert!(size > 0 && size % LARGE_GRAIN == 0, "LARGE size {size}");
+                assert!(len % self.page == 0 && len > size, "LARGE len {len}");
+                for k in 0..SPANS {
+                    assert_eq!((*meta(seg, k)).class, LARGE_CLASS, "LARGE span marker");
+                    assert_eq!((*meta(seg, k)).head_offset, 0);
+                }
+                large_bytes += len;
+                if !(*seg).large_freed {
+                    large_live += size;
+                }
+            }
+            assert_eq!(
+                committed + large_bytes,
+                self.committed.get(),
+                "committed counter"
+            );
+            assert_eq!(
+                self.segments.get() * SEG + large_bytes,
+                self.reserved.get(),
+                "reserved counter"
+            );
+            assert_eq!(self.segments.get(), self.table().len(), "segments");
+            assert!(self.in_use.get() >= large_live, "in_use below LARGE");
             assert_eq!(empty, self.empty_segments.get(), "empty_segments");
             // FIFO: links, membership = queued bitmaps, length.
             let mut n = 0usize;
@@ -343,7 +410,8 @@ impl<P: PageSource> HeapInner<P> {
                     cur = (*m).next;
                 }
             }
-            if keep {
+            // A bulk-free guard suspends the keep budget until it ends.
+            if keep && self.bulk_depth.get() == 0 {
                 assert!(
                     self.held() <= self.cfg.keep_committed_spans,
                     "held {} > keep {}",
@@ -427,9 +495,10 @@ impl<P: PageSource> HeapInner<P> {
         // object is inside the run, and every class is >= 16 B, so the
         // 2-byte link write stays inside it.
         unsafe {
-            debug_assert_eq!(
-                (*seg).magic,
-                MAGIC_SEGMENT,
+            // A LARGE header passes: its span entries record `LARGE_CLASS`,
+            // so the class check below rejects the small-class layout.
+            debug_assert!(
+                (*seg).magic == MAGIC_SEGMENT || (*seg).magic == MAGIC_LARGE,
                 "SpanHeap: pointer not from a SpanHeap"
             );
             let i = (addr & (SEG - 1)) >> SPAN_SHIFT;
@@ -484,8 +553,259 @@ impl<P: PageSource> HeapInner<P> {
             ptr::with_exposed_provenance(ptr.as_ptr().addr() & !(SEG - 1));
         // SAFETY: `seg` is the live header of `ptr`'s segment (caller).
         unsafe {
-            debug_assert_eq!((*seg).magic, MAGIC_SEGMENT);
+            debug_assert!((*seg).magic == MAGIC_SEGMENT || (*seg).magic == MAGIC_LARGE);
             (*seg).heap_id
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // LARGE path (design §3.4)
+    // ------------------------------------------------------------------
+
+    /// The LARGE table.
+    ///
+    /// # Safety: as for [`table`](Self::table).
+    #[allow(clippy::mut_from_ref)]
+    #[inline]
+    unsafe fn large_table(&self) -> &mut Vec<NonNull<SegmentHeader>> {
+        // SAFETY: exclusive by the caller's contract; not `Sync`.
+        unsafe { &mut *self.large.get() }
+    }
+
+    /// Geometry of a LARGE block for `size` / `align`: the object's offset
+    /// from the reservation base, the reservation length, and the in-use
+    /// size. `None` if no LARGE block can have this layout (`align >= SEG`,
+    /// arithmetic overflow, or a page size above `SPAN`).
+    ///
+    /// The offset is the header pages rounded up to `align`, so it is below
+    /// `SEG / 2 + SPAN <= SEG` for every `align <= SEG / 2`, and the object
+    /// start always lies in the reservation's first `SEG` window: `ptr &
+    /// !(SEG - 1)` finds the header.
+    #[inline]
+    pub(crate) fn large_geometry(
+        &self,
+        size: usize,
+        align: usize,
+    ) -> Option<(usize, usize, usize)> {
+        if align >= SEG || self.hdr_bytes == 0 {
+            return None;
+        }
+        let cls = size.checked_next_multiple_of(LARGE_GRAIN)?;
+        let off = self.hdr_bytes.next_multiple_of(align);
+        let len = off.checked_add(cls)?.checked_next_multiple_of(self.page)?;
+        debug_assert!(off < SEG && off % align == 0);
+        Some((off, len, cls))
+    }
+
+    /// Allocate a LARGE block: its own `SEG`-aligned reservation of `len`
+    /// bytes, all committed, headed by a LARGE header. Returns the object
+    /// and its in-use size. On `Err` the heap is unchanged (a refused
+    /// cleanup release after a refused commit leaks the reservation and
+    /// counts in `os_failures`, as for a segment).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_large(
+        &self,
+        size: usize,
+        align: usize,
+    ) -> Result<(NonNull<u8>, usize), AllocError> {
+        self.check_not_in_source();
+        let (off, len, cls) = self.large_geometry(size, align).ok_or(AllocError)?;
+        // Room for the table entry first, so nothing can fail for want of
+        // it once the reservation exists.
+        // SAFETY: a short borrow of the LARGE table.
+        unsafe { self.large_table() }
+            .try_reserve(1)
+            .map_err(|_| AllocError)?;
+        let base = self.src().reserve(len, SEG)?;
+        debug_assert_eq!(base.as_ptr().addr() % SEG, 0);
+        if !self.implicit {
+            // SAFETY: the whole fresh reservation; `len` is a page multiple.
+            if unsafe { self.src().commit(base, len) }.is_err() {
+                // SAFETY: the reservation just made, holding nothing.
+                if !unsafe { self.src().release(base, len) } {
+                    self.os_failures.add(1);
+                    os_refused("release");
+                }
+                return Err(AllocError);
+            }
+        }
+        // Exposed so the free path can reach the header from the object
+        // pointer, whatever its provenance.
+        let _ = base.as_ptr().expose_provenance();
+        let seg = base.as_ptr().cast::<SegmentHeader>();
+        // SAFETY: a short borrow of the LARGE table.
+        let slot = unsafe { self.large_table() }.len();
+        // SAFETY: the reservation is committed (or implicitly so) and
+        // nothing else refers to it; the push does not allocate (reserved
+        // above); `off + cls <= len`.
+        unsafe {
+            seg.write(SegmentHeader {
+                magic: MAGIC_LARGE,
+                empty: false,
+                large_freed: false,
+                heap: (self as *const Self).cast(),
+                heap_id: self.id,
+                slot: slot as u32,
+                free_spans: 0,
+                committed_free: 0,
+                queued: 0,
+                large_len: len,
+                large_size: cls,
+                span: [const {
+                    SpanMeta {
+                        class: LARGE_CLASS,
+                        head_offset: 0,
+                        run_spans: 0,
+                        idx: 0,
+                        live: 0,
+                        bump: 0,
+                        free_head: 0,
+                        flags: 0,
+                        next: None,
+                        prev: None,
+                    }
+                }; SPANS],
+            });
+            self.large_table().push(NonNull::new_unchecked(seg));
+            self.committed.add(len);
+            self.reserved.add(len);
+            if !self.implicit {
+                self.commit_calls.add(1);
+            }
+            self.in_use.add(cls);
+            self.requested.add(size);
+            Ok((NonNull::new_unchecked(base.as_ptr().add(off)), cls))
+        }
+    }
+
+    /// The LARGE header of `ptr` and its geometry check: panics (every
+    /// build) unless `ptr` is the object of a live LARGE block whose
+    /// in-use size and offset match `size` / `align`. Returns the header
+    /// and the heap.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` was issued by a live `SpanHeap` (small or LARGE) and its
+    /// header is still mapped.
+    #[inline]
+    unsafe fn large_header<'a>(
+        ptr: NonNull<u8>,
+        size: usize,
+        align: usize,
+    ) -> (*mut SegmentHeader, &'a Self) {
+        let addr = ptr.as_ptr().addr();
+        let seg: *mut SegmentHeader = ptr::with_exposed_provenance_mut(addr & !(SEG - 1));
+        // SAFETY: `seg` is the header of `ptr`'s segment or reservation
+        // (caller), committed for the heap's lifetime; `heap` is its live
+        // owner.
+        unsafe {
+            if (*seg).magic != MAGIC_LARGE {
+                debug_assert_eq!(
+                    (*seg).magic,
+                    MAGIC_SEGMENT,
+                    "SpanHeap: pointer not from a SpanHeap"
+                );
+                large_mismatch("a layout no size class serves, for a block of a size class");
+            }
+            let heap = &*((*seg).heap as *const Self);
+            heap.check_not_in_source();
+            if (*seg).large_freed {
+                panic!("SpanHeap: deallocate of a LARGE block already freed (double free?)");
+            }
+            match heap.large_geometry(size, align) {
+                Some((off, len, cls)) if cls == (*seg).large_size && addr - seg.addr() == off => {
+                    debug_assert_eq!(len, (*seg).large_len);
+                }
+                _ => large_mismatch("LARGE size or alignment differs"),
+            }
+            (seg, heap)
+        }
+    }
+
+    /// Free a LARGE block: release its reservation (one call).
+    ///
+    /// # Safety
+    ///
+    /// As for [`free`](Self::free), with `size` / `align` the allocation's
+    /// layout, which maps to no size class.
+    #[cold]
+    #[inline(never)]
+    pub(crate) unsafe fn free_large(ptr: NonNull<u8>, size: usize, align: usize) {
+        // SAFETY: forwarded (caller). Every check panics before any change.
+        unsafe {
+            let (seg, heap) = Self::large_header(ptr, size, align);
+            heap.in_use.sub((*seg).large_size);
+            heap.requested.sub(size);
+            // Freed from here on: if the release below is refused (or the
+            // source panics) the reservation stays, flagged, and `trim` or
+            // the heap's drop releases it later.
+            (*seg).large_freed = true;
+            if !heap.release_large(seg) {
+                os_refused("release");
+            }
+        }
+    }
+
+    /// Resize a LARGE block in place if its new in-use size needs exactly
+    /// its current reservation (same length): only the counters change.
+    /// Returns the new in-use size, or `None` (the caller moves the block).
+    ///
+    /// # Safety
+    ///
+    /// `ptr` is a live LARGE block of this heap with layout `(old, align)`;
+    /// `(new, align)` maps to no size class.
+    pub(crate) unsafe fn resize_large_in_place(
+        &self,
+        ptr: NonNull<u8>,
+        old: usize,
+        new: usize,
+        align: usize,
+    ) -> Option<usize> {
+        self.check_not_in_source();
+        // SAFETY: forwarded (caller); checks panic before any change.
+        unsafe {
+            let (seg, _) = Self::large_header(ptr, old, align);
+            let (_, len, cls) = self.large_geometry(new, align)?;
+            if len != (*seg).large_len {
+                return None;
+            }
+            self.in_use.sub((*seg).large_size);
+            self.in_use.add(cls);
+            (*seg).large_size = cls;
+            self.requested.sub(old);
+            self.requested.add(new);
+            Some(cls)
+        }
+    }
+
+    /// Release the LARGE reservation `seg` (its block is freed): on
+    /// success drop it from the table and the counters. On refusal count
+    /// it in `os_failures` and return `false`; it stays in the table,
+    /// counted, flagged freed (safety clause 7: still reserved).
+    ///
+    /// # Safety: `seg` is in the LARGE table with `large_freed` set.
+    unsafe fn release_large(&self, seg: *mut SegmentHeader) -> bool {
+        // SAFETY: `seg` is a live LARGE reservation (caller); after a
+        // successful release it is not touched again, and the entry moved
+        // into its slot is another live header.
+        unsafe {
+            debug_assert!((*seg).large_freed);
+            let (slot, len) = ((*seg).slot as usize, (*seg).large_len);
+            let base = NonNull::new_unchecked(seg.cast::<u8>());
+            if !self.src().release(base, len) {
+                self.os_failures.add(1);
+                return false;
+            }
+            let t = self.large_table();
+            t.swap_remove(slot);
+            if let Some(moved) = t.get(slot) {
+                (*moved.as_ptr()).slot = slot as u32;
+            }
+            self.release_calls.add(1);
+            self.committed.sub(len);
+            self.reserved.sub(len);
+            true
         }
     }
 
@@ -909,12 +1229,15 @@ impl<P: PageSource> HeapInner<P> {
             seg.write(SegmentHeader {
                 magic: MAGIC_SEGMENT,
                 empty: false,
+                large_freed: false,
                 heap: (self as *const Self).cast(),
                 heap_id: self.id,
                 slot: slot as u32,
                 free_spans: DATA_MASK,
                 committed_free: 0,
                 queued: 0,
+                large_len: 0,
+                large_size: 0,
                 span: [const {
                     SpanMeta {
                         class: FREE_CLASS,
@@ -982,7 +1305,111 @@ impl<P: PageSource> HeapInner<P> {
                 self.sync(seg);
             }
         }
-        self.enforce_keep();
+        // A bulk-free guard defers the budget to its end (design §4.3).
+        if self.bulk_depth.get() == 0 {
+            self.enforce_keep();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Bulk free and trim (design §4.3)
+    // ------------------------------------------------------------------
+
+    /// Start a bulk-free scope (one more active guard).
+    pub(crate) fn begin_bulk(&self) {
+        self.check_not_in_source();
+        self.bulk_depth.set(self.bulk_depth.get() + 1);
+    }
+
+    /// End a bulk-free scope; when the last one ends, apply the keep budget
+    /// once (cached runs first, then queued spans per segment, merged by
+    /// address). Costs one branch when nothing was retired beyond the
+    /// budget.
+    pub(crate) fn end_bulk(&self) {
+        let d = self.bulk_depth.get();
+        debug_assert!(d > 0);
+        // Decremented first, so a panic in the pass leaves the heap out of
+        // bulk mode.
+        self.bulk_depth.set(d - 1);
+        if d == 1 {
+            self.enforce_keep();
+        }
+    }
+
+    /// Return every free committed span (design §4.3, `trim`), ignoring the
+    /// keep budget: evict every cached run, then in segment creation order
+    /// decommit each segment's committed free spans (queued, cached,
+    /// prefetched or left by a refused decommit) in address order, one
+    /// call per maximal contiguous range; release fully decommitted
+    /// segments beyond `keep_empty_segments`; retry the release of LARGE
+    /// reservations whose release was refused. Afterwards only spans of
+    /// live runs, header pages, live LARGE blocks and refused ranges stay
+    /// committed. Every refusal is counted; the debug assertion for them
+    /// fires once, after the whole pass.
+    pub(crate) fn trim(&self) {
+        self.check_not_in_source();
+        let mut refused = false;
+        // SAFETY: cached runs, table segments, queued spans and LARGE
+        // entries are live; table borrows are short and never span a
+        // `PageSource` call.
+        unsafe {
+            // 1. Cached runs become committed free spans (no call yet).
+            while let Some(m) = self.cache_head.get() {
+                let m = m.as_ptr();
+                self.cache_unlink(m);
+                let (seg, _, _) = self.free_run_spans(m);
+                self.sync(seg);
+            }
+            // 2. Every segment, in creation order.
+            let mut i = 0;
+            // (`map` copies the pointer out: no table borrow outlives the
+            // condition.)
+            while let Some(seg) = self.table().get(i).map(|e| e.seg.as_ptr()) {
+                let mut cf = (*seg).committed_free;
+                while cf != 0 {
+                    let lo = cf.trailing_zeros() as usize;
+                    let n = (cf >> lo).trailing_ones() as usize;
+                    let mask = range_mask(lo, n);
+                    cf &= !mask;
+                    let mut q = (*seg).queued & mask;
+                    while q != 0 {
+                        let s = q.trailing_zeros() as usize;
+                        q &= q - 1;
+                        self.fifo_unlink(meta(seg, s));
+                    }
+                    refused |= !self.decommit_range_quiet(seg, lo, n);
+                }
+                if (*seg).free_spans == DATA_MASK && (*seg).committed_free == 0 {
+                    if !(*seg).empty {
+                        (*seg).empty = true;
+                        self.empty_segments.add(1);
+                    }
+                    if self.empty_segments.get() > self.cfg.keep_empty_segments {
+                        if self.release_segment_quiet(seg) {
+                            // The next segment moved into slot `i`.
+                            continue;
+                        }
+                        refused = true;
+                    }
+                }
+                i += 1;
+            }
+            // 3. LARGE reservations whose release was refused.
+            let mut j = 0;
+            while let Some(seg) = self.large_table().get(j).map(|s| s.as_ptr()) {
+                if (*seg).large_freed {
+                    if self.release_large(seg) {
+                        // The last entry moved into slot `j`.
+                        continue;
+                    }
+                    refused = true;
+                }
+                j += 1;
+            }
+        }
+        if refused {
+            os_refused("decommit or release");
+        }
     }
 
     /// Return the spans of the empty run headed by `m` (on no list) to the
@@ -1136,6 +1563,17 @@ impl<P: PageSource> HeapInner<P> {
     /// # Safety: `seg` is live; the spans are free, committed and not
     /// queued; `n >= 1`.
     unsafe fn decommit_range(&self, seg: *mut SegmentHeader, lo: usize, n: usize) {
+        // SAFETY: forwarded (caller).
+        if !unsafe { self.decommit_range_quiet(seg, lo, n) } {
+            os_refused("decommit");
+        }
+    }
+
+    /// [`decommit_range`](Self::decommit_range) without the debug
+    /// assertion on refusal (still counted): returns whether it succeeded.
+    ///
+    /// # Safety: as for `decommit_range`.
+    unsafe fn decommit_range_quiet(&self, seg: *mut SegmentHeader, lo: usize, n: usize) -> bool {
         // SAFETY: the range lies in the live reservation (caller), and
         // `SPAN` is a multiple of the page size.
         unsafe {
@@ -1145,9 +1583,10 @@ impl<P: PageSource> HeapInner<P> {
                 self.committed.sub(n * SPAN);
                 (*seg).committed_free &= !range_mask(lo, n);
                 self.sync(seg);
+                true
             } else {
                 self.os_failures.add(1);
-                os_refused("decommit");
+                false
             }
         }
     }
@@ -1175,6 +1614,17 @@ impl<P: PageSource> HeapInner<P> {
     ///
     /// # Safety: `seg` is live, linked and holds no run.
     unsafe fn release_segment(&self, seg: *mut SegmentHeader) {
+        // SAFETY: forwarded (caller).
+        if !unsafe { self.release_segment_quiet(seg) } {
+            os_refused("release");
+        }
+    }
+
+    /// [`release_segment`](Self::release_segment) without the debug
+    /// assertion on refusal (still counted): returns whether it succeeded.
+    ///
+    /// # Safety: as for `release_segment`.
+    unsafe fn release_segment_quiet(&self, seg: *mut SegmentHeader) -> bool {
         // SAFETY: `seg` is live and linked (caller); after `release` it is
         // not touched again.
         unsafe {
@@ -1182,8 +1632,7 @@ impl<P: PageSource> HeapInner<P> {
             let base = NonNull::new_unchecked(seg.cast::<u8>());
             if !self.src().release(base, SEG) {
                 self.os_failures.add(1);
-                os_refused("release");
-                return;
+                return false;
             }
             // Keep creation order: shift the later segments down and
             // renumber them (O(segments), once per release syscall).
@@ -1198,14 +1647,28 @@ impl<P: PageSource> HeapInner<P> {
         self.reserved.sub(SEG);
         self.committed.sub(self.hdr_bytes);
         self.empty_segments.sub(1);
+        true
     }
 }
 
 impl<P: PageSource> Drop for HeapInner<P> {
-    /// Release every segment (live objects included: see `SpanHeap`'s
-    /// drop contract).
+    /// Release every segment and LARGE reservation (live objects included:
+    /// see `SpanHeap`'s drop contract).
     fn drop(&mut self) {
         let mut refused = false;
+        for seg in core::mem::take(self.large.get_mut()) {
+            // SAFETY: LARGE reservations are live; each is released once
+            // and not touched after (its length is read first).
+            unsafe {
+                let len = (*seg.as_ptr()).large_len;
+                if self.src().release(seg.cast(), len) {
+                    self.release_calls.add(1);
+                } else {
+                    self.os_failures.add(1);
+                    refused = true;
+                }
+            }
+        }
         let segs = core::mem::take(self.segs.get_mut());
         for e in segs {
             // SAFETY: table segments are live; each is released once and
