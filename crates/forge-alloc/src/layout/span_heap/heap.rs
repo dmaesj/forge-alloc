@@ -15,8 +15,7 @@ use forge_alloc_core::{AllocError, PageHint, PageSource};
 use super::class::{class_index, object_index, CAPACITY, CLASS_SIZE, NUM_CLASSES, RUN_SPANS};
 use super::segment::{
     first_fit, meta, range_mask, run_base, seg_of, span_base, SegmentHeader, SpanMeta, DATA_MASK,
-    FLAG_CACHED, FREE_CLASS, LARGE_CLASS, LARGE_GRAIN, MAGIC_LARGE, MAGIC_SEGMENT, SEG, SPAN,
-    SPANS, SPAN_SHIFT,
+    FREE_CLASS, LARGE_CLASS, LARGE_GRAIN, MAGIC_LARGE, MAGIC_SEGMENT, SEG, SPAN, SPANS, SPAN_SHIFT,
 };
 use super::{SpanHeapConfig, SpanHeapStats};
 
@@ -146,10 +145,14 @@ pub(crate) struct HeapInner<P: PageSource> {
     /// Per class, the cached empty run (design §4.2): kept whole when its
     /// last object is freed, reused by the next `new_run` of the class.
     cached: [Cell<Option<NonNull<SpanMeta>>>; NUM_CLASSES],
-    /// Every cached run, oldest first (eviction order), linked through the
-    /// run heads' `next` / `prev`.
-    cache_head: Cell<Option<NonNull<SpanMeta>>>,
-    cache_tail: Cell<Option<NonNull<SpanMeta>>>,
+    /// Per class, when its cached run was cached (`next_cache_age` at that
+    /// moment); meaningful only while `cached[c]` is set. The smallest age
+    /// is the oldest cached run, the next to evict. A stamp instead of a
+    /// linked list keeps caching and reusing a run to a few plain writes
+    /// (the transient-object cycle of design §4.2); eviction, which is
+    /// rare, scans the classes for the minimum.
+    cache_age: [Cell<u64>; NUM_CLASSES],
+    next_cache_age: Cell<u64>,
     /// Spans held by cached runs (they count toward `keep_committed_spans`).
     cached_spans: Counter,
     /// Runs built by `take_run` (a cache hit builds none). Test diagnostics.
@@ -231,8 +234,8 @@ impl<P: PageSource> HeapInner<P> {
             fifo_tail: Cell::new(None),
             fifo_len: Counter::default(),
             cached: [const { Cell::new(None) }; NUM_CLASSES],
-            cache_head: Cell::new(None),
-            cache_tail: Cell::new(None),
+            cache_age: [const { Cell::new(0) }; NUM_CLASSES],
+            next_cache_age: Cell::new(0),
             cached_spans: Counter::default(),
             #[cfg(test)]
             runs_built: Counter::default(),
@@ -404,18 +407,32 @@ impl<P: PageSource> HeapInner<P> {
             assert_eq!(self.fifo_tail.get(), prev, "FIFO tail");
             assert_eq!(n, queued_total, "FIFO length vs queued bitmaps");
             assert_eq!(n, self.fifo_len.get(), "fifo_len");
-            // Cache list.
-            let (mut spans, mut runs) = (0usize, 0usize);
-            let mut prev = None;
-            let mut cur = self.cache_head.get();
-            while let Some(m) = cur {
+            // Cached runs: one per class at most, on no list, with
+            // distinct ages below `next_cache_age`.
+            let mut spans = 0usize;
+            let mut ages = Vec::new();
+            for (c, slot) in self.cached.iter().enumerate() {
+                let Some(m) = slot.get() else { continue };
                 let m = m.as_ptr();
-                assert_eq!((*m).prev, prev, "cache prev link");
-                assert!((*m).flags & FLAG_CACHED != 0);
+                // On no list, or in place: the tail of `nonfull[c]`.
+                assert!((*m).next.is_none(), "cached run not a list tail");
+                if self.cached_in_place(m, c) {
+                    let mut t = self.nonfull[c].get();
+                    while let Some(n) = t.filter(|n| (*n.as_ptr()).next.is_some()) {
+                        t = (*n.as_ptr()).next;
+                    }
+                    assert_eq!(
+                        t,
+                        NonNull::new(m),
+                        "cached in place but not nonfull[{c}]'s tail"
+                    );
+                }
                 assert_eq!((*m).class, FREE_CLASS);
                 assert_eq!((*m).live, 0);
-                let c = (*m).bump as usize;
-                assert_eq!(self.cached[c].get(), NonNull::new(m), "cached[{c}]");
+                assert_eq!(((*m).bump, (*m).free_head), (0, 0), "cached run not reset");
+                let age = self.cache_age[c].get();
+                assert!(age < self.next_cache_age.get(), "cache age not yet issued");
+                ages.push(age);
                 let seg = seg_of(m);
                 let (h, k) = ((*m).idx as usize, (*m).run_spans as usize);
                 assert_eq!(k, RUN_SPANS[c] as usize);
@@ -429,17 +446,13 @@ impl<P: PageSource> HeapInner<P> {
                     assert_eq!((*meta(seg, i)).head_offset as usize, i - h);
                 }
                 spans += k;
-                runs += 1;
-                prev = NonNull::new(m);
-                cur = (*m).next;
             }
-            assert_eq!(self.cache_tail.get(), prev, "cache tail");
-            assert_eq!(spans, self.cached_spans.get(), "cached_spans");
-            assert_eq!(
-                runs,
-                self.cached.iter().filter(|c| c.get().is_some()).count(),
-                "cached[] vs cache list"
+            ages.sort_unstable();
+            assert!(
+                ages.windows(2).all(|w| w[0] < w[1]),
+                "cache ages not distinct"
             );
+            assert_eq!(spans, self.cached_spans.get(), "cached_spans");
             // Non-full lists.
             for (c, head) in self.nonfull.iter().enumerate() {
                 let mut prev = None;
@@ -447,8 +460,13 @@ impl<P: PageSource> HeapInner<P> {
                 while let Some(m) = cur {
                     let m = m.as_ptr();
                     assert_eq!((*m).prev, prev, "nonfull prev link");
-                    assert_eq!((*m).class as usize, c, "nonfull run class");
-                    assert!((*m).flags & FLAG_CACHED == 0);
+                    if self.cached[c].get() == NonNull::new(m) {
+                        // Cached in place (checked above).
+                        assert!((*m).next.is_none());
+                    } else {
+                        assert_eq!((*m).class as usize, c, "nonfull run class");
+                        assert!((*m).live > 0, "empty uncached run on nonfull");
+                    }
                     assert!((*m).live < CAPACITY[c], "full run on nonfull");
                     prev = NonNull::new(m);
                     cur = (*m).next;
@@ -520,7 +538,7 @@ impl<P: PageSource> HeapInner<P> {
             let fh = (*m).free_head;
             let obj = if fh != 0 {
                 let p = base.add((fh as usize - 1) * size);
-                let next = p.cast::<u16>().read();
+                let next = u32::from(p.cast::<u16>().read());
                 debug_assert!(next <= (*m).bump, "SpanHeap: corrupt free list");
                 (*m).free_head = next;
                 p
@@ -532,6 +550,12 @@ impl<P: PageSource> HeapInner<P> {
             };
             let live = (*m).live + 1;
             (*m).live = live;
+            // The first object of a run: if the run was cached in place
+            // (design §4.2), it is in use again. One predictable branch;
+            // the class load runs only for a run's first object.
+            if live == 1 && (*m).class == FREE_CLASS {
+                self.revive(m, c);
+            }
             if live == CAPACITY[c] {
                 // Full: `m` is the list head, pop it.
                 self.pop_nonfull(c, m);
@@ -564,8 +588,8 @@ impl<P: PageSource> HeapInner<P> {
             seg.cast::<u8>()
                 .with_addr(addr)
                 .cast::<u16>()
-                .write((*m).free_head);
-            (*m).free_head = idx as u16 + 1;
+                .write((*m).free_head as u16);
+            (*m).free_head = idx as u32 + 1;
             let live = (*m).live;
             (*m).live = live - 1;
             heap.in_use.sub(CLASS_SIZE[c] as usize);
@@ -777,7 +801,6 @@ impl<P: PageSource> HeapInner<P> {
                         live: 0,
                         bump: 0,
                         free_head: 0,
-                        flags: 0,
                         next: None,
                         prev: None,
                     }
@@ -1027,55 +1050,106 @@ impl<P: PageSource> HeapInner<P> {
     }
 
     /// Make the empty run headed by `m` (class `c`) its class's cached
-    /// run, the youngest in the cache list.
+    /// run, the youngest one (largest `cache_age`), reset so its next
+    /// object is object 0. The run either is on no list, or stays as the
+    /// tail of `nonfull[c]` (cached *in place*: no class is reached before
+    /// all the runs ahead of it are full, exactly as if it waited off the
+    /// list for `new_run`; the allocation that reaches it revives it, see
+    /// [`revive`](Self::revive)).
     ///
-    /// # Safety: `m` heads a live run of class `c` with `live == 0`, on no
-    /// list, and class `c` has no cached run.
+    /// # Safety: `m` heads a live run of class `c` with `live == 0`, either
+    /// on no list (its links `None`) or the tail of `nonfull[c]`; class `c`
+    /// has no cached run.
+    #[inline]
     unsafe fn cache_push(&self, m: *mut SpanMeta, c: usize) {
         // SAFETY: live span metadata (caller, list invariant).
         unsafe {
             debug_assert!(self.cached[c].get().is_none() && (*m).live == 0);
+            debug_assert!((*m).next.is_none());
             (*m).class = FREE_CLASS;
-            (*m).bump = c as u16;
-            (*m).flags |= FLAG_CACHED;
-            (*m).next = None;
-            (*m).prev = self.cache_tail.get();
-            match self.cache_tail.get() {
-                Some(t) => (*t.as_ptr()).next = NonNull::new(m),
-                None => self.cache_head.set(NonNull::new(m)),
-            }
-            self.cache_tail.set(NonNull::new(m));
+            (*m).bump = 0;
+            (*m).free_head = 0;
+            let age = self.next_cache_age.get();
+            self.next_cache_age.set(age + 1);
+            self.cache_age[c].set(age);
             self.cached[c].set(NonNull::new(m));
             self.cached_spans.add((*m).run_spans as usize);
         }
     }
 
-    /// Take the cached run `m` off the cache; returns its class. The run
-    /// still records `FREE_CLASS`: the caller either revives or frees it.
+    /// Take class `c`'s cached run `m` out of the cache. The run still
+    /// records `FREE_CLASS` and keeps its list position: the caller either
+    /// revives or frees it.
     ///
-    /// # Safety: `m` is a cached run.
-    unsafe fn cache_unlink(&self, m: *mut SpanMeta) -> usize {
+    /// # Safety: `m` is class `c`'s cached run.
+    #[inline]
+    unsafe fn cache_unlink(&self, m: *mut SpanMeta, c: usize) {
         // SAFETY: as in `cache_push`.
         unsafe {
-            debug_assert!((*m).flags & FLAG_CACHED != 0);
-            let c = (*m).bump as usize;
             debug_assert_eq!(self.cached[c].get(), NonNull::new(m));
-            let (next, prev) = ((*m).next, (*m).prev);
-            match prev {
-                Some(p) => (*p.as_ptr()).next = next,
-                None => self.cache_head.set(next),
-            }
-            match next {
-                Some(n) => (*n.as_ptr()).prev = prev,
-                None => self.cache_tail.set(prev),
-            }
-            (*m).next = None;
-            (*m).prev = None;
-            (*m).flags &= !FLAG_CACHED;
             self.cached[c].set(None);
             self.cached_spans.sub((*m).run_spans as usize);
-            c
         }
+    }
+
+    /// Whether class `c`'s cached run `m` is cached in place (the tail of
+    /// `nonfull[c]`) rather than on no list.
+    ///
+    /// # Safety: `m` is class `c`'s cached run.
+    #[inline]
+    unsafe fn cached_in_place(&self, m: *mut SpanMeta, c: usize) -> bool {
+        // SAFETY: live span metadata (caller).
+        unsafe { (*m).prev.is_some() || self.nonfull[c].get() == NonNull::new(m) }
+    }
+
+    /// Take class `c`'s cached run `m` out of the cache and off
+    /// `nonfull[c]` if it was cached in place, to free its spans
+    /// (eviction, `trim`). Placement is unaffected: a run cached in place
+    /// is the tail of its list, the last run that class would reach.
+    ///
+    /// # Safety: `m` is class `c`'s cached run.
+    unsafe fn uncache_off_list(&self, m: *mut SpanMeta, c: usize) {
+        // SAFETY: as in `cache_unlink`; `m` is on `nonfull[c]` if cached
+        // in place.
+        unsafe {
+            if self.cached_in_place(m, c) {
+                self.unlink_nonfull(c, m);
+            }
+            self.cache_unlink(m, c);
+        }
+    }
+
+    /// The allocation path just took the first object of run `m` (class
+    /// `c`, now `live == 1`): if `m` was cached in place, it is in use
+    /// again, so take it out of the cache. Its bump cursor and free list
+    /// were reset when it was cached.
+    ///
+    /// # Safety: `m` heads a live run of class `c` on `nonfull[c]` (or just
+    /// popped from it).
+    #[cold]
+    #[inline(never)]
+    unsafe fn revive(&self, m: *mut SpanMeta, c: usize) {
+        // SAFETY: live span metadata (caller).
+        unsafe {
+            debug_assert_eq!((*m).class, FREE_CLASS);
+            self.cache_unlink(m, c);
+            (*m).class = c as u8;
+        }
+    }
+
+    /// The oldest cached run (smallest `cache_age`) and its class: the
+    /// next to evict. O(classes); called only by the keep pass and `trim`.
+    #[cold]
+    fn oldest_cached(&self) -> Option<(NonNull<SpanMeta>, usize)> {
+        let mut best: Option<(u64, NonNull<SpanMeta>, usize)> = None;
+        for (c, (slot, age)) in self.cached.iter().zip(&self.cache_age).enumerate() {
+            if let Some(m) = slot.get() {
+                if best.is_none_or(|(a, _, _)| age.get() < a) {
+                    best = Some((age.get(), m, c));
+                }
+            }
+        }
+        best.map(|(_, m, c)| (m, c))
     }
 
     // ------------------------------------------------------------------
@@ -1087,15 +1161,16 @@ impl<P: PageSource> HeapInner<P> {
     #[cold]
     #[inline(never)]
     fn new_run(&self, c: usize) -> Result<NonNull<SpanMeta>, AllocError> {
-        // 0. The class's cached empty run: no search, no syscall.
+        // 0. The class's cached empty run: no search, no syscall. (A run
+        // cached in place is on `nonfull[c]`, which is empty here, so
+        // this one is on no list; it was reset when it was cached.)
         if let Some(m) = self.cached[c].get() {
             let m = m.as_ptr();
             // SAFETY: a cached run heads a live, empty run of class `c`.
             unsafe {
-                self.cache_unlink(m);
+                debug_assert!((*m).next.is_none() && (*m).prev.is_none());
+                self.cache_unlink(m, c);
                 (*m).class = c as u8;
-                (*m).bump = 0;
-                (*m).free_head = 0;
                 self.push_nonfull(c, m);
                 return Ok(NonNull::new_unchecked(m));
             }
@@ -1396,7 +1471,6 @@ impl<P: PageSource> HeapInner<P> {
                         live: 0,
                         bump: 0,
                         free_head: 0,
-                        flags: 0,
                         next: None,
                         prev: None,
                     }
@@ -1434,6 +1508,12 @@ impl<P: PageSource> HeapInner<P> {
     /// class has no cached run, `m` becomes it; otherwise its spans are
     /// freed and queued in the retire FIFO. Then the keep budget applies.
     ///
+    /// A run that becomes the cached run while it is the tail of
+    /// `nonfull[c]` stays there (cached in place): every run ahead of it
+    /// is allocated from first, exactly as when it waited off the list for
+    /// `new_run`, so placement is the same, and an object that keeps being
+    /// allocated and freed alone in its class makes no list change at all.
+    ///
     /// # Safety: `m` heads a live run with `live == 0`; `was_full` says
     /// whether it was full before the last free (then it is not on
     /// `nonfull[c]`).
@@ -1442,22 +1522,40 @@ impl<P: PageSource> HeapInner<P> {
     unsafe fn retire_run(&self, m: *mut SpanMeta, c: usize, was_full: bool) {
         // SAFETY: `m` is live span metadata of a live segment (caller).
         unsafe {
-            if !was_full {
-                self.unlink_nonfull(c, m);
-            }
             if self.cached[c].get().is_none() {
+                // A run that was full is on no list (its `next` is `None`).
+                if (*m).next.is_some() {
+                    self.unlink_nonfull(c, m);
+                }
                 self.cache_push(m, c);
             } else {
-                let (seg, h, k) = self.free_run_spans(m);
-                for i in h..h + k {
-                    self.fifo_push(meta(seg, i));
-                }
-                self.sync(seg);
+                self.retire_to_fifo(m, c, was_full);
             }
         }
         // A bulk-free guard defers the budget to its end (design §4.3).
-        if self.bulk_depth.get() == 0 {
+        if self.bulk_depth.get() == 0 && self.held() > self.cfg.keep_committed_spans {
             self.enforce_keep();
+        }
+    }
+
+    /// The `retire_run` case where class `c` already has a cached run:
+    /// free `m`'s spans and queue them in the retire FIFO. Kept out of
+    /// line so the caching case stays a small leaf.
+    ///
+    /// # Safety: as for `retire_run`.
+    #[cold]
+    #[inline(never)]
+    unsafe fn retire_to_fifo(&self, m: *mut SpanMeta, c: usize, was_full: bool) {
+        // SAFETY: `m` is live span metadata of a live segment (caller).
+        unsafe {
+            if !was_full {
+                self.unlink_nonfull(c, m);
+            }
+            let (seg, h, k) = self.free_run_spans(m);
+            for i in h..h + k {
+                self.fifo_push(meta(seg, i));
+            }
+            self.sync(seg);
         }
     }
 
@@ -1504,9 +1602,9 @@ impl<P: PageSource> HeapInner<P> {
         // `PageSource` call.
         unsafe {
             // 1. Cached runs become committed free spans (no call yet).
-            while let Some(m) = self.cache_head.get() {
+            while let Some((m, c)) = self.oldest_cached() {
                 let m = m.as_ptr();
-                self.cache_unlink(m);
+                self.uncache_off_list(m, c);
                 let (seg, _, _) = self.free_run_spans(m);
                 self.sync(seg);
             }
@@ -1625,8 +1723,10 @@ impl<P: PageSource> HeapInner<P> {
     ///
     /// The pass ends even when the source refuses: every queued step takes
     /// at least one span off the FIFO (a refused span stays committed-free,
-    /// unqueued), and every eviction takes a run off the cache list, which
+    /// unqueued), and every eviction takes a run out of the cache, which
     /// the pass never refills.
+    #[cold]
+    #[inline(never)]
     fn enforce_keep(&self) {
         let keep = self.cfg.keep_committed_spans;
         if self.held() <= keep {
@@ -1638,8 +1738,8 @@ impl<P: PageSource> HeapInner<P> {
             unsafe {
                 if let Some(s) = self.fifo_head.get() {
                     self.decommit_queued(seg_of(s.as_ptr()), self.held() - target);
-                } else if let Some(m) = self.cache_head.get() {
-                    self.evict(m.as_ptr());
+                } else if let Some((m, c)) = self.oldest_cached() {
+                    self.evict(m.as_ptr(), c);
                 } else {
                     break;
                 }
@@ -1655,11 +1755,11 @@ impl<P: PageSource> HeapInner<P> {
     /// decommits them in address order, so the run and adjacent queued
     /// spans of its segment share a call.
     ///
-    /// # Safety: `m` is a cached run.
-    unsafe fn evict(&self, m: *mut SpanMeta) {
+    /// # Safety: `m` is class `c`'s cached run.
+    unsafe fn evict(&self, m: *mut SpanMeta, c: usize) {
         // SAFETY: `m` heads a live, empty, cached run (caller).
         unsafe {
-            self.cache_unlink(m);
+            self.uncache_off_list(m, c);
             // May queue the segment's prefetched spans.
             let (seg, h, k) = self.free_run_spans(m);
             for i in h..h + k {

@@ -20,7 +20,7 @@ pub(crate) const MIN_ALIGN: usize = 16;
 /// Largest run, in spans.
 pub(crate) const MAX_RUN_SPANS: usize = 16;
 
-/// Most objects one run may hold (they are numbered with `u16`).
+/// Most objects one run may hold (the in-object free-list links are `u16`).
 pub(crate) const MAX_OBJECTS: usize = 4096;
 
 /// Classes up to and including 1024 B.
@@ -38,7 +38,7 @@ pub(crate) const CLASS_SIZE: [u32; NUM_CLASSES] = build_sizes();
 pub(crate) const RUN_SPANS: [u8; NUM_CLASSES] = build_run_spans();
 
 /// Objects per run for each class.
-pub(crate) const CAPACITY: [u16; NUM_CLASSES] = build_capacity();
+pub(crate) const CAPACITY: [u32; NUM_CLASSES] = build_capacity();
 
 /// `ceil(2^32 / class)`: turns "byte offset in the run" into "object index"
 /// with a multiply and a shift instead of a division (see [`object_index`]).
@@ -130,11 +130,11 @@ const fn build_run_spans() -> [u8; NUM_CLASSES] {
     t
 }
 
-const fn build_capacity() -> [u16; NUM_CLASSES] {
-    let mut t = [0u16; NUM_CLASSES];
+const fn build_capacity() -> [u32; NUM_CLASSES] {
+    let mut t = [0u32; NUM_CLASSES];
     let mut c = 0;
     while c < NUM_CLASSES {
-        t[c] = (RUN_SPANS[c] as usize * SPAN / CLASS_SIZE[c] as usize) as u16;
+        t[c] = (RUN_SPANS[c] as usize * SPAN / CLASS_SIZE[c] as usize) as u32;
         c += 1;
     }
     t

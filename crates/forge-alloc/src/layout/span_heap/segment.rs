@@ -50,19 +50,13 @@ pub(crate) const LARGE_CLASS: u8 = 0xFE;
 /// depend on the platform; design §5).
 pub(crate) const LARGE_GRAIN: usize = 4096;
 
-/// `SpanMeta::flags` of a run head: the run is empty and is its class's
-/// cached run (design §4.2). While cached, the head's `class` is
-/// [`FREE_CLASS`] (so a free into it fails the free path's class check)
-/// and its `bump` holds the class index.
-pub(crate) const FLAG_CACHED: u16 = 1;
-
 /// Per-span metadata. Only a run's head span carries the run fields; a
 /// continuation span carries `head_offset` (and `idx`); a free span
 /// carries `idx` and, while queued in the retire FIFO, the links.
 ///
-/// The `next` / `prev` links serve three lists that never overlap: a run
-/// head sits in its class's non-full list or, when it is a cached empty
-/// run, in the heap's cache list; a free span sits in the retire FIFO.
+/// The `next` / `prev` links serve two lists that never overlap: a run
+/// head with a free object sits in its class's non-full list; a free span
+/// sits in the retire FIFO. A cached empty run is on no list.
 #[repr(C, align(32))]
 pub(crate) struct SpanMeta {
     /// Class index of the run ([`FREE_CLASS`] for a free span).
@@ -74,12 +68,21 @@ pub(crate) struct SpanMeta {
     /// This span's index in its segment (fixed at segment creation).
     pub idx: u8,
     /// Objects allocated (head only).
-    pub live: u16,
-    /// Objects ever carved (lazy carving; head only).
-    pub bump: u16,
+    ///
+    /// `live`, `bump` and `free_head` are `u32` (they never exceed
+    /// [`MAX_OBJECTS`](super::class::MAX_OBJECTS)) so each has its own
+    /// aligned 4-byte slot. As `u16`s next to each other, the allocation
+    /// path stored `bump` with a 2-byte store and LLVM then loaded `live`
+    /// with a 4-byte load covering it, which cannot be store-forwarded and
+    /// stalled every carve from a fresh run (~16 ns per cycle in the
+    /// transient-object case, design §11).
+    pub live: u32,
+    /// Objects ever carved (lazy carving; head only). For a cached empty
+    /// run (its `class` is then [`FREE_CLASS`], so a free into it fails
+    /// the free path's class check), the run's class index instead.
+    pub bump: u32,
     /// 1-based index of the first free object, 0 = none (head only).
-    pub free_head: u16,
-    pub flags: u16,
+    pub free_head: u32,
     pub next: Option<NonNull<SpanMeta>>,
     pub prev: Option<NonNull<SpanMeta>>,
 }
