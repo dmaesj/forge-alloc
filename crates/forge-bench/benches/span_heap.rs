@@ -87,9 +87,25 @@ fn layouts(rng: &mut Rng, n: usize) -> Vec<NonZeroLayout> {
         .collect()
 }
 
+/// True under CodSpeed (`CODSPEED_ENV` is set by its runner; the
+/// `codspeed` crate checks the same variable). CodSpeed counts
+/// instructions under Valgrind, so the GiB-scale cases (the 1 GiB
+/// prefill, the 512 MiB fills, the 1400 MiB flush, the 1 GiB release
+/// heap), which measure page faults and syscalls, would only add minutes
+/// of setup and numbers it cannot see; it also skips `iter_custom` cases
+/// after their setup has run. Under CodSpeed they are not registered; the
+/// hot-path cases (mixed, churn, the empty-heap cycles) still gate
+/// regressions.
+fn under_codspeed() -> bool {
+    std::env::var_os("CODSPEED_ENV").is_some()
+}
+
 #[inline(always)]
 fn alloc<A: Allocator>(a: &A, l: NonZeroLayout) -> NonNull<u8> {
-    let p = a.allocate(l).unwrap().cast::<u8>();
+    let p = a
+        .allocate(l)
+        .unwrap_or_else(|_| panic!("span_heap bench: allocation of {} B failed", l.size()))
+        .cast::<u8>();
     // SAFETY: a fresh block of at least `l.size() >= 16` bytes.
     unsafe { p.as_ptr().write(1) };
     black_box(p)
@@ -225,7 +241,12 @@ fn bench_pingpong(c: &mut Criterion) {
     let big = NonZeroLayout::from_size_align(64 << 10, 8).unwrap();
     let fill_l = NonZeroLayout::from_size_align(1024, 8).unwrap();
     let cases = [("64b", small), ("64k", big)];
-    for prefill in [0, PREFILL] {
+    let prefills: &[usize] = if under_codspeed() {
+        &[0]
+    } else {
+        &[0, PREFILL]
+    };
+    for &prefill in prefills {
         let tag = if prefill == 0 {
             "empty"
         } else {
@@ -279,6 +300,9 @@ fn system_release_free() {
 }
 
 fn bench_fill(c: &mut Criterion) {
+    if under_codspeed() {
+        return;
+    }
     let mut g = c.benchmark_group("span_heap_fill_512mib");
     g.sample_size(10);
     // One element = one allocate (plus its later deallocate).
@@ -356,6 +380,9 @@ fn flush_fill<A: Allocator>(
 }
 
 fn bench_flush(c: &mut Criterion) {
+    if under_codspeed() {
+        return;
+    }
     let mut g = c.benchmark_group("span_heap_flush_1400mib");
     g.sample_size(10);
     g.sampling_mode(SamplingMode::Flat);
@@ -443,6 +470,9 @@ fn alloc_grouped<A: Allocator>(
 }
 
 fn bench_release(c: &mut Criterion) {
+    if under_codspeed() {
+        return;
+    }
     let mut g = c.benchmark_group("span_heap_release_256seg");
     g.sample_size(30);
     let l = NonZeroLayout::from_size_align(64 << 10, 8).unwrap();
