@@ -347,20 +347,32 @@ fn committed_span_in_later_segment_beats_free_span_in_earlier() {
 }
 
 /// Releasing a segment from the middle, then the front, of the segment
-/// table renumbers the later ones: placement stays in creation order and
-/// (debug builds) the table check in the run search passes.
+/// table keeps placement in creation order (as when releases renumbered a
+/// `slot` in every later header), and rewrites no header: every live
+/// segment keeps the `seq` it was created with, and a new segment gets the
+/// next one and goes after them. (Debug builds: the table check in the run
+/// search passes.)
 #[test]
-fn release_renumbers_segment_table() {
+fn release_keeps_creation_order_without_renumbering() {
+    use super::segment::{seg_of, SegmentHeader};
+    fn seq(p: NonNull<u8>) -> u64 {
+        let seg: *mut SegmentHeader = seg_of(p.as_ptr());
+        unsafe { (*seg).seq }
+    }
     let hp = HeapPages::new().explicit_commit();
     let h = SpanHeap::with_config(&hp, cfg(0, 0, 1));
     let l = lay(K64, 1);
     let mut ps: Vec<_> = (0..4 * 63).map(|_| alloc(&h, l)).collect();
     assert_eq!(h.stats().segments, 4);
-    // Empty segment 2 (slot 1): released.
+    let seqs = |ps: &[NonNull<u8>]| ps.chunks(63).map(|c| seq(c[0])).collect::<Vec<_>>();
+    assert_eq!(seqs(&ps), [0, 1, 2, 3]);
+    // Empty segment 2 (the middle): released.
     for p in ps.drain(63..126) {
         unsafe { h.deallocate(p, l) };
     }
     assert_eq!((h.stats().segments, h.stats().release_calls), (3, 1));
+    assert_eq!(seqs(&ps), [0, 2, 3]);
+    h.inner.check_invariants(true);
     // ps: seg 1 = 0..63, seg 3 = 63..126, seg 4 = 126..189.
     unsafe {
         h.deallocate(ps[150], l); // segment 4
@@ -370,26 +382,51 @@ fn release_renumbers_segment_table() {
     assert_eq!(alloc(&h, l), ps[5]);
     assert_eq!(alloc(&h, l), ps[100]);
     assert_eq!(alloc(&h, l), ps[150]);
-    // Empty segment 1 (slot 0): released; the other two shift down.
+    // Empty segment 1 (the front): released.
     for p in ps.drain(0..63) {
         unsafe { h.deallocate(p, l) };
     }
     assert_eq!((h.stats().segments, h.stats().release_calls), (2, 2));
+    assert_eq!(seqs(&ps), [2, 3]);
+    h.inner.check_invariants(true);
     unsafe {
         h.deallocate(ps[100], l); // segment 4
         h.deallocate(ps[10], l); // segment 3
     }
     assert_eq!(alloc(&h, l), ps[10]);
     assert_eq!(alloc(&h, l), ps[100]);
+    // Both full: a new segment, seq 4, placed after them.
+    ps.extend((0..63).map(|_| alloc(&h, l)));
+    assert_eq!(seqs(&ps), [2, 3, 4]);
+    unsafe {
+        h.deallocate(ps[130], l); // segment 5
+        h.deallocate(ps[70], l); // segment 4
+        h.deallocate(ps[20], l); // segment 3
+    }
+    assert_eq!(alloc(&h, l), ps[20]);
+    assert_eq!(alloc(&h, l), ps[70]);
+    assert_eq!(alloc(&h, l), ps[130]);
+    // Empty segment 4 (the middle again): released; 3 still precedes 5.
+    for p in ps.drain(63..126) {
+        unsafe { h.deallocate(p, l) };
+    }
+    assert_eq!(seqs(&ps), [2, 4]);
+    unsafe {
+        h.deallocate(ps[100], l); // segment 5
+        h.deallocate(ps[30], l); // segment 3
+    }
+    assert_eq!(alloc(&h, l), ps[30]);
+    assert_eq!(alloc(&h, l), ps[100]);
+    h.inner.check_invariants(true);
     check_pages(&h, &hp);
     for p in ps {
         unsafe { h.deallocate(p, l) };
     }
     assert_eq!(h.stats().segments, 0);
     assert_eq!(hp.live_reservations(), 0);
-    // And a fresh segment starts the table over.
+    // A fresh segment starts the table over, with the next seq.
     let p = alloc(&h, l);
-    assert_eq!(h.stats().segments, 1);
+    assert_eq!((h.stats().segments, seq(p)), (1, 5));
     unsafe { h.deallocate(p, l) };
 }
 
@@ -1444,19 +1481,20 @@ fn layout_mismatch_and_last_object_double_free_panic_cleanly() {
 }
 
 /// Two heaps fed the same operation sequence place every block at the same
-/// (segment slot, offset) and make the same syscalls, through cached-run
-/// reuse, eviction, merged decommits, segment release, LARGE blocks (slot
-/// in the LARGE table), bulk-free scopes and `trim`.
+/// (segment `seq`, LARGE table slot, offset) and make the same syscalls,
+/// through cached-run reuse, eviction, merged decommits, segment release,
+/// LARGE blocks, bulk-free scopes and `trim`.
 #[test]
 fn placement_is_deterministic_across_identical_runs() {
     use super::segment::{seg_of, SegmentHeader};
 
-    fn place(p: NonNull<u8>) -> (u32, usize) {
+    fn place(p: NonNull<u8>) -> (u64, u32, usize) {
         let seg: *mut SegmentHeader = seg_of(p.as_ptr());
-        (unsafe { (*seg).slot }, p.as_ptr() as usize & (SEG - 1))
+        let (seq, slot) = unsafe { ((*seg).seq, (*seg).large_slot) };
+        (seq, slot, p.as_ptr() as usize & (SEG - 1))
     }
 
-    fn run(config: SpanHeapConfig) -> (Vec<(u32, usize)>, SpanHeapStats, PageCalls) {
+    fn run(config: SpanHeapConfig) -> (Vec<(u64, u32, usize)>, SpanHeapStats, PageCalls) {
         let hp = HeapPages::new().explicit_commit();
         let h = SpanHeap::with_config(&hp, config);
         let mut x = 0x2545_F491_4F6C_DD1Du64;

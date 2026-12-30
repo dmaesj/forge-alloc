@@ -39,13 +39,15 @@ impl Counter {
     }
 }
 
-/// A segment-table entry: the segment and a copy of its `free_spans` /
-/// `committed_free` bitmaps (kept equal to the header's by
+/// A segment-table entry: the segment, its creation sequence number (the
+/// table's sort key, equal to the header's `seq`) and a copy of its
+/// `free_spans` / `committed_free` bitmaps (kept equal to the header's by
 /// [`HeapInner::sync`]), so the run search scans one dense array instead
 /// of loading headers 4 MiB apart.
 #[derive(Clone, Copy)]
 struct SegEntry {
     seg: NonNull<SegmentHeader>,
+    seq: u64,
     free: u64,
     cfree: u64,
 }
@@ -125,15 +127,18 @@ pub(crate) struct HeapInner<P: PageSource> {
     /// decommit or release call for small blocks.
     bulk_depth: Cell<usize>,
     /// Every LARGE reservation (live block, or freed with its release
-    /// refused), indexed by its header's `slot`. Accessed only through
+    /// refused), indexed by its header's `large_slot`. Accessed only through
     /// short borrows, like `segs`.
     large: UnsafeCell<Vec<NonNull<SegmentHeader>>>,
     cfg: SpanHeapConfig,
     pub(crate) id: u64,
-    /// The segment table: every live segment, in creation order, with a
-    /// copy of its span bitmaps (see [`SegEntry`]). Accessed only through
-    /// short borrows that never span a `PageSource` call or another borrow.
+    /// The segment table: every live segment, in creation order (sorted by
+    /// `seq`), with a copy of its span bitmaps (see [`SegEntry`]). Accessed
+    /// only through short borrows that never span a `PageSource` call or
+    /// another borrow.
     segs: UnsafeCell<Vec<SegEntry>>,
+    /// The `seq` the next segment gets.
+    next_seq: Cell<u64>,
     /// Retire FIFO (design §4.2): free committed spans, oldest first.
     fifo_head: Cell<Option<NonNull<SpanMeta>>>,
     fifo_tail: Cell<Option<NonNull<SpanMeta>>>,
@@ -221,6 +226,7 @@ impl<P: PageSource> HeapInner<P> {
             cfg,
             id,
             segs: UnsafeCell::new(Vec::new()),
+            next_seq: Cell::new(0),
             fifo_head: Cell::new(None),
             fifo_tail: Cell::new(None),
             fifo_len: Counter::default(),
@@ -320,8 +326,13 @@ impl<P: PageSource> HeapInner<P> {
             let mut queued_total = 0usize;
             let mut committed = 0usize;
             let mut empty = 0usize;
+            let mut last_seq = None;
             for e in self.table().iter() {
                 let seg = e.seg.as_ptr();
+                assert_eq!(e.seq, (*seg).seq, "entry seq vs header");
+                assert!(last_seq < Some(e.seq), "table not sorted by seq");
+                assert!(e.seq < self.next_seq.get(), "seq not yet issued");
+                last_seq = Some(e.seq);
                 let (free, cfree, q) = ((*seg).free_spans, (*seg).committed_free, (*seg).queued);
                 assert_eq!(free & !DATA_MASK, 0, "span 0 free");
                 assert_eq!(cfree & !free, 0, "committed_free not free");
@@ -330,7 +341,7 @@ impl<P: PageSource> HeapInner<P> {
                 committed +=
                     self.hdr_bytes + SPAN * ((DATA_MASK & !free) | cfree).count_ones() as usize;
                 let is_empty = free == DATA_MASK && cfree == 0;
-                assert_eq!((*seg).empty, is_empty, "empty flag (slot {})", (*seg).slot);
+                assert_eq!((*seg).empty, is_empty, "empty flag (seq {})", (*seg).seq);
                 empty += is_empty as usize;
                 for i in 1..SPANS {
                     let s = meta(seg, i);
@@ -346,7 +357,7 @@ impl<P: PageSource> HeapInner<P> {
             for (i, &seg) in self.large_table().iter().enumerate() {
                 let seg = seg.as_ptr();
                 assert_eq!((*seg).magic, MAGIC_LARGE, "LARGE magic (slot {i})");
-                assert_eq!((*seg).slot as usize, i, "LARGE slot");
+                assert_eq!((*seg).large_slot as usize, i, "LARGE slot");
                 assert_eq!((*seg).heap, (self as *const Self).cast(), "LARGE heap");
                 assert_eq!((*seg).heap_id, self.id);
                 let (len, size) = ((*seg).large_len, (*seg).large_size);
@@ -750,12 +761,13 @@ impl<P: PageSource> HeapInner<P> {
                 large_freed: false,
                 heap: (self as *const Self).cast(),
                 heap_id: self.id,
-                slot: slot as u32,
+                seq: 0,
                 free_spans: 0,
                 committed_free: 0,
                 queued: 0,
                 large_len: len,
                 large_size: cls,
+                large_slot: slot as u32,
                 span: [const {
                     SpanMeta {
                         class: LARGE_CLASS,
@@ -901,7 +913,7 @@ impl<P: PageSource> HeapInner<P> {
         // into its slot is another live header.
         unsafe {
             debug_assert!((*seg).large_freed);
-            let (slot, len) = ((*seg).slot as usize, (*seg).large_len);
+            let (slot, len) = ((*seg).large_slot as usize, (*seg).large_len);
             let base = NonNull::new_unchecked(seg.cast::<u8>());
             if !self.src().release(base, len) {
                 self.os_failures.add(1);
@@ -910,7 +922,7 @@ impl<P: PageSource> HeapInner<P> {
             let t = self.large_table();
             t.swap_remove(slot);
             if let Some(moved) = t.get(slot) {
-                (*moved.as_ptr()).slot = slot as u32;
+                (*moved.as_ptr()).large_slot = slot as u32;
             }
             self.release_calls.add(1);
             self.committed.sub(len);
@@ -1146,18 +1158,40 @@ impl<P: PageSource> HeapInner<P> {
     /// # Safety: `seg` is live and in the table.
     #[inline]
     unsafe fn sync(&self, seg: *mut SegmentHeader) {
-        // SAFETY: `seg` is live (caller); a short borrow of the table.
+        // SAFETY: `seg` is live and in the table (caller); a short borrow
+        // of the table.
         unsafe {
-            let e = &mut self.table()[(*seg).slot as usize];
-            debug_assert_eq!(e.seg.as_ptr(), seg);
+            let i = self.seg_index(seg);
+            let e = &mut self.table()[i];
             e.free = (*seg).free_spans;
             e.cfree = (*seg).committed_free;
         }
     }
 
-    /// Debug builds: every table entry matches its segment header (slot
-    /// and both bitmaps). The run search reads every entry, so a stale one
-    /// anywhere, not only the chosen one, would change placement.
+    /// Index of `seg`'s entry in the segment table: a binary search on
+    /// `seq` (the table is sorted by it), O(log segments).
+    ///
+    /// # Safety: `seg` is live and in the table.
+    #[inline]
+    unsafe fn seg_index(&self, seg: *mut SegmentHeader) -> usize {
+        // SAFETY: `seg` is live (caller); a short borrow of the table.
+        unsafe {
+            let seq = (*seg).seq;
+            let t = self.table();
+            match t.binary_search_by_key(&seq, |e| e.seq) {
+                Ok(i) => {
+                    debug_assert_eq!(t[i].seg.as_ptr(), seg);
+                    i
+                }
+                Err(_) => unreachable!("SpanHeap: segment not in its table"),
+            }
+        }
+    }
+
+    /// Debug builds: the table is sorted by `seq` and every entry matches
+    /// its segment header (`seq` and both bitmaps). The run search reads
+    /// every entry, so a stale one anywhere, not only the chosen one,
+    /// would change placement.
     ///
     /// # Safety: the table holds live segments only.
     #[inline]
@@ -1166,13 +1200,16 @@ impl<P: PageSource> HeapInner<P> {
         // table.
         #[cfg(debug_assertions)]
         unsafe {
-            for (i, e) in self.table().iter().enumerate() {
+            let t = self.table();
+            for (i, e) in t.iter().enumerate() {
                 let seg = e.seg.as_ptr();
                 assert!(
-                    (*seg).slot as usize == i
+                    (*seg).seq == e.seq
+                        && (i == 0 || t[i - 1].seq < e.seq)
                         && e.free == (*seg).free_spans
                         && e.cfree == (*seg).committed_free,
-                    "SpanHeap: segment table out of sync (slot {i})"
+                    "SpanHeap: segment table out of sync (index {i}, seq {})",
+                    e.seq
                 );
             }
         }
@@ -1331,8 +1368,9 @@ impl<P: PageSource> HeapInner<P> {
             // SAFETY: the whole live reservation.
             unsafe { self.src().advise(base, SEG, PageHint::NoHugePages) };
         }
-        // SAFETY: a short borrow of the table.
-        let slot = unsafe { self.table().len() };
+        // Larger than every `seq` in the table, so the push keeps it sorted.
+        let seq = self.next_seq.get();
+        self.next_seq.set(seq + 1);
         // SAFETY: the header pages are committed and writable; nothing else
         // refers to this memory yet.
         unsafe {
@@ -1342,12 +1380,13 @@ impl<P: PageSource> HeapInner<P> {
                 large_freed: false,
                 heap: (self as *const Self).cast(),
                 heap_id: self.id,
-                slot: slot as u32,
+                seq,
                 free_spans: DATA_MASK,
                 committed_free: 0,
                 queued: 0,
                 large_len: 0,
                 large_size: 0,
+                large_slot: 0,
                 span: [const {
                     SpanMeta {
                         class: FREE_CLASS,
@@ -1369,6 +1408,7 @@ impl<P: PageSource> HeapInner<P> {
             // Capacity reserved above: this push does not allocate.
             self.table().push(SegEntry {
                 seg: NonNull::new_unchecked(seg),
+                seq,
                 free: DATA_MASK,
                 cfree: 0,
             });
@@ -1720,19 +1760,17 @@ impl<P: PageSource> HeapInner<P> {
         // SAFETY: `seg` is live and linked (caller); after `release` it is
         // not touched again.
         unsafe {
-            let slot = (*seg).slot as usize;
+            // Found before the release: the header is gone after it.
+            let i = self.seg_index(seg);
             let base = NonNull::new_unchecked(seg.cast::<u8>());
             if !self.src().release(base, SEG) {
                 self.os_failures.add(1);
                 return false;
             }
-            // Keep creation order: shift the later segments down and
-            // renumber them (O(segments), once per release syscall).
-            let segs = self.table();
-            segs.remove(slot);
-            for (i, e) in segs.iter().enumerate().skip(slot) {
-                (*e.seg.as_ptr()).slot = i as u32;
-            }
+            // Keep creation order: the later entries shift down one (a
+            // contiguous move); their `seq`, and so every header, is
+            // unchanged.
+            self.table().remove(i);
         }
         self.release_calls.add(1);
         self.segments.sub(1);

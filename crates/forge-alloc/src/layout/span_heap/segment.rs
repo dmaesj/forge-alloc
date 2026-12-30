@@ -102,10 +102,11 @@ pub(crate) struct SegmentHeader {
     pub heap: *const (),
     /// The owning heap's [`id`](super::SpanHeap::id).
     pub heap_id: u64,
-    /// This segment's index in the heap's segment table (creation order;
-    /// renumbered when an earlier segment is released). For a LARGE
-    /// header, its index in the heap's LARGE table.
-    pub slot: u32,
+    /// Segments only: creation sequence number, unique in the heap and
+    /// increasing in creation order. The segment table is sorted by it, so
+    /// a binary search finds the segment's entry, and releasing a segment
+    /// rewrites no other header. 0 in a LARGE header.
+    pub seq: u64,
     /// Bit `i`: span `i` is not part of a run.
     pub free_spans: u64,
     /// Bit `i`: span `i` is free *and* committed.
@@ -119,13 +120,15 @@ pub(crate) struct SegmentHeader {
     pub large_len: usize,
     /// LARGE only: the block's in-use size, `round_up(size, LARGE_GRAIN)`.
     pub large_size: usize,
+    /// LARGE only: this reservation's index in the heap's LARGE table
+    /// (which swap-removes, so it changes for at most one other header).
+    pub large_slot: u32,
     /// Span metadata. In a LARGE header every entry is a [`LARGE_CLASS`]
     /// marker.
     pub span: [SpanMeta; SPANS],
 }
 const _: () = assert!(size_of::<SegmentHeader>() <= 4096);
 const _: () = assert!(size_of::<SegmentHeader>() <= SPAN);
-
 /// The segment containing `p` (any pointer into a segment, including into
 /// its header), keeping `p`'s provenance.
 #[inline(always)]

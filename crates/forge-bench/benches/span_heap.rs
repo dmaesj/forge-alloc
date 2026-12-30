@@ -18,12 +18,20 @@
 //! - `fill`: from a fresh allocator, allocate `FILL` 1 KiB blocks (512 MiB,
 //!   128 segments), then free them; measures the run-creation path as the
 //!   heap grows.
+//! - `release`: a heap of `RELEASE_SEGS` full segments of 64 KiB blocks;
+//!   inside a bulk-free guard, free every block of the `RELEASE_K` oldest
+//!   segments (the front of the segment table), then end the guard, which
+//!   decommits them and releases all but `keep_empty_segments`. Only the
+//!   frees and the guard's end are timed; the refill after each iteration
+//!   is not. Measures segment release out of a large table.
 //!
 //! Every block gets one byte written, as a real caller would.
 
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use forge_alloc::{Allocator, Deallocator, NonZeroLayout, OsPages, SpanHeap, System};
+use std::collections::VecDeque;
 use std::ptr::NonNull;
+use std::time::{Duration, Instant};
 
 const BATCH: usize = 4096;
 const LIVE: usize = 100_000;
@@ -250,11 +258,73 @@ fn bench_fill(c: &mut Criterion) {
     g.finish();
 }
 
+const RELEASE_SEGS: usize = 256;
+const RELEASE_K: usize = 8;
+/// Data spans per 4 MiB segment: 63 one-span (64 KiB) blocks fill one.
+const PER_SEG: usize = 63;
+const SEG: usize = 4 << 20;
+
+/// Allocate `n` blocks of `l` and append them to `segs`, one group per
+/// segment, in the order each segment is first used.
+fn alloc_grouped<A: Allocator>(
+    a: &A,
+    l: NonZeroLayout,
+    n: usize,
+    segs: &mut VecDeque<Vec<NonNull<u8>>>,
+) {
+    let mut fresh: Vec<(usize, Vec<NonNull<u8>>)> = Vec::new();
+    for _ in 0..n {
+        let p = alloc(a, l);
+        let base = p.as_ptr() as usize & !(SEG - 1);
+        match fresh.iter_mut().find(|(b, _)| *b == base) {
+            Some((_, g)) => g.push(p),
+            None => fresh.push((base, vec![p])),
+        }
+    }
+    segs.extend(fresh.into_iter().map(|(_, g)| g));
+}
+
+fn bench_release(c: &mut Criterion) {
+    let mut g = c.benchmark_group("span_heap_release_256seg");
+    g.sample_size(30);
+    let l = NonZeroLayout::from_size_align(64 << 10, 8).unwrap();
+    let heap = SpanHeap::new(OsPages::new());
+    let mut segs = VecDeque::new();
+    alloc_grouped(&heap, l, RELEASE_SEGS * PER_SEG, &mut segs);
+    assert_eq!(heap.stats().segments, RELEASE_SEGS);
+    g.bench_function(format!("front_{RELEASE_K}/span_heap"), |b| {
+        b.iter_custom(|iters| {
+            let mut total = Duration::ZERO;
+            for _ in 0..iters {
+                let victims: Vec<_> = segs.drain(..RELEASE_K).collect();
+                let t = Instant::now();
+                {
+                    let _guard = heap.bulk_free();
+                    for p in victims.iter().flatten() {
+                        // SAFETY: allocated with `l`, freed once.
+                        unsafe { heap.deallocate(*p, l) };
+                    }
+                }
+                total += t.elapsed();
+                let n = victims.iter().map(Vec::len).sum();
+                alloc_grouped(&heap, l, n, &mut segs);
+            }
+            total
+        })
+    });
+    for p in segs.into_iter().flatten() {
+        // SAFETY: allocated with `l`, freed once.
+        unsafe { heap.deallocate(p, l) };
+    }
+    g.finish();
+}
+
 criterion_group!(
     benches,
     bench_mixed,
     bench_churn,
     bench_pingpong,
-    bench_fill
+    bench_fill,
+    bench_release
 );
 criterion_main!(benches);
