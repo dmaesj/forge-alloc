@@ -80,7 +80,9 @@ struct Budgets {
 ///   [`committed_bytes`](Self::committed_bytes) and
 ///   [`is_committed`](Self::is_committed).
 ///
-/// Lookups are O(log n) in the number of live reservations.
+/// Each call does one O(log n) lookup in the number of live reservations
+/// plus O(range pages / 64) bitmap work; `reserved_bytes` and
+/// `committed_bytes` are O(1) running counters.
 ///
 /// `!Sync` (interior `Cell`/`RefCell` bookkeeping); share it between several
 /// consumers on one thread through `&HeapPages`, which is also a
@@ -91,6 +93,11 @@ pub struct HeapPages {
     explicit: bool,
     /// Live reservations keyed by base address.
     live: RefCell<BTreeMap<usize, Reservation>>,
+    /// Sum of `len` over `live` (kept in step so `reserved_bytes` is O(1)).
+    reserved: Cell<usize>,
+    /// Set bits across every `committed` bitmap in `live` (explicit mode;
+    /// kept in step so `committed_bytes` is O(1)).
+    committed_pages: Cell<usize>,
     calls: Cell<PageCalls>,
     budgets: Budgets,
 }
@@ -118,6 +125,8 @@ impl HeapPages {
             page,
             explicit: false,
             live: RefCell::new(BTreeMap::new()),
+            reserved: Cell::new(0),
+            committed_pages: Cell::new(0),
             calls: Cell::new(PageCalls::default()),
             budgets: Budgets::default(),
         }
@@ -144,7 +153,7 @@ impl HeapPages {
 
     /// Total bytes in live reservations.
     pub fn reserved_bytes(&self) -> usize {
-        self.live.borrow().values().map(|r| r.len).sum()
+        self.reserved.get()
     }
 
     /// Committed bytes across live reservations, in explicit-commit mode.
@@ -154,14 +163,7 @@ impl HeapPages {
         if !self.explicit {
             return None;
         }
-        let pages: usize = self
-            .live
-            .borrow()
-            .values()
-            .flat_map(|r| r.committed.iter())
-            .map(|w| w.count_ones() as usize)
-            .sum();
-        Some(pages * self.page)
+        Some(self.committed_pages.get() * self.page)
     }
 
     /// Whether every page of `[ptr, ptr + len)` is committed. In implicit
@@ -173,7 +175,7 @@ impl HeapPages {
         let Some((r, first)) = self.locate(&live, ptr, len) else {
             return false;
         };
-        !self.explicit || (first..first + len / self.page).all(|i| bit(&r.committed, i))
+        !self.explicit || word_masks(first, len / self.page).all(|(w, m)| r.committed[w] & m == m)
     }
 
     /// Let the next `n` successful `reserve` calls through, then fail every
@@ -220,6 +222,17 @@ impl HeapPages {
         self.calls.set(c);
     }
 
+    /// The first page index of the non-empty page-aligned range
+    /// `[p, p + len)` within the reservation at `base` of `r_len` bytes, if
+    /// the range lies inside it.
+    fn first_page(&self, p: usize, len: usize, base: usize, r_len: usize) -> Option<usize> {
+        if len == 0 || p % self.page != 0 || len % self.page != 0 {
+            return None;
+        }
+        let off = p - base;
+        (off <= r_len && len <= r_len - off).then_some(off / self.page)
+    }
+
     /// The reservation containing the non-empty page-aligned range
     /// `[ptr, ptr + len)`, and the range's first page index within it.
     fn locate<'a>(
@@ -229,12 +242,20 @@ impl HeapPages {
         len: usize,
     ) -> Option<(&'a Reservation, usize)> {
         let p = ptr.as_ptr().addr();
-        if len == 0 || p % self.page != 0 || len % self.page != 0 {
-            return None;
-        }
         let (&base, r) = live.range(..=p).next_back()?;
-        let off = p - base;
-        (off <= r.len && len <= r.len - off).then_some((r, off / self.page))
+        self.first_page(p, len, base, r.len).map(|first| (r, first))
+    }
+
+    /// [`locate`](Self::locate), mutably.
+    fn locate_mut<'a>(
+        &self,
+        live: &'a mut BTreeMap<usize, Reservation>,
+        ptr: NonNull<u8>,
+        len: usize,
+    ) -> Option<(&'a mut Reservation, usize)> {
+        let p = ptr.as_ptr().addr();
+        let (&base, r) = live.range_mut(..=p).next_back()?;
+        self.first_page(p, len, base, r.len).map(|first| (r, first))
     }
 
     /// Report a contract violation: panic, unless this thread is already
@@ -251,43 +272,57 @@ impl HeapPages {
         panic!("{msg}");
     }
 
-    /// Validate a range for `op`; on failure report a violation and return
-    /// `None`. On success return the containing reservation's base address
-    /// and the range's first page index.
-    fn check(&self, op: &str, ptr: NonNull<u8>, len: usize) -> Option<(usize, usize)> {
-        let live = self.live.borrow();
-        match self.locate(&live, ptr, len) {
-            Some((r, first)) => Some((r.base.as_ptr().addr(), first)),
-            None => {
-                drop(live);
-                let p = ptr.as_ptr().addr();
-                Self::violation(format_args!(
-                    "HeapPages::{op}: range {p:#x}+{len:#x} is empty, not page-aligned, \
-                     or not inside a live reservation"
-                ));
-                None
-            }
-        }
+    /// Report a bad range passed to `op`.
+    fn range_violation(op: &str, ptr: NonNull<u8>, len: usize) {
+        let p = ptr.as_ptr().addr();
+        Self::violation(format_args!(
+            "HeapPages::{op}: range {p:#x}+{len:#x} is empty, not page-aligned, \
+             or not inside a live reservation"
+        ));
     }
 
-    /// Set or clear the commit bits of pages `first..first + n` in the
-    /// reservation at `base` (explicit mode only).
-    fn mark(&self, base: usize, first: usize, n: usize, committed: bool) {
-        if !self.explicit {
-            return;
+    /// Validate a range for `op`; on failure report a violation and return
+    /// `false`.
+    fn check(&self, op: &str, ptr: NonNull<u8>, len: usize) -> bool {
+        let ok = self.locate(&self.live.borrow(), ptr, len).is_some();
+        if !ok {
+            Self::range_violation(op, ptr, len);
         }
+        ok
+    }
+
+    /// `commit` / `decommit` bookkeeping with a single map lookup: validate
+    /// the range for `op` (reporting a violation on failure), spend one unit
+    /// of `budget`, and in explicit mode set (`committed`) or clear the
+    /// range's commit bits. `false` if refused or out of budget, with
+    /// nothing changed.
+    fn apply(
+        &self,
+        op: &str,
+        ptr: NonNull<u8>,
+        len: usize,
+        budget: &Cell<Option<usize>>,
+        committed: bool,
+    ) -> bool {
         let mut live = self.live.borrow_mut();
-        let r = live
-            .get_mut(&base)
-            .expect("reservation located just before");
-        for i in first..first + n {
-            let (w, b) = (i / 64, i % 64);
-            if committed {
-                r.committed[w] |= 1 << b;
-            } else {
-                r.committed[w] &= !(1 << b);
-            }
+        let Some((r, first)) = self.locate_mut(&mut live, ptr, len) else {
+            drop(live);
+            Self::range_violation(op, ptr, len);
+            return false;
+        };
+        if !Self::take(budget) {
+            return false;
         }
+        if self.explicit {
+            let changed = mark(&mut r.committed, first, len / self.page, committed);
+            let pages = self.committed_pages.get();
+            self.committed_pages.set(if committed {
+                pages + changed
+            } else {
+                pages - changed
+            });
+        }
+        true
     }
 
     /// `reserve` without the failure counter; see [`PageSource::reserve`].
@@ -319,14 +354,41 @@ impl HeapPages {
                 committed,
             },
         );
+        self.reserved.set(self.reserved.get() + len);
         self.bump(|c| c.reserve += 1);
         Ok(base)
     }
 }
 
-/// Whether bit `i` of `bits` is set.
-fn bit(bits: &[u64], i: usize) -> bool {
-    bits[i / 64] & (1 << (i % 64)) != 0
+/// The words of a page bitmap covering pages `first..first + n` (`n > 0`),
+/// each with the mask of the range's bits in it.
+fn word_masks(first: usize, n: usize) -> impl Iterator<Item = (usize, u64)> {
+    debug_assert!(n > 0);
+    let last = first + n - 1;
+    let (w0, w1) = (first / 64, last / 64);
+    (w0..=w1).map(move |w| {
+        let lo = if w == w0 { first % 64 } else { 0 };
+        let hi = if w == w1 { last % 64 } else { 63 };
+        // Bits lo..=hi; `hi - lo` is in 0..=63, so the shift is in range.
+        (w, (u64::MAX >> (63 - (hi - lo))) << lo)
+    })
+}
+
+/// Set (`on`) or clear the bits of pages `first..first + n` (`n > 0`);
+/// return how many bits changed.
+fn mark(bits: &mut [u64], first: usize, n: usize, on: bool) -> usize {
+    let mut changed = 0;
+    for (w, m) in word_masks(first, n) {
+        let word = &mut bits[w];
+        if on {
+            changed += (m & !*word).count_ones() as usize;
+            *word |= m;
+        } else {
+            changed += (m & *word).count_ones() as usize;
+            *word &= !m;
+        }
+    }
+    changed
 }
 
 // SAFETY: the `NonNull`s in `live` are the bases of global-allocator blocks
@@ -378,54 +440,51 @@ unsafe impl PageSource for HeapPages {
     }
 
     unsafe fn commit(&self, ptr: NonNull<u8>, len: usize) -> Result<(), AllocError> {
-        let Some((base, first)) = self.check("commit", ptr, len) else {
-            self.bump(|c| c.commit_failed += 1);
-            return Err(AllocError);
-        };
-        if !Self::take(&self.budgets.commit) {
+        if !self.apply("commit", ptr, len, &self.budgets.commit, true) {
             self.bump(|c| c.commit_failed += 1);
             return Err(AllocError);
         }
-        self.mark(base, first, len / self.page, true);
         self.bump(|c| c.commit += 1);
         Ok(())
     }
 
     unsafe fn decommit(&self, ptr: NonNull<u8>, len: usize) -> bool {
-        let Some((base, first)) = self.check("decommit", ptr, len) else {
-            self.bump(|c| c.decommit_failed += 1);
-            return false;
-        };
-        if !Self::take(&self.budgets.decommit) {
+        if !self.apply("decommit", ptr, len, &self.budgets.decommit, false) {
             self.bump(|c| c.decommit_failed += 1);
             return false;
         }
         // SAFETY: checked to lie inside a live block we own; the caller
         // guarantees no live object overlaps it.
         unsafe { core::ptr::write_bytes(ptr.as_ptr(), Self::POISON, len) };
-        self.mark(base, first, len / self.page, false);
         self.bump(|c| c.decommit += 1);
         true
     }
 
     unsafe fn release(&self, ptr: NonNull<u8>, len: usize) -> bool {
+        use alloc::collections::btree_map::Entry;
         let p = ptr.as_ptr().addr();
         let mut live = self.live.borrow_mut();
-        if live.get(&p).map(|r| r.len) != Some(len) {
-            drop(live);
-            Self::violation(format_args!(
-                "HeapPages::release: {p:#x}+{len:#x} is not a live reservation"
-            ));
-            self.bump(|c| c.release_failed += 1);
-            return false;
-        }
+        let entry = match live.entry(p) {
+            Entry::Occupied(e) if e.get().len == len => e,
+            _ => {
+                drop(live);
+                Self::violation(format_args!(
+                    "HeapPages::release: {p:#x}+{len:#x} is not a live reservation"
+                ));
+                self.bump(|c| c.release_failed += 1);
+                return false;
+            }
+        };
         if !Self::take(&self.budgets.release) {
             drop(live);
             self.bump(|c| c.release_failed += 1);
             return false;
         }
-        let r = live.remove(&p).expect("checked present above");
+        let r = entry.remove();
         drop(live);
+        self.reserved.set(self.reserved.get() - r.len);
+        let pages: usize = r.committed.iter().map(|w| w.count_ones() as usize).sum();
+        self.committed_pages.set(self.committed_pages.get() - pages);
         // SAFETY: allocated in `reserve` with exactly this size and alignment;
         // `r.base` carries the allocation's provenance.
         unsafe {
@@ -444,7 +503,7 @@ unsafe impl PageSource for HeapPages {
     }
 
     unsafe fn advise(&self, ptr: NonNull<u8>, len: usize, _hint: PageHint) {
-        if self.check("advise", ptr, len).is_some() {
+        if self.check("advise", ptr, len) {
             self.bump(|c| c.advise += 1);
         }
     }
@@ -650,6 +709,94 @@ mod tests {
                 assert!(hp.release(p, 2 * 4096));
             }
         }
+    }
+
+    /// Committed pages recomputed from the bitmaps (the running counter's
+    /// reference value).
+    fn recount(hp: &HeapPages) -> usize {
+        hp.live
+            .borrow()
+            .values()
+            .flat_map(|r| r.committed.iter())
+            .map(|w| w.count_ones() as usize)
+            .sum()
+    }
+
+    /// Word-wise masks agree with a per-bit model for every range shape:
+    /// inside one word, ending or starting on a word boundary, spanning
+    /// several words.
+    #[test]
+    fn word_masks_match_per_bit_model() {
+        const PAGES: usize = 200;
+        let mut bits = [0u64; PAGES.div_ceil(64)];
+        let mut model = [false; PAGES];
+        // xorshift: deterministic, cheap under MIRI.
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = |m: usize| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s % m as u64) as usize
+        };
+        let edge = [(0, 64), (63, 1), (63, 2), (64, 64), (0, PAGES), (127, 73)];
+        for step in 0..300 {
+            let (first, n) = match edge.get(step) {
+                Some(&e) => e,
+                None => {
+                    let first = rnd(PAGES);
+                    (first, 1 + rnd(PAGES - first))
+                }
+            };
+            let on = step % 3 != 2;
+            let expect = model[first..first + n].iter().filter(|&&b| b != on).count();
+            assert_eq!(mark(&mut bits, first, n, on), expect, "{first}+{n}");
+            model[first..first + n].fill(on);
+            for (i, &b) in model.iter().enumerate() {
+                assert_eq!(bits[i / 64] & (1 << (i % 64)) != 0, b, "page {i}");
+            }
+            let f2 = rnd(PAGES);
+            let n2 = 1 + rnd(PAGES - f2);
+            let all = word_masks(f2, n2).all(|(w, m)| bits[w] & m == m);
+            assert_eq!(all, model[f2..f2 + n2].iter().all(|&b| b));
+        }
+    }
+
+    /// The running `committed_bytes` / `reserved_bytes` counters equal the
+    /// values recomputed from the live reservations through commits,
+    /// decommits, failed calls and releases.
+    #[test]
+    fn running_counters_match_recomputed_values() {
+        let hp = HeapPages::new().explicit_commit();
+        let check = |hp: &HeapPages| {
+            assert_eq!(hp.committed_bytes(), Some(recount(hp) * 4096));
+            let reserved: usize = hp.live.borrow().values().map(|r| r.len).sum();
+            assert_eq!(hp.reserved_bytes(), reserved);
+        };
+        let a = hp.reserve(130 * 4096, 4096).unwrap();
+        let b = hp.reserve(3 * 4096, 4096).unwrap();
+        check(&hp);
+        unsafe {
+            hp.commit(at(a, 10 * 4096), 100 * 4096).unwrap();
+            hp.commit(at(a, 60 * 4096), 70 * 4096).unwrap(); // overlaps
+            hp.commit(b, 3 * 4096).unwrap();
+            check(&hp);
+            assert!(hp.decommit(at(a, 63 * 4096), 2 * 4096));
+            assert!(hp.decommit(at(a, 0), 4096)); // never committed
+            check(&hp);
+            hp.fail_commit_after(Some(0));
+            assert!(hp.commit(a, 4096).is_err());
+            hp.fail_commit_after(None);
+            hp.fail_decommit_after(Some(0));
+            assert!(!hp.decommit(b, 4096));
+            hp.fail_decommit_after(None);
+            check(&hp);
+            assert!(hp.release(a, 130 * 4096));
+            check(&hp);
+            assert_eq!(hp.committed_bytes(), Some(3 * 4096));
+            assert!(hp.release(b, 3 * 4096));
+        }
+        check(&hp);
+        assert_eq!(hp.reserved_bytes(), 0);
     }
 
     #[test]

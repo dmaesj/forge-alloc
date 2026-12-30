@@ -13,11 +13,16 @@ use super::mmap::{capture_os_error, capture_synthetic_einval, page_size};
 ///
 /// | op | Linux / other Unix | Windows |
 /// |---|---|---|
-/// | `reserve` | `mmap(PROT_READ\|PROT_WRITE, MAP_PRIVATE\|MAP_ANONYMOUS[\|MAP_NORESERVE])` of `len + align`, then `munmap` the unaligned head and tail | `VirtualAlloc(MEM_RESERVE)` of `len + align`, `VirtualFree(MEM_RELEASE)`, then `VirtualAlloc(MEM_RESERVE)` of exactly `len` at the aligned address; retried if another thread takes the address in between |
+/// | `reserve` | `mmap(PROT_READ\|PROT_WRITE, MAP_PRIVATE\|MAP_ANONYMOUS[\|MAP_NORESERVE])` of exactly `len`, kept if already aligned; otherwise `mmap` of `len + align`, then `munmap` the unaligned head and tail | `VirtualAlloc(MEM_RESERVE)` of exactly `len`, kept if already aligned; otherwise `VirtualAlloc(MEM_RESERVE)` of `len + align`, `VirtualFree(MEM_RELEASE)`, then `VirtualAlloc(MEM_RESERVE)` of exactly `len` at the aligned address, retried if another thread takes the address in between |
 /// | `commit` | no-op (demand paging; [`commit_is_implicit`](PageSource::commit_is_implicit) is `true`) | `VirtualAlloc(MEM_COMMIT, PAGE_READWRITE)` |
 /// | `decommit` | Linux: `madvise(MADV_DONTNEED)`, RSS drops at once. macOS / BSD: `madvise(MADV_FREE)`, reclaimed lazily. Other Unix: `MADV_DONTNEED` | `VirtualFree(MEM_DECOMMIT)`: drops the commit charge, unlike `MEM_RESET` |
 /// | `release` | `munmap` | `VirtualFree(MEM_RELEASE)` |
 /// | `advise(NoHugePages)` | Linux / Android: `madvise(MADV_NOHUGEPAGE)`. Other Unix: no-op | no-op |
+///
+/// `reserve` tries the exact-`len` reservation first only when it is likely
+/// to land aligned (`align` is the page size, `align` is at most the Windows
+/// 64 KiB allocation granularity, or `len` is a multiple of `align`, as for
+/// equal-sized segments); a hit costs one syscall.
 ///
 /// # Why not `PROT_NONE` + `mprotect` on Unix
 ///
@@ -87,6 +92,75 @@ fn reserve_total(len: usize, align: usize, page: usize) -> Option<usize> {
         .filter(|&total| total <= isize::MAX as usize)
 }
 
+/// Whether `reserve` should first try a plain `len`-byte reservation and keep
+/// it if it happens to be `align`-aligned (one syscall instead of two to
+/// four). Correctness never depends on the answer: a misaligned result is
+/// given back and the over-reservation path runs.
+///
+/// - `align == page`: every mapping is page-aligned, so the try always hits.
+/// - Windows, `align <= 64 KiB`: reservations are aligned to the 64 KiB
+///   allocation granularity, so the try always hits.
+/// - `len % align == 0`: the kernel tends to place a new mapping right next
+///   to the previous one (Linux top-down, Windows bottom-up), so after one
+///   aligned reservation of a multiple of `align` the next is usually
+///   aligned too (the `SEG`-sized segment pattern).
+///
+/// Otherwise (`len` not a multiple of `align`, e.g. a one-off large
+/// mapping) the try would usually miss and cost two extra syscalls, so it is
+/// skipped.
+#[inline]
+fn try_exact_first(len: usize, align: usize, page: usize) -> bool {
+    align == page || len % align == 0 || (cfg!(windows) && align <= 64 << 10)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Test-only count of reservations satisfied by the exact first try.
+    static EXACT_HITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[inline]
+fn count_exact_hit() {
+    #[cfg(test)]
+    EXACT_HITS.with(|c| c.set(c.get() + 1));
+}
+
+/// `mmap` an anonymous private read-write mapping of `len` bytes at an
+/// address of the kernel's choosing. `None` on failure, with the error
+/// recorded. Never returns null.
+#[cfg(unix)]
+fn unix_mmap(len: usize) -> Option<*mut libc::c_void> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+    // SAFETY: anonymous private mapping with a null hint and non-zero
+    // length; the result is checked against MAP_FAILED.
+    let raw = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            flags,
+            -1,
+            0,
+        )
+    };
+    if raw == libc::MAP_FAILED {
+        capture_os_error();
+        return None;
+    }
+    if raw.is_null() {
+        // Only possible with `vm.mmap_min_addr = 0`, and then an aligned
+        // window could start at address 0, which `NonNull` forbids.
+        // SAFETY: `[raw, raw + len)` is the mapping just created.
+        unsafe { libc::munmap(raw, len) };
+        capture_synthetic_einval();
+        return None;
+    }
+    Some(raw)
+}
+
 // SAFETY: see the per-method comments. `reserve` returns an `align`-aligned
 // range of exactly `len` bytes that the kernel will not hand out again until
 // it is unmapped; commit/decommit/release act only on the ranges given.
@@ -102,34 +176,24 @@ unsafe impl PageSource for OsPages {
             capture_synthetic_einval();
             return Err(AllocError);
         };
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
-        // SAFETY: anonymous private mapping with a null hint and non-zero
-        // length; the result is checked against MAP_FAILED.
-        let raw = unsafe {
-            libc::mmap(
-                core::ptr::null_mut(),
-                total,
-                libc::PROT_READ | libc::PROT_WRITE,
-                flags,
-                -1,
-                0,
-            )
+        if try_exact_first(len, align, page_size()) {
+            if let Some(p) = unix_mmap(len) {
+                if p as usize % align == 0 {
+                    count_exact_hit();
+                    // SAFETY: `unix_mmap` never returns null.
+                    return Ok(unsafe { NonNull::new_unchecked(p as *mut u8) });
+                }
+                // Misaligned: give it back and over-reserve instead.
+                // SAFETY: `[p, p + len)` is the mapping just created and
+                // nothing references it.
+                unsafe { libc::munmap(p, len) };
+            }
+            // A failed exact attempt falls through: the over-reservation
+            // below then fails too (recording its own error), or succeeds.
+        }
+        let Some(raw) = unix_mmap(total) else {
+            return Err(AllocError);
         };
-        if raw == libc::MAP_FAILED {
-            capture_os_error();
-            return Err(AllocError);
-        }
-        if raw.is_null() {
-            // Only possible with `vm.mmap_min_addr = 0`, and then the aligned
-            // window would start at address 0, which `NonNull` forbids.
-            // SAFETY: `[raw, raw + total)` is the mapping just created.
-            unsafe { libc::munmap(raw, total) };
-            capture_synthetic_einval();
-            return Err(AllocError);
-        }
         let raw_addr = raw as usize;
         // `raw` is page-aligned and `total = len + align`, so the aligned
         // window `[aligned, aligned + len)` lies inside `[raw, raw + total)`:
@@ -183,6 +247,23 @@ unsafe impl PageSource for OsPages {
             capture_synthetic_einval();
             return Err(AllocError);
         };
+        if try_exact_first(len, align, page_size()) {
+            // SAFETY: a null base with MEM_RESERVE picks a fresh range; the
+            // result is checked for null.
+            let p = unsafe { VirtualAlloc(core::ptr::null(), len, MEM_RESERVE, PAGE_READWRITE) };
+            if !p.is_null() {
+                if p as usize % align == 0 {
+                    count_exact_hit();
+                    // SAFETY: non-null.
+                    return Ok(unsafe { NonNull::new_unchecked(p as *mut u8) });
+                }
+                // Misaligned: give it back and over-reserve instead.
+                // SAFETY: `p` is the base of the reservation just made.
+                unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+            }
+            // A failed exact attempt falls through: the over-reservation
+            // below then fails too (recording its own error), or succeeds.
+        }
         // Windows cannot trim a reservation, so find an aligned address by
         // over-reserving, release it, and re-reserve exactly `len` there.
         // Another thread can take the address in between; retry a bounded
@@ -492,6 +573,69 @@ mod tests {
             *p.as_ptr().add(SEG - 1) = 6;
             assert!(os.release(p, SEG));
         }
+    }
+
+    fn exact_hits() -> usize {
+        EXACT_HITS.with(|c| c.get())
+    }
+
+    /// When the plain mapping is guaranteed aligned (`align == page`, or on
+    /// Windows `align <= 64 KiB`), `reserve` is always a single syscall.
+    #[test]
+    fn page_aligned_reserve_takes_the_exact_path() {
+        let os = OsPages::new();
+        let page = os.page_size();
+        let mut aligns = vec![page];
+        if cfg!(windows) {
+            aligns.push(64 << 10);
+        }
+        for align in aligns {
+            for len in [page, 3 * page, 17 * page] {
+                let before = exact_hits();
+                let p = os.reserve(len, align).unwrap();
+                assert_eq!(exact_hits(), before + 1, "len {len:#x} align {align:#x}");
+                assert_eq!(p.as_ptr() as usize % align, 0);
+                // SAFETY: (p, len) is the live reservation just made.
+                assert!(unsafe { os.release(p, len) });
+            }
+        }
+    }
+
+    /// The `SEG` pattern: many live `SEG`-aligned `SEG`-sized reservations.
+    /// Every result is aligned and distinct whichever path produced it.
+    #[test]
+    fn many_segment_reservations_are_aligned_and_distinct() {
+        let os = OsPages::new();
+        let before = exact_hits();
+        let ps: Vec<_> = (0..64).map(|_| os.reserve(SEG, SEG).unwrap()).collect();
+        let hits = exact_hits() - before;
+        let mut addrs: Vec<usize> = ps.iter().map(|p| p.as_ptr() as usize).collect();
+        addrs.sort_unstable();
+        for w in addrs.windows(2) {
+            assert!(w[1] - w[0] >= SEG, "overlapping reservations");
+        }
+        for &p in &ps {
+            assert_eq!(p.as_ptr() as usize % SEG, 0);
+            // Commit and touch both ends: the whole window is reserved.
+            // SAFETY: page-aligned sub-ranges of the live reservation.
+            unsafe {
+                os.commit(p, SEG).unwrap();
+                p.as_ptr().write(1);
+                p.as_ptr().add(SEG - 1).write(1);
+                assert!(os.release(p, SEG));
+            }
+        }
+        std::eprintln!("SEG reserves via exact path: {hits}/64");
+    }
+
+    #[test]
+    fn try_exact_first_policy() {
+        let page = 4096;
+        assert!(try_exact_first(3 * page, page, page));
+        assert!(try_exact_first(SEG, SEG, page));
+        assert!(try_exact_first(2 * SEG, SEG, page));
+        assert!(!try_exact_first(SEG + page, SEG, page));
+        assert_eq!(try_exact_first(page, 64 << 10, page), cfg!(windows));
     }
 
     #[test]
