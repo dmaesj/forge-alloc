@@ -50,19 +50,6 @@ struct SegEntry {
     cfree: u64,
 }
 
-/// Report an OS refusal (`decommit` / `release` returned `false`): a debug
-/// assertion, skipped while the thread is already unwinding (a second
-/// panic would abort). Called only after the heap's bookkeeping is
-/// consistent again.
-#[cold]
-fn os_refused(what: &str) {
-    #[cfg(feature = "std")]
-    if std::thread::panicking() {
-        return;
-    }
-    debug_assert!(false, "SpanHeap: the page source refused a {what}");
-}
-
 /// The free path's class check failed: `found` is the class recorded for
 /// the run, which differs from the class of the layout passed to
 /// `deallocate`. Panics in every build, before any counter changes.
@@ -119,6 +106,11 @@ pub(crate) struct HeapInner<P: PageSource> {
     /// points check this flag and panic instead of corrupting the heap.
     #[cfg(debug_assertions)]
     in_source: Cell<bool>,
+    /// Debug only: set while `SpanHeap::resize` frees the old block of a
+    /// move, so a refusal there cannot panic after the new block exists
+    /// (the caller would then free the old block a second time).
+    #[cfg(debug_assertions)]
+    quiet_refusals: Cell<bool>,
     /// `pages.commit_is_implicit()`, cached (constant by contract).
     implicit: bool,
     /// Committed bytes at the start of each segment for its header (page
@@ -169,6 +161,35 @@ pub(crate) struct HeapInner<P: PageSource> {
 }
 
 impl<P: PageSource> HeapInner<P> {
+    /// Report an OS refusal (`decommit` / `release` returned `false`): a
+    /// debug assertion, skipped while the thread is already unwinding (a
+    /// second panic would abort) and while `resize` frees a moved block.
+    /// Called only after the heap's bookkeeping is consistent again.
+    #[cold]
+    #[allow(clippy::unused_self)]
+    fn os_refused(&self, what: &str) {
+        #[cfg(feature = "std")]
+        if std::thread::panicking() {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        if self.quiet_refusals.get() {
+            return;
+        }
+        debug_assert!(false, "SpanHeap: the page source refused a {what}");
+    }
+
+    /// Run `f` with the refusal assertion suppressed (debug builds only;
+    /// refusals are still counted in `os_failures`).
+    pub(crate) fn quietly<R>(&self, f: impl FnOnce() -> R) -> R {
+        #[cfg(debug_assertions)]
+        let prev = self.quiet_refusals.replace(true);
+        let r = f();
+        #[cfg(debug_assertions)]
+        self.quiet_refusals.set(prev);
+        r
+    }
+
     pub(crate) fn new(pages: P, cfg: SpanHeapConfig, id: u64) -> Self {
         let page = pages.page_size();
         let hdr = core::mem::size_of::<SegmentHeader>().next_multiple_of(page);
@@ -181,6 +202,8 @@ impl<P: PageSource> HeapInner<P> {
             pages,
             #[cfg(debug_assertions)]
             in_source: Cell::new(false),
+            #[cfg(debug_assertions)]
+            quiet_refusals: Cell::new(false),
             hdr_bytes,
             page,
             bulk_depth: Cell::new(0),
@@ -625,7 +648,7 @@ impl<P: PageSource> HeapInner<P> {
                 // SAFETY: the reservation just made, holding nothing.
                 if !unsafe { self.src().release(base, len) } {
                     self.os_failures.add(1);
-                    os_refused("release");
+                    self.os_refused("release");
                 }
                 return Err(AllocError);
             }
@@ -742,7 +765,7 @@ impl<P: PageSource> HeapInner<P> {
             // the heap's drop releases it later.
             (*seg).large_freed = true;
             if !heap.release_large(seg) {
-                os_refused("release");
+                heap.os_refused("release");
             }
         }
     }
@@ -1199,7 +1222,7 @@ impl<P: PageSource> HeapInner<P> {
             // SAFETY: the reservation just made, holding nothing.
             if !unsafe { this.src().release(base, SEG) } {
                 this.os_failures.add(1);
-                os_refused("release");
+                self.os_refused("release");
             }
             Err(AllocError)
         };
@@ -1408,7 +1431,7 @@ impl<P: PageSource> HeapInner<P> {
             }
         }
         if refused {
-            os_refused("decommit or release");
+            self.os_refused("decommit or release");
         }
     }
 
@@ -1565,7 +1588,7 @@ impl<P: PageSource> HeapInner<P> {
     unsafe fn decommit_range(&self, seg: *mut SegmentHeader, lo: usize, n: usize) {
         // SAFETY: forwarded (caller).
         if !unsafe { self.decommit_range_quiet(seg, lo, n) } {
-            os_refused("decommit");
+            self.os_refused("decommit");
         }
     }
 
@@ -1616,7 +1639,7 @@ impl<P: PageSource> HeapInner<P> {
     unsafe fn release_segment(&self, seg: *mut SegmentHeader) {
         // SAFETY: forwarded (caller).
         if !unsafe { self.release_segment_quiet(seg) } {
-            os_refused("release");
+            self.os_refused("release");
         }
     }
 
@@ -1685,7 +1708,7 @@ impl<P: PageSource> Drop for HeapInner<P> {
         // Reported once every segment has been tried, so a debug assertion
         // on one refusal does not leak the segments after it.
         if refused {
-            os_refused("release");
+            self.os_refused("release");
         }
     }
 }

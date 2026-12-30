@@ -2540,3 +2540,32 @@ fn guard_keeps_the_heap_alive() {
     drop(core::mem::ManuallyDrop::into_inner(g));
     assert_eq!(hp.live_reservations(), 0);
 }
+
+/// A move in `grow` whose free of the old block is refused by the source
+/// completes in every build: the new block is returned, the old
+/// reservation stays (flagged, counted in `os_failures`) for `trim`, and no
+/// debug assertion fires after the new block exists (which would leak it
+/// and let the caller free the old block again).
+#[test]
+fn refused_release_during_a_move_does_not_panic() {
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::new(&hp);
+    let (l1, l2) = (lay(2 << 20, 8), lay(5 << 20, 8));
+    let p = alloc(&h, l1);
+    unsafe { p.as_ptr().write_bytes(0x5A, 2 << 20) };
+    hp.fail_release_after(Some(0));
+    let q = unsafe { Allocator::grow(&h, p, l1, l2) }
+        .unwrap()
+        .cast::<u8>();
+    assert_ne!(p, q);
+    assert_eq!(unsafe { *q.as_ptr().add((2 << 20) - 1) }, 0x5A);
+    let s = h.stats();
+    assert_eq!((s.os_failures, s.large_reservations), (1, 2));
+    h.inner.check_invariants(true);
+    hp.fail_release_after(None);
+    h.trim();
+    assert_eq!(h.stats().large_reservations, 1);
+    check_pages(&h, &hp);
+    unsafe { h.deallocate(q, l2) };
+    assert_eq!(h.stats().large_reservations, 0);
+}

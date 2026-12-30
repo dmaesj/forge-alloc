@@ -457,10 +457,13 @@ impl<P: PageSource> SpanHeap<P> {
         }
         let dst = self.allocate(new)?;
         // SAFETY: `ptr` holds `os` bytes, `dst` at least `ns`; disjoint
-        // live blocks. Then `ptr` is freed with its own layout.
+        // live blocks. Then `ptr` is freed with its own layout, with the
+        // debug refusal assertion off: a panic once `dst` exists would leak
+        // it and let the caller free `ptr` a second time (still counted in
+        // `os_failures`).
         unsafe {
             core::ptr::copy_nonoverlapping(ptr.as_ptr(), dst.cast::<u8>().as_ptr(), os.min(ns));
-            Self::deallocate_unowned(ptr, old);
+            self.inner.quietly(|| Self::deallocate_unowned(ptr, old));
         }
         Ok(dst)
     }
