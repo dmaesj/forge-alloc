@@ -225,6 +225,35 @@ impl<A> StdCompat<A> {
     }
 }
 
+impl<A: crate::Allocator> StdCompat<A> {
+    /// Move a block to a fresh allocation with layout `new`, copying
+    /// `min(old.size(), new.size())` bytes, then free the old block. Used when
+    /// an allocator-api2 `grow` / `shrink` changes the alignment, which the
+    /// forge `grow` / `shrink` contract does not allow. On allocation failure
+    /// the old block is untouched and still owned by the caller.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be a live block issued by `self.inner` with layout `old`.
+    unsafe fn relocate(
+        &self,
+        ptr: NonNull<u8>,
+        old: NonZeroLayout,
+        new: NonZeroLayout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        let dst = self.inner.allocate(new)?;
+        let n = core::cmp::min(old.size().get(), new.size().get());
+        // SAFETY: `ptr` is valid for `old.size() >= n` bytes; `dst` is a fresh,
+        // disjoint block of at least `new.size() >= n` bytes; then `ptr` is
+        // freed with the layout it was issued for.
+        unsafe {
+            core::ptr::copy_nonoverlapping(ptr.as_ptr(), dst.cast::<u8>().as_ptr(), n);
+            self.inner.deallocate(ptr, old);
+        }
+        Ok(dst)
+    }
+}
+
 /// Build the dangling pointer used for zero-sized allocations. Per the
 /// `allocator_api2::Allocator` contract, even ZST returns must be aligned to
 /// the layout's alignment; `NonNull::<u8>::dangling()` is aligned to 1 and is
@@ -275,9 +304,16 @@ unsafe impl<A: crate::Allocator> allocator_api2::alloc::Allocator for StdCompat<
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         match (NonZeroLayout::try_from(old), NonZeroLayout::try_from(new)) {
-            (Ok(old_nz), Ok(new_nz)) => {
-                // SAFETY: caller upholds allocator-api2's grow contract.
+            (Ok(old_nz), Ok(new_nz)) if old_nz.align() == new_nz.align() => {
+                // SAFETY: caller upholds allocator-api2's grow contract, and
+                // the alignments match as forge `grow` requires.
                 unsafe { self.inner.grow(ptr, old_nz, new_nz) }
+            }
+            (Ok(old_nz), Ok(new_nz)) => {
+                // allocator-api2 allows the alignment to change; forge `grow`
+                // does not. Relocate instead of forwarding.
+                // SAFETY: caller promises `ptr` came from `self` with `old`.
+                unsafe { self.relocate(ptr, old_nz, new_nz) }
             }
             (Err(_), Ok(new_nz)) => self.inner.allocate(new_nz),
             (Ok(_), Err(_)) => Err(AllocError),
@@ -296,9 +332,15 @@ unsafe impl<A: crate::Allocator> allocator_api2::alloc::Allocator for StdCompat<
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         match (NonZeroLayout::try_from(old), NonZeroLayout::try_from(new)) {
-            (Ok(old_nz), Ok(new_nz)) => {
-                // SAFETY: caller upholds allocator-api2's shrink contract.
+            (Ok(old_nz), Ok(new_nz)) if old_nz.align() == new_nz.align() => {
+                // SAFETY: caller upholds allocator-api2's shrink contract, and
+                // the alignments match as forge `shrink` requires.
                 unsafe { self.inner.shrink(ptr, old_nz, new_nz) }
+            }
+            (Ok(old_nz), Ok(new_nz)) => {
+                // Alignment change: relocate (see `grow`).
+                // SAFETY: caller promises `ptr` came from `self` with `old`.
+                unsafe { self.relocate(ptr, old_nz, new_nz) }
             }
             (Ok(old_nz), Err(_)) => {
                 // Shrinking to zero: free and return a dangling pointer

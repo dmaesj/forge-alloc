@@ -42,7 +42,7 @@ pub use cache_padded::{CachePadded, CACHE_LINE};
 pub use traits::{
     AllocError, AllocFaultPolicy, Allocator, AlwaysFail, Api2Compat, Deallocator, FailAfter,
     FailEveryNth, FailOnSize, FixedRange, FreelistCorruption, FreelistProtection, NeverFail,
-    NoProtection, NonZeroLayout, OsBacked, PageSource, ProtectFlags, StdCompat,
+    NoProtection, NonZeroLayout, OsBacked, PageHint, PageSource, ProtectFlags, StdCompat,
 };
 
 #[cfg(feature = "siphasher")]

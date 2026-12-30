@@ -292,6 +292,13 @@ unsafe impl PageSource for OsPages {
         use windows_sys::Win32::System::Memory::{VirtualFree, MEM_DECOMMIT};
         debug_assert_eq!(ptr.as_ptr() as usize % page_size(), 0);
         debug_assert!(len != 0 && len % page_size() == 0);
+        // `VirtualFree(ptr, 0, MEM_DECOMMIT)` decommits the whole region, so a
+        // zero length (a contract violation) is refused even in release
+        // builds rather than turning into a mass decommit.
+        if len == 0 {
+            capture_synthetic_einval();
+            return false;
+        }
         // SAFETY: the caller guarantees the range lies in a live reservation
         // and holds no live objects. MEM_DECOMMIT of uncommitted pages in the
         // range is permitted.
@@ -327,6 +334,27 @@ unsafe impl PageSource for OsPages {
     #[inline]
     fn commit_is_implicit(&self) -> bool {
         cfg!(unix)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe fn advise(&self, ptr: NonNull<u8>, len: usize, hint: forge_alloc_core::PageHint) {
+        // Hints this source does not know are ignored, as the trait allows.
+        if hint == forge_alloc_core::PageHint::NoHugePages {
+            // SAFETY: the caller guarantees a page-aligned range inside a
+            // live reservation. MADV_NOHUGEPAGE changes no contents. A
+            // failure (e.g. a kernel without THP) is harmless for a hint;
+            // record it for diagnostics only.
+            let rc = unsafe {
+                libc::madvise(
+                    ptr.as_ptr() as *mut libc::c_void,
+                    len,
+                    libc::MADV_NOHUGEPAGE,
+                )
+            };
+            if rc != 0 {
+                capture_os_error();
+            }
+        }
     }
 }
 

@@ -7,13 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — `forge-alloc-core`
+- **`StdCompat` alignment-changing `grow` / `shrink`.** allocator-api2 lets
+  `grow` / `shrink` change the alignment; the forge contract does not.
+  `StdCompat` forwarded such calls anyway, so `StdCompat<BumpArena<_>>` could
+  grow the most recent block in place and return a pointer that did not meet
+  the new alignment, which is UB reachable from safe code. `StdCompat` now
+  relocates (allocate, copy, free) when the alignment changes. A same-alignment
+  call is still forwarded, so in-place growth is unaffected.
+
 ### Added — `forge-alloc-core`
 - **`PageSource`** — a new Layer-1 trait for providers of aligned
   virtual-memory reservations with page-granular `commit` / `decommit` /
   `release`. Unlike `OsBacked` (one region, monotonic commit watermark) it
   supports committing and decommitting arbitrary ranges inside many
   reservations — the foundation for a growable heap that returns memory to
-  the OS. `decommit` / `release` report OS refusal as `false`.
+  the OS. `decommit` / `release` report OS refusal as `false`. An optional
+  `advise(ptr, len, PageHint)` passes usage hints (`PageHint::NoHugePages`;
+  `#[non_exhaustive]`), with a default no-op.
 - **`Api2Compat<A>`**: the reverse of `StdCompat`. It lets any
   `allocator_api2` allocator stand in as a forge `Allocator`, which lets
   forge-generic containers run on `Global` or on fault-injecting test
@@ -24,10 +35,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reservations, `MADV_DONTNEED` decommit (no `mprotect`, so no VMA
   splitting). Windows: aligned `MEM_RESERVE`, `MEM_COMMIT`, and a real
   `MEM_DECOMMIT` that drops the commit charge (unlike `MEM_RESET`).
+  `PageHint::NoHugePages` maps to `MADV_NOHUGEPAGE` on Linux.
 - **`HeapPages`** — a `PageSource` over the global allocator for MIRI, tests
   and `no_std + alloc`: poisons decommitted ranges, checks every range
-  against live reservations, counts calls (`PageCalls`), and injects
-  `reserve` / `commit` failures.
+  against live reservations, counts successful and failed calls
+  (`PageCalls`), injects `reserve` / `commit` / `decommit` / `release`
+  failures, and, when built with `explicit_commit()`, tracks per-page commit
+  state (`committed_bytes`, `is_committed`) so a consumer's own counters can
+  be checked against it.
 
 ## [0.3.7] - 2026-06-04
 

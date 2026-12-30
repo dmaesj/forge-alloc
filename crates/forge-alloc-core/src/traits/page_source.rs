@@ -21,6 +21,20 @@ use core::ptr::NonNull;
 
 use super::non_zero_layout::AllocError;
 
+/// A usage hint passed to [`PageSource::advise`]. `#[non_exhaustive]`, so
+/// new hints can be added without breaking implementors (which ignore hints
+/// they do not know).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PageHint {
+    /// The consumer commits and decommits this range at a granularity finer
+    /// than a huge page, so backing it with transparent huge pages would make
+    /// residency grow in huge-page steps and turn each decommit into a huge
+    /// page split. `OsPages` maps this to `madvise(MADV_NOHUGEPAGE)` on
+    /// Linux; elsewhere it is a no-op.
+    NoHugePages,
+}
+
 /// Hands out aligned virtual-memory reservations and commits / decommits
 /// pages inside them.
 ///
@@ -128,6 +142,19 @@ pub unsafe trait PageSource {
     fn commit_is_implicit(&self) -> bool {
         false
     }
+
+    /// Advise the source how a range will be used. Purely a hint: it never
+    /// changes contents, commit state or correctness, and a source may
+    /// ignore it (the default does). See [`PageHint`].
+    ///
+    /// # Safety
+    ///
+    /// `[ptr, ptr + len)` must be a page-aligned, non-empty range inside one
+    /// live reservation returned by this source.
+    #[inline]
+    unsafe fn advise(&self, ptr: NonNull<u8>, len: usize, hint: PageHint) {
+        let _ = (ptr, len, hint);
+    }
 }
 
 // SAFETY: every method forwards to `P`, which upholds the contract.
@@ -158,5 +185,10 @@ unsafe impl<P: PageSource + ?Sized> PageSource for &P {
     #[inline]
     fn commit_is_implicit(&self) -> bool {
         (**self).commit_is_implicit()
+    }
+    #[inline]
+    unsafe fn advise(&self, ptr: NonNull<u8>, len: usize, hint: PageHint) {
+        // SAFETY: forwarded; the caller upholds `advise`'s contract.
+        unsafe { (**self).advise(ptr, len, hint) }
     }
 }

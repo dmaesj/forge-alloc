@@ -22,7 +22,7 @@ pub use fixed_range::FixedRange;
 pub use freelist_protection::{FreelistCorruption, FreelistProtection, NoProtection};
 pub use non_zero_layout::{AllocError, LayoutError, NonZeroLayout, StdCompat};
 pub use os_backed::{OsBacked, ProtectFlags};
-pub use page_source::PageSource;
+pub use page_source::{PageHint, PageSource};
 
 #[cfg(feature = "siphasher")]
 pub use freelist_protection::SipHashMAC;
