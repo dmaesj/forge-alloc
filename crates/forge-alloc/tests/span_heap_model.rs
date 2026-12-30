@@ -184,12 +184,7 @@ impl Model {
                 "overlap: [{start:#x},{end:#x}) vs [{s:#x},{e:#x})"
             );
         }
-        assert_eq!(
-            start % b.layout.align().get(),
-            0,
-            "misaligned {:?}",
-            b.layout
-        );
+        assert_eq!(start % b.layout.align(), 0, "misaligned {:?}", b.layout);
         self.extents.insert(start, end);
         self.in_use += b.class;
         self.requested += b.layout.size().get();

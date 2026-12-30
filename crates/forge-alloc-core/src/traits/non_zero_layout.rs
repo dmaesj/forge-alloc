@@ -30,7 +30,7 @@ impl NonZeroLayout {
     /// `size` up to `align` would overflow `isize::MAX`.
     #[inline]
     pub const fn new(size: NonZeroUsize, align: NonZeroUsize) -> Result<Self, LayoutError> {
-        if !align.get().is_power_of_two() {
+        if !align.is_power_of_two() {
             return Err(LayoutError);
         }
         // Match std::alloc::Layout's overflow rule: size, when rounded up to

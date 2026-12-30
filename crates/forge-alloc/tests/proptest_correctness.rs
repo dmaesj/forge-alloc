@@ -68,7 +68,7 @@ proptest! {
                 }
                 // Verify alignment.
                 prop_assert_eq!(
-                    start % layout.align().get(),
+                    start % layout.align(),
                     0,
                     "ptr {:#x} not aligned to {}",
                     start,
@@ -323,7 +323,7 @@ mod size_classed_tests {
                 if let Ok(block) = sc.allocate(layout) {
                     let p = block.cast::<u8>().as_ptr();
                     prop_assert_eq!(
-                        p as usize % layout.align().get(),
+                        p as usize % layout.align(),
                         0,
                         "ptr {:?} not aligned to {}",
                         p,

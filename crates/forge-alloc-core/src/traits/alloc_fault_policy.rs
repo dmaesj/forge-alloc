@@ -137,14 +137,26 @@ impl FailAfter {
 impl AllocFaultPolicy for FailAfter {
     #[inline]
     fn should_fail(&self, _layout: NonZeroLayout) -> bool {
-        // Atomically consume one success credit. `checked_sub(1)`
-        // returns `None` once the counter has reached zero, which makes
-        // `fetch_update` return `Err` and leaves the counter at zero —
-        // so the policy never wraps and never "recovers" credits.
-        // `Err` is exactly the "fail" verdict.
-        self.successes_left
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-            .is_err()
+        // Atomically consume one success credit; at zero, fail and leave
+        // the counter at zero, so the policy never wraps and never
+        // "recovers" credits. A hand-written CAS loop: `fetch_update` is
+        // deprecated on newer toolchains, and its replacement
+        // (`try_update`) is newer than the MSRV.
+        let mut n = self.successes_left.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = n.checked_sub(1) else {
+                return true;
+            };
+            match self.successes_left.compare_exchange_weak(
+                n,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return false,
+                Err(cur) => n = cur,
+            }
+        }
     }
 }
 
