@@ -174,8 +174,13 @@ pub struct SpanHeapStats {
 /// `allocator_api2::alloc::Allocator` directly (the latter behaves exactly
 /// as [`StdCompat`](forge_alloc_core::StdCompat)`<SpanHeap>`, which also
 /// works since it is [`MoveStable`]: blocks report exactly
-/// `layout.size()` bytes). With both traits in scope, call through the
-/// trait path (`Allocator::allocate(&heap, layout)`) to pick one.
+/// `layout.size()` bytes). One difference, in debug builds: an
+/// alignment-changing `grow` / `shrink` through the direct impl never
+/// panics on a refused `decommit` / `release` while freeing the old block,
+/// as the forge `grow` / `shrink` never do; through `StdCompat` it may
+/// (the generic move frees with a plain `deallocate`). With both traits in
+/// scope, call through the trait path (`Allocator::allocate(&heap, layout)`)
+/// to pick one.
 ///
 /// ```
 /// use forge_alloc::{Allocator, Deallocator, HeapPages, NonZeroLayout, SpanHeap};
@@ -413,7 +418,8 @@ impl<P: PageSource> SpanHeap<P> {
     /// free is made from inside the heap's own [`PageSource`], or if the
     /// source refuses a `decommit` / `release` the free triggers (counted
     /// in [`SpanHeapStats::os_failures`]; the panic comes after the heap
-    /// is consistent again, and the block is freed).
+    /// is consistent again, and the block is freed), except when `grow` /
+    /// `shrink` frees the old block of a move.
     #[inline]
     pub unsafe fn deallocate_unowned(ptr: NonNull<u8>, layout: NonZeroLayout) {
         let (size, align) = (layout.size().get(), layout.align().get());
@@ -455,17 +461,75 @@ impl<P: PageSource> SpanHeap<P> {
             }
             _ => {}
         }
+        // SAFETY: forwarded (caller).
+        unsafe { self.move_block(ptr, old, new) }
+    }
+
+    /// Move `ptr` (layout `old`) to a fresh block of layout `new` (any
+    /// alignment): allocate, copy `min` of the sizes, free `ptr`. On `Err`
+    /// `ptr` is untouched.
+    ///
+    /// No panic can come once the new block exists, except from a
+    /// panicking `PageSource` inside the free (the old block is then freed
+    /// and the new one leaks; a second free of the old one is caught as a
+    /// double free): every check the free makes runs first, and the debug
+    /// refusal assertion is off during the free (refusals are still
+    /// counted in `os_failures`). A panic after `dst` exists would leak it
+    /// and let the caller free `ptr` a second time.
+    ///
+    /// # Safety: `ptr` is live from `self` with layout `old`.
+    unsafe fn move_block(
+        &self,
+        ptr: NonNull<u8>,
+        old: NonZeroLayout,
+        new: NonZeroLayout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        // The refusal assertion is silenced on `self.inner`, so the block
+        // must be this heap's (or a clone's: the same `inner`).
+        // SAFETY: `ptr` is live (caller).
+        debug_assert_eq!(
+            unsafe { Self::owner_id(ptr) },
+            self.id(),
+            "SpanHeap: block resized through another heap"
+        );
+        let (os, ns) = (old.size().get(), new.size().get());
+        // SAFETY: `ptr` is live with layout `old` (caller). Panics here,
+        // before anything changes, if the free below would.
+        unsafe { HeapInner::<P>::check_free(ptr, os, old.align().get()) };
         let dst = self.allocate(new)?;
         // SAFETY: `ptr` holds `os` bytes, `dst` at least `ns`; disjoint
-        // live blocks. Then `ptr` is freed with its own layout, with the
-        // debug refusal assertion off: a panic once `dst` exists would leak
-        // it and let the caller free `ptr` a second time (still counted in
-        // `os_failures`).
+        // live blocks. Then `ptr` is freed with its own layout (checked
+        // above), quietly.
         unsafe {
             core::ptr::copy_nonoverlapping(ptr.as_ptr(), dst.cast::<u8>().as_ptr(), os.min(ns));
             self.inner.quietly(|| Self::deallocate_unowned(ptr, old));
         }
         Ok(dst)
+    }
+
+    /// The `allocator_api2` move for an alignment change (which the forge
+    /// `grow` / `shrink` contract does not allow): as
+    /// [`StdCompat`]'s, but through [`move_block`](Self::move_block), so it
+    /// cannot panic once the new block exists. `None` if either layout is
+    /// zero-sized or the alignments agree (the caller forwards).
+    ///
+    /// # Safety: as for `allocator_api2::alloc::Allocator::grow`.
+    unsafe fn api2_realign(
+        &self,
+        ptr: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Option<Result<NonNull<[u8]>, AllocError>> {
+        if old.align() == new.align() {
+            return None;
+        }
+        let (Ok(o), Ok(n)) = (NonZeroLayout::try_from(old), NonZeroLayout::try_from(new)) else {
+            return None;
+        };
+        // SAFETY: `ptr` is live from this heap with `old` (caller).
+        let r = unsafe { self.move_block(ptr, o, n) };
+        // Exactly `new.size()` bytes, as `StdCompat` reports.
+        Some(r.map(|b| NonNull::slice_from_raw_parts(b.cast::<u8>(), new.size())))
     }
 }
 
@@ -583,7 +647,11 @@ unsafe impl<P: PageSource> Allocator for SpanHeap<P> {
 
 // SAFETY: every method forwards to `StdCompat<&SpanHeap<P>>`, whose
 // `allocator_api2` impl is sound for any `MoveStable` forge allocator (a
-// reference is one); the blocks are this heap's, so any clone may free or
+// reference is one), except an alignment-changing `grow` / `shrink` (and
+// `grow_zeroed` built on `grow`), which moves the block as `StdCompat`
+// does (allocate, copy the smaller size, free; exact lengths) but through
+// `move_block`, so no debug check or refusal assertion fires once the new
+// block exists. The blocks are this heap's, so any clone may free or
 // resize them (`MoveStable` clause 2 above), and moving the handle moves
 // only the `Rc`.
 unsafe impl<P: PageSource> allocator_api2::alloc::Allocator for SpanHeap<P> {
@@ -611,9 +679,15 @@ unsafe impl<P: PageSource> allocator_api2::alloc::Allocator for SpanHeap<P> {
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         // SAFETY: forwarded (caller).
+        if let Some(r) = unsafe { self.api2_realign(ptr, old, new) } {
+            return r;
+        }
+        // SAFETY: forwarded (caller).
         unsafe { allocator_api2::alloc::Allocator::grow(&StdCompat::new(self), ptr, old, new) }
     }
 
+    /// As `StdCompat`'s: `allocate_zeroed` from a zero-sized block, else
+    /// this `grow` and the new tail zeroed.
     #[inline]
     unsafe fn grow_zeroed(
         &self,
@@ -621,10 +695,21 @@ unsafe impl<P: PageSource> allocator_api2::alloc::Allocator for SpanHeap<P> {
         old: Layout,
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        // SAFETY: forwarded (caller).
-        unsafe {
-            allocator_api2::alloc::Allocator::grow_zeroed(&StdCompat::new(self), ptr, old, new)
+        if old.size() == 0 {
+            return allocator_api2::alloc::Allocator::allocate_zeroed(self, new);
         }
+        // SAFETY: forwarded (caller).
+        let block = unsafe { allocator_api2::alloc::Allocator::grow(self, ptr, old, new) }?;
+        // SAFETY: `grow` returned exactly `new.size() >= old.size()`
+        // writable bytes.
+        unsafe {
+            core::ptr::write_bytes(
+                block.cast::<u8>().as_ptr().add(old.size()),
+                0,
+                new.size() - old.size(),
+            );
+        }
+        Ok(block)
     }
 
     #[inline]
@@ -634,6 +719,10 @@ unsafe impl<P: PageSource> allocator_api2::alloc::Allocator for SpanHeap<P> {
         old: Layout,
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: forwarded (caller).
+        if let Some(r) = unsafe { self.api2_realign(ptr, old, new) } {
+            return r;
+        }
         // SAFETY: forwarded (caller).
         unsafe { allocator_api2::alloc::Allocator::shrink(&StdCompat::new(self), ptr, old, new) }
     }

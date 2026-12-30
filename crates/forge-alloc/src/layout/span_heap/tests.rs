@@ -2569,3 +2569,155 @@ fn refused_release_during_a_move_does_not_panic() {
     unsafe { h.deallocate(q, l2) };
     assert_eq!(h.stats().large_reservations, 0);
 }
+
+/// A source that panics while a move in `grow` frees the old block unwinds
+/// out of `quietly`; the refusal assertion must be on again afterwards (a
+/// drop guard restores it), so a later refused release still panics in
+/// debug builds. The old block is freed (a second free is caught) and the
+/// new one leaks.
+#[cfg(feature = "std")]
+#[test]
+fn quiet_refusals_restored_after_a_source_panic_in_a_move() {
+    let hp = HeapPages::new().explicit_commit();
+    let src = PanicOnce {
+        inner: &hp,
+        op: Cell::new(None),
+    };
+    let h = SpanHeap::new(&src);
+    let (l1, l2) = (lay(2 << 20, 8), lay(5 << 20, 8));
+    let p = alloc(&h, l1);
+    src.op.set(Some("release"));
+    assert!(catch(|| unsafe { Allocator::grow(&h, p, l1, l2) }).is_err());
+    let s = h.stats();
+    assert_eq!((s.large_reservations, s.in_use), (2, 5 << 20));
+    let e = catch(|| unsafe { h.deallocate(p, l1) }).unwrap_err();
+    assert!(panic_msg(e).contains("already freed"));
+    // A refused release now: the debug assertion fires again.
+    let q = alloc(&h, l1);
+    hp.fail_release_after(Some(0));
+    let r = catch(|| unsafe { h.deallocate(q, l1) });
+    assert_eq!(r.is_err(), cfg!(debug_assertions));
+    hp.fail_release_after(None);
+    h.trim();
+    assert_eq!(h.stats().large_reservations, 1); // the leaked new block
+    check_pages(&h, &hp);
+    h.inner.check_invariants(true);
+    // Dropping with the leaked block panics in debug builds; it still
+    // releases everything.
+    let _ = catch(move || drop(h));
+    assert_eq!(hp.live_reservations(), 0);
+}
+
+/// An alignment-changing `grow` / `shrink` / `grow_zeroed` through the
+/// direct `allocator_api2` impl frees the old block quietly, like the forge
+/// `grow` / `shrink`: a refused release or decommit there is counted but
+/// never panics once the new block exists.
+#[test]
+fn api2_realigning_move_with_refused_free_does_not_panic() {
+    use allocator_api2::alloc::Allocator as Api2;
+    use core::alloc::Layout;
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::with_config(&hp, cfg(0, 0, 1));
+    let ly = |s, a| Layout::from_size_align(s, a).unwrap();
+    // LARGE -> LARGE with another alignment; the old release is refused.
+    let (l1, l2) = (ly(2 << 20, 8), ly(3 << 20, 256 << 10));
+    let p = Api2::allocate(&h, l1).unwrap().cast::<u8>();
+    unsafe { p.as_ptr().write(0x5A) };
+    hp.fail_release_after(Some(0));
+    let q = unsafe { Api2::grow(&h, p, l1, l2) }.unwrap();
+    hp.fail_release_after(None);
+    assert_eq!(q.len(), l2.size());
+    assert_eq!(q.cast::<u8>().as_ptr() as usize % (256 << 10), 0);
+    assert_eq!(unsafe { *q.cast::<u8>().as_ptr() }, 0x5A);
+    assert_eq!(h.stats().os_failures, 1);
+    // Size class -> size class with another alignment; the emptied run's
+    // decommit (keep budget 0) is refused.
+    let (l3, l4, l5) = (ly(1000, 8), ly(100, 64), ly(200, 128));
+    let a = Api2::allocate(&h, l3).unwrap().cast::<u8>();
+    unsafe { a.as_ptr().write(0x6B) };
+    hp.fail_decommit_after(Some(0));
+    let b = unsafe { Api2::shrink(&h, a, l3, l4) }.unwrap();
+    hp.fail_decommit_after(None);
+    assert_eq!(b.len(), 100);
+    assert_eq!(b.cast::<u8>().as_ptr() as usize % 64, 0);
+    assert_eq!(unsafe { *b.cast::<u8>().as_ptr() }, 0x6B);
+    assert_eq!(h.stats().os_failures, 2);
+    unsafe { b.cast::<u8>().as_ptr().add(50).write_bytes(0xEE, 50) };
+    hp.fail_decommit_after(Some(0));
+    let c = unsafe { Api2::grow_zeroed(&h, b.cast(), l4, l5) }.unwrap();
+    hp.fail_decommit_after(None);
+    assert_eq!(c.len(), 200);
+    assert_eq!(c.cast::<u8>().as_ptr() as usize % 128, 0);
+    check(c.cast(), 1, 0x6B);
+    check(
+        unsafe { NonNull::new_unchecked(c.cast::<u8>().as_ptr().add(50)) },
+        50,
+        0xEE,
+    );
+    check(
+        unsafe { NonNull::new_unchecked(c.cast::<u8>().as_ptr().add(100)) },
+        100,
+        0,
+    );
+    assert_eq!(h.stats().os_failures, 3);
+    h.inner.check_invariants(true);
+    unsafe {
+        Api2::deallocate(&h, c.cast(), l5);
+        Api2::deallocate(&h, q.cast(), l2);
+    }
+    h.trim();
+    let s = h.stats();
+    assert_eq!((s.in_use, s.requested, s.large_reservations), (0, 0, 0));
+    check_pages(&h, &hp);
+    h.inner.check_invariants(true);
+}
+
+/// A move in `grow` / `shrink` with an `old` layout the block does not have
+/// panics before the new block is allocated (every build), so nothing
+/// leaks and the heap is unchanged; in debug builds so does a block of
+/// another heap (its refusals would not be silenced).
+#[cfg(feature = "std")]
+#[test]
+fn move_with_a_wrong_old_layout_panics_before_allocating() {
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::new(&hp);
+    let (ls, ll) = (lay(100, 8), lay(2 << 20, 8));
+    let small = alloc(&h, ls);
+    let large = alloc(&h, ll);
+    let before = (h.stats(), hp.live_reservations(), hp.committed_bytes());
+    let cases = [
+        (small, lay(500, 8), lay(5000, 8)),        // another size class
+        (small, lay(3 << 20, 8), lay(50, 8)),      // LARGE layout, small block
+        (large, lay(100, 8), lay(5000, 8)),        // size class, LARGE block
+        (large, lay(3 << 20, 8), lay(50, 8)),      // LARGE size differs
+        (large, lay(3 << 20, 8), lay(9 << 20, 8)), // LARGE, both LARGE
+    ];
+    for (i, &(p, old, new)) in cases.iter().enumerate() {
+        let r = catch(|| unsafe {
+            if new.size() >= old.size() {
+                Allocator::grow(&h, p, old, new)
+            } else {
+                Allocator::shrink(&h, p, old, new)
+            }
+        });
+        let msg = panic_msg(r.unwrap_err());
+        assert!(msg.contains("does not match"), "case {i}: {msg}");
+        let now = (h.stats(), hp.live_reservations(), hp.committed_bytes());
+        assert_eq!(now, before, "case {i}");
+    }
+    #[cfg(debug_assertions)]
+    {
+        let h2 = SpanHeap::new(&hp);
+        let other = alloc(&h2, ls);
+        let (s1, s2) = (h.stats(), h2.stats());
+        let r = catch(|| unsafe { Allocator::grow(&h, other, ls, lay(5000, 8)) });
+        assert!(panic_msg(r.unwrap_err()).contains("another heap"));
+        assert_eq!((h.stats(), h2.stats()), (s1, s2));
+        unsafe { h2.deallocate(other, ls) };
+    }
+    unsafe {
+        h.deallocate(small, ls);
+        h.deallocate(large, ll);
+    }
+    h.inner.check_invariants(true);
+}

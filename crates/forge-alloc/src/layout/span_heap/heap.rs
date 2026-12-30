@@ -12,7 +12,7 @@ use core::ptr::{self, NonNull};
 
 use forge_alloc_core::{AllocError, PageHint, PageSource};
 
-use super::class::{object_index, CAPACITY, CLASS_SIZE, NUM_CLASSES, RUN_SPANS};
+use super::class::{class_index, object_index, CAPACITY, CLASS_SIZE, NUM_CLASSES, RUN_SPANS};
 use super::segment::{
     first_fit, meta, range_mask, run_base, seg_of, span_base, SegmentHeader, SpanMeta, DATA_MASK,
     FLAG_CACHED, FREE_CLASS, LARGE_CLASS, LARGE_GRAIN, MAGIC_LARGE, MAGIC_SEGMENT, SEG, SPAN,
@@ -180,14 +180,22 @@ impl<P: PageSource> HeapInner<P> {
     }
 
     /// Run `f` with the refusal assertion suppressed (debug builds only;
-    /// refusals are still counted in `os_failures`).
+    /// refusals are still counted in `os_failures`). The previous state is
+    /// restored by a drop guard, so also when `f` unwinds (a panicking
+    /// source): otherwise the flag would stay set and silence every later
+    /// refusal.
     pub(crate) fn quietly<R>(&self, f: impl FnOnce() -> R) -> R {
         #[cfg(debug_assertions)]
-        let prev = self.quiet_refusals.replace(true);
-        let r = f();
+        struct Restore<'a>(&'a Cell<bool>, bool);
         #[cfg(debug_assertions)]
-        self.quiet_refusals.set(prev);
-        r
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        #[cfg(debug_assertions)]
+        let _restore = Restore(&self.quiet_refusals, self.quiet_refusals.replace(true));
+        f()
     }
 
     pub(crate) fn new(pages: P, cfg: SpanHeapConfig, id: u64) -> Self {
@@ -507,6 +515,43 @@ impl<P: PageSource> HeapInner<P> {
     /// with this exact `P`, for a request of `req` bytes.
     #[inline]
     pub(crate) unsafe fn free(ptr: NonNull<u8>, c: usize, req: usize) {
+        // SAFETY: forwarded (caller). Every check panics before any change.
+        let (seg, m, heap, idx) = unsafe { Self::locate(ptr, c) };
+        let addr = ptr.as_ptr().addr();
+        // SAFETY: `locate` checked that `ptr` is an object of the class-`c`
+        // run headed by `m` in the live segment `seg`, owned by `heap`;
+        // every class is >= 16 B, so the 2-byte link write stays inside it.
+        unsafe {
+            seg.cast::<u8>()
+                .with_addr(addr)
+                .cast::<u16>()
+                .write((*m).free_head);
+            (*m).free_head = idx as u16 + 1;
+            let live = (*m).live;
+            (*m).live = live - 1;
+            heap.in_use.sub(CLASS_SIZE[c] as usize);
+            heap.requested.sub(req);
+            let was_full = live == CAPACITY[c];
+            if live == 1 {
+                heap.retire_run(m, c, was_full);
+            } else if was_full {
+                heap.push_nonfull(c, m);
+            }
+        }
+    }
+
+    /// Every check the free of the class-`c` object `ptr` makes, with no
+    /// change: the segment header, the run head, the owning heap and the
+    /// object index. Panics (class check in every build; magic, re-entry,
+    /// object start and live count in debug builds) exactly where that free
+    /// would.
+    ///
+    /// # Safety: as for [`free`](Self::free).
+    #[inline]
+    unsafe fn locate<'a>(
+        ptr: NonNull<u8>,
+        c: usize,
+    ) -> (*mut SegmentHeader, *mut SpanMeta, &'a Self, usize) {
         let addr = ptr.as_ptr().addr();
         // The caller's pointer may carry narrower provenance than the
         // segment (say, retagged through a `Box`), so reach the header
@@ -514,9 +559,7 @@ impl<P: PageSource> HeapInner<P> {
         let seg: *mut SegmentHeader = ptr::with_exposed_provenance_mut(addr & !(SEG - 1));
         // SAFETY: `ptr` is in a live segment (caller), so `seg` is its
         // header and `i` one of its spans; the header's span metadata says
-        // where the run starts; `heap` is the live owner (caller); the
-        // object is inside the run, and every class is >= 16 B, so the
-        // 2-byte link write stays inside it.
+        // where the run starts; `heap` is the live owner (caller).
         unsafe {
             // A LARGE header passes: its span entries record `LARGE_CLASS`,
             // so the class check below rejects the small-class layout.
@@ -547,21 +590,27 @@ impl<P: PageSource> HeapInner<P> {
             );
             let idx = object_index(off, c);
             debug_assert!(idx < (*m).bump as usize, "SpanHeap: not an object start");
-            seg.cast::<u8>()
-                .with_addr(addr)
-                .cast::<u16>()
-                .write((*m).free_head);
-            (*m).free_head = idx as u16 + 1;
-            let live = (*m).live;
-            debug_assert!(live > 0, "SpanHeap: double free");
-            (*m).live = live - 1;
-            heap.in_use.sub(CLASS_SIZE[c] as usize);
-            heap.requested.sub(req);
-            let was_full = live == CAPACITY[c];
-            if live == 1 {
-                heap.retire_run(m, c, was_full);
-            } else if was_full {
-                heap.push_nonfull(c, m);
+            debug_assert!((*m).live > 0, "SpanHeap: double free");
+            (seg, m, heap, idx)
+        }
+    }
+
+    /// Make every check freeing `ptr` with layout `size` / `align` would
+    /// make, changing nothing: panics exactly where that free would. A move
+    /// in `resize` calls this before it allocates, so no check can fire
+    /// once the new block exists.
+    ///
+    /// # Safety: as for [`free`](Self::free) / [`free_large`](Self::free_large).
+    pub(crate) unsafe fn check_free(ptr: NonNull<u8>, size: usize, align: usize) {
+        // SAFETY: forwarded (caller).
+        unsafe {
+            match class_index(size, align) {
+                Some(c) => {
+                    Self::locate(ptr, c);
+                }
+                None => {
+                    Self::large_header(ptr, size, align);
+                }
             }
         }
     }
