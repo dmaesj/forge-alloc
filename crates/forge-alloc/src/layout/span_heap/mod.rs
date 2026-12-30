@@ -91,13 +91,19 @@ pub struct SpanHeapStats {
     /// Live segments.
     pub segments: usize,
     /// Successful `commit` calls (none with an implicit-commit source).
+    /// A failed allocation counts none: when a fresh segment's run commit
+    /// is refused, its already-committed header is not counted either.
     pub commit_calls: usize,
     /// Successful `decommit` calls.
     pub decommit_calls: usize,
-    /// Successful `release` calls.
+    /// Successful `release` calls, except the cleanup release of a fresh
+    /// segment after a refused commit (a failed allocation leaves the
+    /// counters unchanged).
     pub release_calls: usize,
     /// `decommit` / `release` calls the source refused. The range stays
-    /// counted as committed (or the segment as reserved).
+    /// counted as committed (or the segment as reserved), except a refused
+    /// cleanup release of a fresh segment, which was never counted: that
+    /// reservation leaks uncounted.
     pub os_failures: usize,
 }
 
@@ -260,6 +266,9 @@ impl<P: PageSource> SpanHeap<P> {
     ///   `shrink` of a `SpanHeap<P>` (this same `P`) that is still alive
     ///   (some handle to it exists), and has not been freed.
     /// - `layout` is exactly the layout that allocation used.
+    /// - The call is made on the thread that owns the heap (the one holding
+    ///   its handles), never concurrently with another use of the heap: the
+    ///   free path updates the heap's unsynchronised state.
     ///
     /// Debug builds check the segment header's magic and the layout's
     /// class, so most violations panic in tests instead of corrupting the

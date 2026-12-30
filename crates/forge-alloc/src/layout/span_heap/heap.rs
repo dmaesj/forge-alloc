@@ -219,11 +219,15 @@ impl<P: PageSource> HeapInner<P> {
             );
             let heap = &*((*seg).heap as *const Self);
             let off = addr - span_base(seg, h).addr();
-            let idx = object_index(off, c);
+            // Checked before `object_index`, which is exact only for
+            // multiples of the class (its own debug check would fire first
+            // with a less helpful message).
             debug_assert!(
-                idx * CLASS_SIZE[c] as usize == off && idx < (*m).bump as usize,
+                off % CLASS_SIZE[c] as usize == 0,
                 "SpanHeap: not an object start"
             );
+            let idx = object_index(off, c);
+            debug_assert!(idx < (*m).bump as usize, "SpanHeap: not an object start");
             seg.cast::<u8>()
                 .with_addr(addr)
                 .cast::<u16>()
@@ -722,6 +726,7 @@ impl<P: PageSource> Drop for HeapInner<P> {
     /// Release every segment (live objects included: see `SpanHeap`'s
     /// drop contract).
     fn drop(&mut self) {
+        let mut refused = false;
         let mut s = self.seg_head.get();
         while let Some(seg) = s {
             // SAFETY: linked segments are live; `next` is read before the
@@ -732,9 +737,14 @@ impl<P: PageSource> Drop for HeapInner<P> {
                     self.release_calls.add(1);
                 } else {
                     self.os_failures.add(1);
-                    os_refused("release");
+                    refused = true;
                 }
             }
+        }
+        // Reported once every segment has been tried, so a debug assertion
+        // on one refusal does not leak the segments after it.
+        if refused {
+            os_refused("release");
         }
     }
 }

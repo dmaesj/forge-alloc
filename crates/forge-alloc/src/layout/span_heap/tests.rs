@@ -505,11 +505,16 @@ fn commit_failures() {
     assert_eq!(h.allocate(l), Err(AllocError));
     assert_eq!(h.stats(), SpanHeapStats::default());
     assert_eq!(hp.live_reservations(), 0);
-    // Run commit refused (header committed): released again.
+    // Run commit refused (header committed): released again. The source
+    // saw a successful header commit and a successful cleanup release;
+    // neither is counted (a failed allocation leaves `stats()` unchanged).
     hp.fail_commit_after(Some(1));
+    let calls = hp.calls();
     assert_eq!(h.allocate(l), Err(AllocError));
     assert_eq!(h.stats(), SpanHeapStats::default());
     assert_eq!(hp.live_reservations(), 0);
+    assert_eq!(hp.calls().release, calls.release + 1);
+    assert_eq!(hp.committed_bytes(), Some(0));
     hp.fail_commit_after(None);
     // Use up the 16 committed-ahead spans.
     let ps: Vec<_> = (0..16).map(|_| alloc(&h, l)).collect();
@@ -667,6 +672,80 @@ fn drop_with_live_objects_while_panicking_does_not_abort() {
     let msg = r.unwrap_err();
     assert_eq!(msg.downcast_ref::<&str>(), Some(&"outer"));
     assert_eq!(hp.live_reservations(), 0);
+}
+
+/// A source whose first `release` is refused; later ones go through.
+struct RefuseFirstRelease<'a> {
+    inner: &'a HeapPages,
+    refused: Cell<bool>,
+}
+
+unsafe impl PageSource for RefuseFirstRelease<'_> {
+    fn page_size(&self) -> usize {
+        self.inner.page_size()
+    }
+    fn reserve(&self, len: usize, align: usize) -> Result<NonNull<u8>, AllocError> {
+        self.inner.reserve(len, align)
+    }
+    unsafe fn commit(&self, ptr: NonNull<u8>, len: usize) -> Result<(), AllocError> {
+        unsafe { self.inner.commit(ptr, len) }
+    }
+    unsafe fn decommit(&self, ptr: NonNull<u8>, len: usize) -> bool {
+        unsafe { self.inner.decommit(ptr, len) }
+    }
+    unsafe fn release(&self, ptr: NonNull<u8>, len: usize) -> bool {
+        if !self.refused.replace(true) {
+            return false;
+        }
+        unsafe { self.inner.release(ptr, len) }
+    }
+    fn commit_is_implicit(&self) -> bool {
+        self.inner.commit_is_implicit()
+    }
+}
+
+/// Dropping the heap tries every segment even when one release is refused
+/// (the debug assertion fires only after the loop).
+#[cfg(feature = "std")]
+#[test]
+fn drop_releases_every_segment_despite_a_refusal() {
+    let hp = HeapPages::new();
+    let src = RefuseFirstRelease {
+        inner: &hp,
+        refused: Cell::new(false),
+    };
+    let l = lay(K64, 1);
+    let r = catch(|| {
+        let h = SpanHeap::new(&src);
+        // Two segments.
+        let ps: Vec<_> = (0..64).map(|_| alloc(&h, l)).collect();
+        assert_eq!(h.stats().segments, 2);
+        for p in ps {
+            unsafe { h.deallocate(p, l) };
+        }
+        assert_eq!(h.stats().segments, 2);
+        drop(h);
+    });
+    assert_eq!(r.is_err(), cfg!(debug_assertions));
+    // Only the refused one is left (`HeapPages` frees it on drop).
+    assert_eq!(hp.live_reservations(), 1);
+}
+
+/// A pointer inside an object (not its start) is caught in debug builds by
+/// the free path's own check, before the reciprocal index (exact only for
+/// object starts) is computed. 7/4 · 512 KiB objects: the last 16 bytes of
+/// object 0 map to index 1 under the reciprocal.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "not an object start")]
+fn interior_pointer_free_is_caught_in_debug() {
+    let hp = HeapPages::new();
+    let h = SpanHeap::new(&hp);
+    let size = 7 << 17;
+    let l = lay(size, 1);
+    assert_eq!(SpanHeap::<&HeapPages>::class_size(l), Some(size));
+    let p = alloc(&h, l);
+    unsafe { h.deallocate(NonNull::new_unchecked(p.as_ptr().add(size - 16)), l) };
 }
 
 /// Only the last handle checks for live objects.
