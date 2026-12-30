@@ -2417,3 +2417,126 @@ fn seventeen_heaps_trim_to_headers() {
     drop(heaps);
     assert_eq!(hp.live_reservations(), 0);
 }
+
+/// A refused LARGE commit whose cleanup release is refused too: the
+/// fresh reservation leaks uncounted, only `os_failures` changes (a debug
+/// assertion in debug builds, `AllocError` otherwise), and the heap keeps
+/// working.
+#[cfg(feature = "std")]
+#[test]
+fn large_refused_commit_and_refused_cleanup_release() {
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::new(&hp);
+    let l = lay(2 << 20, 8);
+    hp.fail_commit_after(Some(0));
+    hp.fail_release_after(Some(0));
+    let r = catch(|| h.allocate(l));
+    hp.fail_commit_after(None);
+    hp.fail_release_after(None);
+    // A debug assertion in debug builds, `AllocError` otherwise.
+    assert_eq!(r.is_err(), cfg!(debug_assertions));
+    if let Ok(r) = r {
+        assert_eq!(r, Err(AllocError));
+    }
+    let s = h.stats();
+    assert_eq!(
+        s,
+        SpanHeapStats {
+            os_failures: 1,
+            ..SpanHeapStats::default()
+        }
+    );
+    assert_eq!(hp.live_reservations(), 1); // the leaked reservation
+    h.inner.check_invariants(true);
+    let p = alloc(&h, l);
+    unsafe { h.deallocate(p, l) };
+    assert_eq!(h.stats().large_reservations, 0);
+    assert_eq!(hp.live_reservations(), 1);
+}
+
+/// The direct `allocator_api2` impl on LARGE blocks: `allocate_zeroed`
+/// zeroes a reservation that held dirty bytes before, `grow_zeroed` in
+/// place zeroes exactly the new tail after an in-place shrink left dirty
+/// bytes there, and alignment-changing `grow` / `shrink` move between a
+/// size class, LARGE-by-alignment and LARGE-by-size, keeping the contents
+/// and reporting exact lengths.
+#[test]
+fn direct_api2_large_zeroing_and_alignment_changes() {
+    use allocator_api2::alloc::Allocator as Api2;
+    use core::alloc::Layout;
+    let hp = HeapPages::new().explicit_commit();
+    let h = SpanHeap::new(&hp);
+    let ly = |s, a| Layout::from_size_align(s, a).unwrap();
+    // `allocate_zeroed` after a dirty block of the same layout.
+    let l1 = ly((2 << 20) + 4000, 8);
+    let b = Api2::allocate(&h, l1).unwrap();
+    fill(b.cast(), l1.size(), 0xEE);
+    unsafe { Api2::deallocate(&h, b.cast(), l1) };
+    let b = Api2::allocate_zeroed(&h, l1).unwrap();
+    assert_eq!(b.len(), l1.size());
+    check(b.cast(), l1.size(), 0);
+    fill(b.cast(), l1.size(), 0xEE);
+    // In-place shrink, then in-place `grow_zeroed` over the dirty tail.
+    let l2 = ly((2 << 20) + 10, 8);
+    let b2 = unsafe { Api2::shrink(&h, b.cast(), l1, l2) }.unwrap();
+    assert_eq!((b2.cast::<u8>(), b2.len()), (b.cast::<u8>(), l2.size()));
+    let b3 = unsafe { Api2::grow_zeroed(&h, b2.cast(), l2, l1) }.unwrap();
+    assert_eq!((b3.cast::<u8>(), b3.len()), (b.cast::<u8>(), l1.size()));
+    let p = b3.cast::<u8>();
+    check(p, l2.size(), 0xEE);
+    check(
+        unsafe { NonNull::new_unchecked(p.as_ptr().add(l2.size())) },
+        l1.size() - l2.size(),
+        0,
+    );
+    // Alignment changes: LARGE by size -> LARGE by size and alignment ->
+    // LARGE by alignment only -> a size class -> LARGE by alignment.
+    let l4 = ly(l1.size(), 256 << 10);
+    let b4 = unsafe { Api2::grow(&h, p, l1, l4) }.unwrap();
+    assert_eq!(b4.len(), l4.size());
+    assert_eq!(b4.cast::<u8>().as_ptr() as usize % (256 << 10), 0);
+    check(b4.cast(), l2.size(), 0xEE);
+    let l5 = ly(100, 128 << 10);
+    let b5 = unsafe { Api2::shrink(&h, b4.cast(), l4, l5) }.unwrap();
+    assert_eq!(b5.len(), 100);
+    assert_eq!(b5.cast::<u8>().as_ptr() as usize % (128 << 10), 0);
+    check(b5.cast(), 100, 0xEE);
+    let l6 = ly(50, 8);
+    let b6 = unsafe { Api2::shrink(&h, b5.cast(), l5, l6) }.unwrap();
+    assert_eq!(h.stats().large_reservations, 0);
+    check(b6.cast(), 50, 0xEE);
+    let l7 = ly(60, 1 << 21);
+    let b7 = unsafe { Api2::grow_zeroed(&h, b6.cast(), l6, l7) }.unwrap();
+    assert_eq!(b7.cast::<u8>().as_ptr() as usize % (1 << 21), 0);
+    check(b7.cast(), 50, 0xEE);
+    check(
+        unsafe { NonNull::new_unchecked(b7.cast::<u8>().as_ptr().add(50)) },
+        10,
+        0,
+    );
+    assert_eq!(h.stats().large_reservations, 1);
+    unsafe { Api2::deallocate(&h, b7.cast(), l7) };
+    let s = h.stats();
+    assert_eq!((s.in_use, s.requested, s.large_reservations), (0, 0, 0));
+    check_pages(&h, &hp);
+    h.inner.check_invariants(true);
+}
+
+/// A guard owns a handle: while it lives (a leaked guard: forever) the heap
+/// is not dropped even when every other handle is, so nothing is released.
+#[test]
+fn guard_keeps_the_heap_alive() {
+    let hp = HeapPages::new();
+    let h = SpanHeap::new(&hp);
+    let l = lay(100, 8);
+    let p = alloc(&h, l);
+    let g = core::mem::ManuallyDrop::new(h.bulk_free());
+    drop(h);
+    // The last user handle is gone; the guard's handle still frees.
+    assert_eq!(hp.live_reservations(), 1);
+    unsafe { SpanHeap::<&HeapPages>::deallocate_unowned(p, l) };
+    assert_eq!(g.heap().stats().in_use, 0);
+    assert_eq!(hp.live_reservations(), 1);
+    drop(core::mem::ManuallyDrop::into_inner(g));
+    assert_eq!(hp.live_reservations(), 0);
+}

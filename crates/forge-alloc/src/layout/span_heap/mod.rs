@@ -310,11 +310,16 @@ impl<P: PageSource> SpanHeap<P> {
     /// [`trim`](Self::trim) may be called inside a guard.
     ///
     /// Ending a guard costs one branch when the budget is not exceeded. The
-    /// pass also runs when the guard drops during unwinding; there it makes
-    /// no debug assertion of its own (refusals are only counted in
-    /// [`os_failures`](SpanHeapStats::os_failures)). Leaking a guard
-    /// (`mem::forget`) leaves the budget suspended for the heap's lifetime;
-    /// `trim` still works.
+    /// pass also runs when the guard drops during unwinding; there, with
+    /// the `std` feature, it makes no debug assertion of its own (refusals
+    /// are only counted in [`os_failures`](SpanHeapStats::os_failures)).
+    /// Without `std` the unwinding state cannot be queried, so a refusal in
+    /// that pass is the usual debug assertion, and a panic during
+    /// unwinding aborts.
+    ///
+    /// Leaking a guard (`mem::forget`) leaks its handle: the heap is then
+    /// never dropped, so its segments and LARGE reservations are never
+    /// released, and the budget stays suspended (`trim` still works).
     ///
     /// ```
     /// use forge_alloc::{Allocator, Deallocator, HeapPages, NonZeroLayout, SpanHeap};
