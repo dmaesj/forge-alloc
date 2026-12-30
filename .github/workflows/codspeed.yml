@@ -30,7 +30,12 @@ permissions:
 jobs:
   codspeed:
     name: Run benchmarks
-    runs-on: ubuntu-latest
+    # Pinned: the CodSpeed runner installs its Valgrind build per distro
+    # release and refuses others ("Unsupported system"). Every run failed
+    # that way once `ubuntu-latest` moved past the releases the runner the
+    # action installed supports (last success 2026-06-08, first failure
+    # 2026-12-30, before any benchmark ran).
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
