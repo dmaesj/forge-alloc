@@ -195,6 +195,18 @@ fn next_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed) as u64
 }
 
+/// `deallocate` with a layout no class serves (so no block was ever issued
+/// with it): panics in every build, like a class mismatch (design §4.4).
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn unserved_layout(layout: NonZeroLayout) -> ! {
+    panic!(
+        "SpanHeap: deallocate layout does not match the allocation's size class \
+         ({layout:?} maps to no class)"
+    );
+}
+
 impl<P: PageSource> SpanHeap<P> {
     /// A heap with the default [`SpanHeapConfig`]. Reserves nothing yet.
     pub fn new(pages: P) -> Self {
@@ -287,9 +299,10 @@ impl<P: PageSource> SpanHeap<P> {
     /// # Panics
     ///
     /// In every build, if `layout` maps to a different size class than the
-    /// block's run ("deallocate layout does not match the allocation's
-    /// size class"), or if the block's run is already empty (a double free
-    /// of its last object). Both are checked before any counter changes.
+    /// block's run, or to no class at all ("deallocate layout does not
+    /// match the allocation's size class"), or if the block's run is
+    /// already empty (a double free of its last object). Both are checked
+    /// before any counter changes.
     /// Debug builds also check the segment header's magic, the object
     /// start and the live count, so most other violations panic in tests
     /// instead of corrupting the heap.
@@ -297,8 +310,9 @@ impl<P: PageSource> SpanHeap<P> {
     pub unsafe fn deallocate_unowned(ptr: NonNull<u8>, layout: NonZeroLayout) {
         let size = layout.size().get();
         let Some(c) = class_index(size, layout.align().get()) else {
-            debug_assert!(false, "SpanHeap: layout {layout:?} was never issued");
-            return;
+            // No block was ever issued with this layout, so it cannot be the
+            // allocation's: the same check, and panic, as a class mismatch.
+            unserved_layout(layout)
         };
         // SAFETY: forwarded (caller).
         unsafe { HeapInner::<P>::free(ptr, c, size) }

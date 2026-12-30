@@ -239,6 +239,121 @@ impl<P: PageSource> HeapInner<P> {
         self.cached_spans.get()
     }
 
+    /// Test builds: check every cross-structure invariant of the span
+    /// policy (design §4.1, §4.2) and panic on the first violation. `keep`
+    /// says whether `held <= keep_committed_spans` must hold (it may not
+    /// after a debug panic on a refused decommit cut a pass short).
+    #[cfg(test)]
+    pub(crate) fn check_invariants(&self, keep: bool) {
+        // SAFETY: test-only walk of live structures; no `PageSource` call
+        // and no other table borrow while it runs.
+        unsafe {
+            self.debug_check_table();
+            let mut queued_total = 0usize;
+            let mut committed = 0usize;
+            let mut empty = 0usize;
+            for e in self.table().iter() {
+                let seg = e.seg.as_ptr();
+                let (free, cfree, q) = ((*seg).free_spans, (*seg).committed_free, (*seg).queued);
+                assert_eq!(free & !DATA_MASK, 0, "span 0 free");
+                assert_eq!(cfree & !free, 0, "committed_free not free");
+                assert_eq!(q & !cfree, 0, "queued not committed_free");
+                queued_total += q.count_ones() as usize;
+                committed +=
+                    self.hdr_bytes + SPAN * ((DATA_MASK & !free) | cfree).count_ones() as usize;
+                let is_empty = free == DATA_MASK && cfree == 0;
+                assert_eq!((*seg).empty, is_empty, "empty flag (slot {})", (*seg).slot);
+                empty += is_empty as usize;
+                for i in 1..SPANS {
+                    let s = meta(seg, i);
+                    if free & (1 << i) != 0 {
+                        assert_eq!((*s).class, FREE_CLASS, "free span {i} has a class");
+                        assert_eq!((*s).head_offset, 0);
+                    }
+                }
+            }
+            assert_eq!(committed, self.committed.get(), "committed counter");
+            assert_eq!(empty, self.empty_segments.get(), "empty_segments");
+            // FIFO: links, membership = queued bitmaps, length.
+            let mut n = 0usize;
+            let mut prev = None;
+            let mut cur = self.fifo_head.get();
+            while let Some(s) = cur {
+                let s = s.as_ptr();
+                assert_eq!((*s).prev, prev, "FIFO prev link");
+                assert!(
+                    (*seg_of(s)).queued & (1 << (*s).idx) != 0,
+                    "FIFO span not queued"
+                );
+                n += 1;
+                assert!(n <= queued_total, "FIFO longer than the queued bitmaps");
+                prev = NonNull::new(s);
+                cur = (*s).next;
+            }
+            assert_eq!(self.fifo_tail.get(), prev, "FIFO tail");
+            assert_eq!(n, queued_total, "FIFO length vs queued bitmaps");
+            assert_eq!(n, self.fifo_len.get(), "fifo_len");
+            // Cache list.
+            let (mut spans, mut runs) = (0usize, 0usize);
+            let mut prev = None;
+            let mut cur = self.cache_head.get();
+            while let Some(m) = cur {
+                let m = m.as_ptr();
+                assert_eq!((*m).prev, prev, "cache prev link");
+                assert!((*m).flags & FLAG_CACHED != 0);
+                assert_eq!((*m).class, FREE_CLASS);
+                assert_eq!((*m).live, 0);
+                let c = (*m).bump as usize;
+                assert_eq!(self.cached[c].get(), NonNull::new(m), "cached[{c}]");
+                let seg = seg_of(m);
+                let (h, k) = ((*m).idx as usize, (*m).run_spans as usize);
+                assert_eq!(k, RUN_SPANS[c] as usize);
+                assert_eq!(
+                    (*seg).free_spans & range_mask(h, k),
+                    0,
+                    "cached run spans free"
+                );
+                for i in h + 1..h + k {
+                    assert_eq!((*meta(seg, i)).class as usize, c);
+                    assert_eq!((*meta(seg, i)).head_offset as usize, i - h);
+                }
+                spans += k;
+                runs += 1;
+                prev = NonNull::new(m);
+                cur = (*m).next;
+            }
+            assert_eq!(self.cache_tail.get(), prev, "cache tail");
+            assert_eq!(spans, self.cached_spans.get(), "cached_spans");
+            assert_eq!(
+                runs,
+                self.cached.iter().filter(|c| c.get().is_some()).count(),
+                "cached[] vs cache list"
+            );
+            // Non-full lists.
+            for (c, head) in self.nonfull.iter().enumerate() {
+                let mut prev = None;
+                let mut cur = head.get();
+                while let Some(m) = cur {
+                    let m = m.as_ptr();
+                    assert_eq!((*m).prev, prev, "nonfull prev link");
+                    assert_eq!((*m).class as usize, c, "nonfull run class");
+                    assert!((*m).flags & FLAG_CACHED == 0);
+                    assert!((*m).live < CAPACITY[c], "full run on nonfull");
+                    prev = NonNull::new(m);
+                    cur = (*m).next;
+                }
+            }
+            if keep {
+                assert!(
+                    self.held() <= self.cfg.keep_committed_spans,
+                    "held {} > keep {}",
+                    self.held(),
+                    self.cfg.keep_committed_spans
+                );
+            }
+        }
+    }
+
     /// In-place resize inside one class: only `requested` changes.
     #[inline]
     pub(crate) fn resize_in_place(&self, old: usize, new: usize) {

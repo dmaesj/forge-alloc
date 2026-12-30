@@ -33,7 +33,7 @@ fn alloc(h: &SpanHeap<impl PageSource>, l: NonZeroLayout) -> NonNull<u8> {
 
 /// `committed` must equal what the explicit-commit `HeapPages` tracks, and
 /// `reserved` its live reservations.
-fn check_pages(h: &SpanHeap<&HeapPages>, hp: &HeapPages) {
+fn check_pages<P: PageSource>(h: &SpanHeap<P>, hp: &HeapPages) {
     let s = h.stats();
     if let Some(c) = hp.committed_bytes() {
         assert_eq!(s.committed, c, "{s:?}");
@@ -1303,6 +1303,32 @@ fn layout_mismatch_free_panics() {
     unsafe { h.deallocate(p, lay(200, 8)) };
 }
 
+/// A free with a layout no class serves (above 1 MiB, or aligned above
+/// 64 KiB) cannot match the block: it panics in every build like any
+/// class mismatch, before any counter changes, instead of returning
+/// silently (and leaking the block) in release builds.
+#[cfg(feature = "std")]
+#[test]
+fn unserved_layout_free_panics_cleanly() {
+    let hp = HeapPages::new();
+    let h = SpanHeap::new(&hp);
+    let l = lay(100, 8);
+    let p = alloc(&h, l);
+    let before = h.stats();
+    for bad in [lay(2 << 20, 8), lay(100, 2 * SPAN)] {
+        let r = catch(|| unsafe { h.deallocate(p, bad) });
+        let msg = r.unwrap_err();
+        let msg = msg.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(
+            msg.contains("does not match the allocation's size class"),
+            "{msg}"
+        );
+        assert_eq!(h.stats(), before);
+    }
+    unsafe { h.deallocate(p, l) };
+    assert_eq!(h.stats().in_use, 0);
+}
+
 /// The same check, release builds included, observed: the counters are
 /// untouched and the block can still be freed correctly. A double free of
 /// a run's last object hits the (now empty, cached) run and panics too.
@@ -1397,5 +1423,146 @@ fn placement_is_deterministic_across_identical_runs() {
             assert!(a.1.release_calls > 0, "{:?}", a.1);
         }
         assert_eq!(a, b, "{config:?}");
+    }
+}
+
+/// A source refusing (or panicking in) `decommit` / `release` on a
+/// pseudo-random schedule.
+#[cfg(feature = "std")]
+struct Flaky<'a> {
+    inner: &'a HeapPages,
+    x: Cell<u64>,
+    /// Refuse about one call in `every` (0 = never).
+    every: u64,
+}
+
+#[cfg(feature = "std")]
+impl Flaky<'_> {
+    fn refuse(&self) -> bool {
+        let mut x = self.x.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.x.set(x);
+        if self.every != 0 && x % (3 * self.every) == 1 && !std::thread::panicking() {
+            panic!("injected page source panic");
+        }
+        self.every != 0 && x % self.every == 0
+    }
+}
+
+#[cfg(feature = "std")]
+// SAFETY: forwards to `HeapPages`, or refuses / panics before doing
+// anything (a refused release leaves the reservation unchanged: clause 7).
+unsafe impl PageSource for Flaky<'_> {
+    fn page_size(&self) -> usize {
+        self.inner.page_size()
+    }
+    fn reserve(&self, len: usize, align: usize) -> Result<NonNull<u8>, AllocError> {
+        self.inner.reserve(len, align)
+    }
+    unsafe fn commit(&self, ptr: NonNull<u8>, len: usize) -> Result<(), AllocError> {
+        unsafe { self.inner.commit(ptr, len) }
+    }
+    unsafe fn decommit(&self, ptr: NonNull<u8>, len: usize) -> bool {
+        !self.refuse() && unsafe { self.inner.decommit(ptr, len) }
+    }
+    unsafe fn release(&self, ptr: NonNull<u8>, len: usize) -> bool {
+        !self.refuse() && unsafe { self.inner.release(ptr, len) }
+    }
+    fn commit_is_implicit(&self) -> bool {
+        self.inner.commit_is_implicit()
+    }
+}
+
+/// Random alloc / free over many configurations (keep 0, 1, odd, default;
+/// commit-ahead; refused or panicking decommits and releases): after every
+/// operation the FIFO, the `queued` bitmaps, the cached runs, the segment
+/// table and the counters agree, `held <= keep` (when no pass was cut
+/// short), `committed` matches the source,
+/// and every live block keeps its contents (no decommit ever covers it).
+#[cfg(feature = "std")]
+#[test]
+fn policy_invariants_hold_under_random_ops() {
+    let n = if cfg!(miri) { 60 } else { 3000 };
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    // Under Miri: fewer configurations and operations (each segment is a
+    // 4 MiB `HeapPages` block).
+    let keeps: &[usize] = if cfg!(miri) {
+        &[1, 3]
+    } else {
+        &[0, 1, 2, 3, 5, 16, 64]
+    };
+    for &keep in keeps {
+        for (segs, ahead) in [(0, 1), (1, 4), (2, 16)] {
+            for explicit in [false, true] {
+                if cfg!(miri) && !explicit {
+                    continue;
+                }
+                for every in [0u64, 7] {
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let hp = if explicit {
+                        HeapPages::new().explicit_commit()
+                    } else {
+                        HeapPages::new()
+                    };
+                    let src = Flaky {
+                        inner: &hp,
+                        x: Cell::new(seed | 1),
+                        every,
+                    };
+                    let h = SpanHeap::with_config(&src, cfg(keep, segs, ahead));
+                    let mut x = seed | 1;
+                    let mut rnd = move || {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        x
+                    };
+                    // A panic in the source (or a debug panic on a refusal) cuts a
+                    // pass short; the budget is restored only by a later retire.
+                    let strict = every == 0;
+                    let mut live: Vec<(NonNull<u8>, NonZeroLayout, u8)> = Vec::new();
+                    for step in 0..n {
+                        let r = rnd();
+                        let free_bias = if (step / (n / 8)) % 2 == 0 { 4 } else { 7 };
+                        let ok = if !live.is_empty() && r % 10 < free_bias {
+                            let (p, l, v) = live.swap_remove((rnd() % live.len() as u64) as usize);
+                            let len = l.size().get().min(64);
+                            check(p, len, v);
+                            catch(|| unsafe { h.deallocate(p, l) }).is_ok()
+                        } else {
+                            let size = match r % 8 {
+                                0..=4 => 1 + (r >> 8) as usize % 1024,
+                                5 | 6 => 1 + (r >> 8) as usize % (16 << 10),
+                                _ => 1 + (r >> 8) as usize % (1 << 20),
+                            };
+                            let align = 1 << ((r >> 40) % 8);
+                            let l = lay(size, align);
+                            let p = alloc(&h, l);
+                            assert_eq!(p.as_ptr() as usize % align, 0);
+                            let v = (r >> 32) as u8;
+                            fill(p, l.size().get().min(64), v);
+                            live.push((p, l, v));
+                            true
+                        };
+                        h.inner.check_invariants(ok && strict);
+                        {
+                            check_pages(&h, &hp);
+                        }
+                    }
+                    for (p, l, v) in live {
+                        check(p, l.size().get().min(64), v);
+                        let ok = catch(|| unsafe { h.deallocate(p, l) }).is_ok();
+                        h.inner.check_invariants(ok && strict);
+                    }
+                    assert_eq!(h.stats().in_use, 0);
+                    // Drop reports a refused release with a debug assertion.
+                    let _ = catch(move || drop(h));
+                }
+            }
+        }
     }
 }

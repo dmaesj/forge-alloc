@@ -33,8 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `StdCompat<SpanHeap<_>>` is an `allocator_api2` allocator.
   `SpanHeap::deallocate_unowned(ptr, layout)` frees without a handle (the
   heap is found from the segment header); it panics in every build if the
-  layout's size class differs from the block's run (or the run is already
-  empty) instead of corrupting the counters. `class_size`, `id` (identity
+  layout's size class differs from the block's run (or the layout maps to
+  no class, or the run is already empty) instead of corrupting the
+  counters. `class_size`, `id` (identity
   only: it follows cross-thread creation order, so it must not feed
   hashing, ordering or replayed state), `owner_id`.
   Segments are advised `PageHint::NoHugePages` by default (measured: under
