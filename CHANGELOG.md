@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added — `forge-alloc`
-- **`SpanHeap<P: PageSource>`** (milestones M-B and M-C of
+- **`SpanHeap<P: PageSource>`** (milestones M-B, M-C and M-D of
   `docs/design/SPAN_HEAP.md`) — a growable, size-classed, single-threaded
   heap that returns freed memory to the OS. 60 classes from 16 B to 1 MiB
   (every power of two exact); larger requests, or alignments above 64 KiB
@@ -19,8 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run lists with lazy carving and in-object `u16` free-list links
   (no atomics, locks or searching on the hot path). An emptied run stays
   whole as its class's cached run (one per class), so the next run of that
-  class reuses it with no search or syscall; other emptied runs are
-  retired to a FIFO. Cached and retired spans share the
+  class reuses it with no search or syscall; a run that empties as the
+  last run on its class's non-full list stays on it, so an object
+  allocated and freed alone in its class reuses the same run with no list
+  change (1.10-1.25× glibc's tcache on that 64 B cycle on WSL2, 0.24× the
+  Windows heap); other emptied runs are retired to a FIFO. Cached and retired spans share the
   `keep_committed_spans` budget (default 64 spans = 4 MiB, so a free burst
   of up to 4 MiB makes no syscall); past it, one pass decommits down to
   half the budget, queued spans first (per segment, oldest segment first,
@@ -61,6 +64,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `allocator_api2::alloc::Allocator` directly (blocks report exactly
   `layout.size()`, as with `StdCompat`).
   `OsSpanHeap` aliases `SpanHeap<OsPages>`.
+  Above 16 segments (64 MiB) the search for free spans for a new run
+  reads a two-level bitmap index per run length (refreshed lazily) instead
+  of scanning every segment; it picks the same segment, so placement is
+  unchanged (1 GiB heap, 64 KiB run cycle: ~4× faster).
+  Benchmarked against the system allocator (`forge-bench` `span_heap`:
+  mixed 16..=1024 B LIFO / random-order / churn, transient objects,
+  512 MiB fills in fresh and retained memory, a 1400 MiB flush) and
+  checked against process RSS (`tests/span_heap_rss.rs`: after `trim`,
+  RSS is back to the baseline within one header page per heap, for one
+  heap and for 17); results in the design's §11. Usage docs on
+  `SpanHeap` (what stays committed after plain frees, a guard and `trim`)
+  and in the README.
 
 ## [0.4.0] - 2026-12-29
 

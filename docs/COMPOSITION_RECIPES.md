@@ -12,6 +12,7 @@ is for *callers* assembling the pieces.
 - [Cross-thread bump arena](#cross-thread-bump-arena)
 - [Typed object pool](#typed-object-pool)
 - [Multi-size general allocator](#multi-size-general-allocator)
+- [Growable heap that gives memory back](#growable-heap-that-gives-memory-back)
 - [Hardened slab for security-critical data](#hardened-slab-for-security-critical-data)
 - [Bounded heap with overflow fallback](#bounded-heap-with-overflow-fallback)
 - [Observable production allocator](#observable-production-allocator)
@@ -97,6 +98,43 @@ single bump arena, simpler than a full malloc.
 **Pitfalls**: each class region requires backing alignment up to that
 class's stride. `InlineBacked` (`MAX_ALIGN = 16`) caps at 16-byte
 classes; use `MmapBacked` or `System` for larger.
+
+---
+
+## Growable heap that gives memory back
+
+```rust
+// One heap per database (or per tenant, per cache, ...), one thread.
+let db: OsSpanHeap = SpanHeap::new(OsPages::new());
+let map = hashbrown::HashMap::<K, V, _>::new_in(db.clone()); // allocator_api2
+
+// Flush: tear the structure down in a bulk-free scope, then trim.
+{
+    let _guard = db.bulk_free();
+    drop(map);
+}
+db.trim(); // RSS back to one header page for this heap
+```
+
+`SpanHeap` grows without limit (4 MiB segments, 60 size classes up to
+1 MiB, larger blocks are their own mapping), frees in O(1) from the
+pointer alone (`SpanHeap::deallocate_unowned` needs no handle), and
+returns emptied spans to the OS (`MADV_DONTNEED` / `MEM_DECOMMIT`)
+under a deterministic, count-based keep budget. `stats()` gives exact
+`in_use` / `committed` / `reserved` counters.
+
+**Use when**: a long-lived, single-threaded owner allocates many small
+objects of mixed sizes and must give the memory back when it drops them
+(a keyspace flush, a cache eviction), which a process-wide malloc often
+does not.
+
+**Pitfalls**: `!Send`, one heap per thread. After frees, up to
+`keep_committed_spans` spans (4 MiB by default) stay committed for
+reuse, half that after a bulk-free guard; call `trim()` when RSS
+matters. Only empty runs go back: freeing a scattered 90% of objects
+leaves most runs partly used and committed. Composes with `Faulty`
+for OOM tests; `deallocate_unowned` bypasses any wrapper that keeps
+per-free state (see its docs).
 
 ---
 

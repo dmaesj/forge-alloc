@@ -19,15 +19,16 @@ Companion to [`COMPOSITION_RECIPES.md`](COMPOSITION_RECIPES.md)
                          │   wrap any Layer-2 (or each other)
                          ↓
    Layer 2    layout primitives — BumpArena, SharedBumpArena, Slab,
-   layout/          SizeClassed, StackAlloc, ExtendableSlab,
+   layout/          SizeClassed, StackAlloc, ExtendableSlab, SpanHeap,
                    GenerationalSlab, SlabOwner/SlabRemote, WithFallback
                          │   organize memory from a Layer-1 backing
                          ↓
-   Layer 1    backings — InlineBacked, MmapBacked, System
-   backing/         "where do bytes come from"
+   Layer 1    backings — InlineBacked, MmapBacked, System; page sources
+   backing/         (PageSource: OsPages, HeapPages) for SpanHeap
+                   "where do bytes come from"
                          │
                          ↓
-   Layer 0    traits — Allocator, Deallocator, OsBacked, FixedRange,
+   Layer 0    traits — Allocator, Deallocator, OsBacked, PageSource, FixedRange,
    forge-           FreelistProtection, ProtectFlags — plus NonZeroLayout
    alloc-core       and StdCompat<A>
 ```

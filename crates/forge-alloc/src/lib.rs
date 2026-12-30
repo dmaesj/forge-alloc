@@ -11,7 +11,9 @@
 //!   [`StaticBacked`], [`HeapBytes`], [`MmapBacked`], [`HugePageBacked`],
 //!   [`System`].
 //! - **layout** — Layer 2: structure over a backing — [`BumpArena`], [`Slab`],
-//!   [`SizeClassed`], [`StackAlloc`], [`WithFallback`], and more.
+//!   [`SizeClassed`], [`StackAlloc`], [`WithFallback`], [`SpanHeap`] (a
+//!   growable general-purpose heap that returns freed memory to the OS),
+//!   and more.
 //! - **hardening** — Layer 3: security & observability wrappers — [`Canary`],
 //!   [`PoisonOnFree`], [`Quarantine`], [`GuardPage`], [`Statistics`], and more.
 //!

@@ -172,6 +172,56 @@ pub struct SpanHeapStats {
 /// spans merge into about one decommit per segment. [`trim`](Self::trim)
 /// returns every free committed span regardless of the budget.
 ///
+/// # Giving memory back
+///
+/// Once every object is freed, what stays committed depends on how they
+/// were freed:
+///
+/// | after | free memory still committed |
+/// |---|---|
+/// | plain frees | up to `keep_committed_spans` spans (default 4 MiB) |
+/// | the last [`bulk_free`](Self::bulk_free) guard ends | up to `keep_committed_spans / 2` spans (default 2 MiB) |
+/// | [`trim`](Self::trim) | none: only the header page of up to `keep_empty_segments` empty segments (default one 4 KiB page) |
+///
+/// (plus one header page for each segment still holding a kept span). So
+/// call `trim` after dropping a large structure when RSS matters: a server
+/// with one heap per database keeps up to 2 MiB per heap after a flushing
+/// guard ends (34 MiB for 17 heaps), and one page per heap after `trim`.
+/// `tests/span_heap_rss.rs` measures this against process RSS (design §11).
+///
+/// ```
+/// use forge_alloc::{Allocator, Deallocator, HeapPages, NonZeroLayout, SpanHeap};
+///
+/// let heap = SpanHeap::new(HeapPages::new());
+/// let layout = NonZeroLayout::from_size_align(256, 8).unwrap();
+/// let blocks: Vec<_> = (0..10_000).map(|_| heap.allocate(layout).unwrap()).collect();
+/// {
+///     // No decommit per emptied run while the guard lives.
+///     let _guard = heap.bulk_free();
+///     for b in blocks {
+///         unsafe { heap.deallocate(b.cast(), layout) };
+///     }
+/// } // The guard ends: one pass, down to half the keep budget.
+/// heap.trim(); // The rest.
+/// let s = heap.stats();
+/// assert_eq!(s.in_use, 0);
+/// assert_eq!((s.segments, s.committed), (1, 4096)); // one kept header page
+/// ```
+///
+/// # Performance
+///
+/// An allocation pops a free list or bumps a cursor, a free pushes onto
+/// one, and an object that is allocated and freed alone in its class
+/// keeps reusing the class's cached run in place, with no list change and
+/// no syscall. Finding free spans for a new run scans the segments up to 16
+/// of them and reads a bitmap index beyond, with the same choice either
+/// way. What these paths cost against the platform allocator is
+/// measured in `forge-bench`'s `span_heap` bench (design §11). The first
+/// write to each new page is a page fault, which every allocator pays and
+/// which dominates filling a fresh heap; a heap that gave memory back pays
+/// it again when it refills. `keep_committed_spans` trades that refill
+/// cost against the memory kept.
+///
 /// # Backing
 ///
 /// Any [`PageSource`]: [`OsPages`](crate::OsPages) in production

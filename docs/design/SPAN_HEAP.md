@@ -1,6 +1,6 @@
 # Design: `PageSource` + `SpanHeap` — a growable, decommitting size-classed heap
 
-Status: **r1: reviewed by Determ 2026-12-29; PageSource (§1) approved; M-A done; M-B (SpanHeap small/medium path, counters, §4.1-4.2 policy) implemented 2026-12-29; §4.2 policy revised and §4.4 added 2026-12-30 after a performance audit (§11); M-C (LARGE path, bulk free, `trim`, direct allocator_api2 impl) implemented 2026-12-30, pending adversarial review (deviations in §10, M-C); eviction order and segment release revised after Determ's M-C review (§10, notes 25-27)** (consumer: Determ / determ-kv per-database heaps).
+Status: **r1: reviewed by Determ 2026-12-29; PageSource (§1) approved; M-A done; M-B (SpanHeap small/medium path, counters, §4.1-4.2 policy) implemented 2026-12-29; §4.2 policy revised and §4.4 added 2026-12-30 after a performance audit (§11); M-C (LARGE path, bulk free, `trim`, direct allocator_api2 impl) implemented 2026-12-30, pending adversarial review (deviations in §10, M-C); eviction order and segment release revised after Determ's M-C review (§10, notes 25-27); M-D (bench gate, RSS proof, docs) done 2026-12-30: results in §11.1, notes 28-32 in §10** (consumer: Determ / determ-kv per-database heaps).
 Date: 2026-12-29 (revised 2026-12-30).
 
 ## 0. Problem and requirements
@@ -249,12 +249,16 @@ so the choice is ASLR-independent):
 3. else reserve a new segment (`reserve` + commit the header page).
    Failure → `AllocError`, with heap state unchanged.
 
-Bit search is a few word operations per segment, done only on the cold path,
-over a dense segment table (segment pointer, creation sequence number `seq`
-and a copy of its two bitmaps, sorted by `seq`, which is creation order)
-rather than the headers themselves: one scan answers both
-steps 1 and 2, and touches no header 4 MiB apart. On a 1 GiB heap (256
-segments) this took a new-run alloc/free cycle from ~7.8 µs to ~0.3 µs.
+The search runs only on the cold path, over a dense segment table
+(segment pointer, creation sequence number `seq` and a copy of its two
+bitmaps, sorted by `seq`, which is creation order)
+rather than the headers themselves, and it touches no header 4 MiB apart. A
+linear scan of that table took a new-run alloc/free cycle on a 1 GiB heap
+(256 segments) from ~7.8 µs to ~0.3 µs; since M-D a two-level bitmap index
+per run length answers steps 1 and 2 with the same choice in a few word
+operations (one summary word covers 4096 segments, 16 GiB; note 32). The
+index is updated in `sync` and shifted on `Vec::remove` (O(segments / 64)).
+
 A segment finds its own entry by binary search on the `seq` in its header,
 so releasing a segment is that search plus one contiguous `Vec::remove`,
 with no other header written (§10, note 26).
@@ -287,7 +291,7 @@ until `held` is at most **`keep_committed_spans / 2`** (the target):
    until the target is reached or the segment has none left; repeat with
    the new FIFO head.
 2. **Then, only if nothing is queued and `held` is still over the target,
-   cached runs, oldest cached first** (a cache list in caching order).
+   cached runs, oldest cached first** (by a per-class caching stamp; note 30).
    An evicted run is freed and its spans queued (after any spans of its
    segment that become queued because the segment is now unused, note 6),
    and step 1 decommits them, merged with adjacent queued spans of that
@@ -476,7 +480,7 @@ determ-kv's faulty-allocator DST).
 1. **M-A** `PageSource` trait + `OsPages` + `HeapPages` + tests → adversarial review loop.
 2. **M-B** `SpanHeap` small/medium path + counters + policy §4.1-4.2 → review loop. **Implemented** (`crates/forge-alloc/src/layout/span_heap/`); deviations in §10.
 3. **M-C** LARGE path, grow/shrink, bulk free, `trim`, allocator_api2 impl → review loop. **Implemented** 2026-12-30; deviations in §10 (M-C).
-4. **M-D** bench + RSS proof + docs (ARCHITECTURE, COMPOSITION_RECIPES, CHANGELOG) → release 0.3.8 (publish only with user confirmation).
+4. **M-D** bench + RSS proof + docs (ARCHITECTURE, COMPOSITION_RECIPES, CHANGELOG) → release 0.3.8 (publish only with user confirmation). **Done** 2026-12-30 (not released): gate table and RSS results in §11.1, implementation notes 28-32 in §10.
 5. Then forge-containers `BTreeMap`/`BTreeSet` (separate design).
 ## 8a. Known platform limits (from the M-A review)
 
@@ -564,6 +568,14 @@ Built in the same module (`heap.rs`: LARGE path, guard, `trim`; `mod.rs`: `BulkF
 
 (a), (b) and the one-object cycles make no budget pass and do not touch the changed code; they are unchanged within noise. Churn (c) varies run to run as before (§11). The release case is ~12% faster: the guard's end makes ~8 decommits and 6 releases, whose syscalls dominate; what went is the renumbering of up to ~250 headers 4 MiB apart per release.
 
+### M-D implementation notes (2026-12-30)
+
+28. **The Linux 1 KiB fill gap was the bench, not the heap.** The `fill` bench (512 MiB of 1 KiB blocks, then free) read 605 ns per allocation for `SpanHeap` against 99 ns for glibc on WSL2. Measured with a probe (`getrusage` fault counts, `strace -c`; `perf` is not available in this WSL2 kernel): the fill is page-fault bound for every allocator. A fresh fill takes ~131k minor faults (one per 4 KiB page) for both `SpanHeap` and glibc, at ~2 µs each on WSL2 (the VM backing guest memory; a write fault, a refault after `MADV_DONTNEED` and `MADV_POPULATE_WRITE` in 64 KiB, 1 MiB or 4 MiB batches all cost the same ~2 µs per page), so ~500 ns per 1 KiB object whoever allocates it. Syscalls are not the cost: the `SpanHeap` fill makes 128 `mmap` reservations (plus the trims), 128 `MADV_NOHUGEPAGE` and ~380 `MADV_DONTNEED` while freeing, about 0.1 s in all; glibc makes ~4k `brk` calls. `MADV_NOHUGEPAGE` is not the cost either (THP is `madvise` here, so glibc gets no huge pages; letting THP back the segments cut the faults to 261 but the fill still cost 210-540 ns per object, the cost being the fresh memory itself). The bench gave `SpanHeap` a new heap per iteration (all faults) and glibc the memory retained from the preceding 1 GiB `pingpong` prefill, which criterion's later allocations pinned below the top of the heap (no faults). Run alone, the old bench read `SpanHeap` 383 ms against glibc 443 ms. With retained memory on both sides, the hot path fills at ~50 ns per object against glibc's ~68 ns. The bench now measures both states explicitly (`fresh`: new heap / glibc after `malloc_trim(0)`; `retained`: the default heap, a heap with `keep_committed_spans = usize::MAX`, and glibc with a pinned top); the default heap's refill pays the faults again because it gave the memory back, which is the RSS policy and not overhead. Nothing in the heap changed for this.
+29. **SpanMeta: `live`, `bump`, `free_head` are `u32`; `flags` is gone.** As adjacent `u16`s, the allocation path stored `bump` with a 2-byte store and LLVM loaded `live` with a 4-byte load covering it, a store-forwarding stall on every carve from a fresh or reset run (`new_run` also reset `bump` + `free_head` with one 4-byte store that crossed an 8-byte boundary). Each field now has its own aligned 4-byte slot; the struct is still 32 bytes (the 4 bytes of padding and `flags` paid for it). `flags` held only `FLAG_CACHED`, which only debug checks read: a run is cached iff it is `cached[c]`. In-object free-list links stay `u16` (at most 4096 objects per run).
+30. **Cached runs: an age stamp instead of a list, and caching in place.** The transient-object cycle (allocate and free one object in a class that holds nothing else, the `pingpong` bench) cost 26 ns against glibc's 15.6 on WSL2 (1.7×), all of it in the cached-run transition: free unlinked the run from `nonfull[c]` and appended it to a cross-class cache list, the next allocation unlinked it and pushed it back. Now (a) eviction order (oldest cached first) comes from a per-class `cache_age` stamp, taken from a heap counter when the run is cached; eviction and `trim` scan the 60 classes for the smallest (cold paths), so caching and reusing a run touch no links. (b) A run that empties while it is the tail of `nonfull[c]` (in particular the only run on it) stays there as the cached run, reset to object 0 (`class = FREE_CLASS`, so the free path's class check still catches a double free into it). The allocation that reaches it revives it (one branch on the allocation path, `live == 1`, plus a class load only for a run's first object). Placement is unchanged: a tail is reached only after every run ahead of it is full, exactly when `new_run` would have taken it off the list; eviction and `trim` unlink it first. The free fast path gains nothing; `retire_run` is a small leaf (the FIFO case and the budget pass are out of line, the pass behind a `held > keep` check). New tests: `cached_in_place_keeps_placement_and_list_order`, `cached_in_place_run_leaves_its_list_on_eviction_and_trim`, `double_free_into_run_cached_in_place_panics`; every existing placement, syscall-count and model test passes unchanged.
+31. **RSS proof** (§7): `tests/span_heap_rss.rs`, one test in its own binary (Linux statm, Windows working set via `K32GetProcessMemoryInfo`; not on macOS, whose `MADV_FREE` is lazy; not under Miri). It fills 256 MiB of mixed 16..=1024 B objects, frees everything, trims, for one heap (plain frees) and for 17 heaps (one bulk-free guard each, as Determ flushes), and asserts that `committed` after `trim` is exactly one header page per heap and that RSS is back within that plus 4 MiB of slack. It prints the system allocator's numbers for the same sequence (free all, then `malloc_trim(0)`; with and without a block allocated after the fill pinning the top). Results in §11.
+32. **Run search: a segment index above 16 segments, the same choice.** `new_run` scanned the segment table in creation order (about ten instructions per segment), so on a 1 GiB heap (256 segments) a 64 KiB alloc/alloc/free/free cycle that needs a fresh run every time cost ~210-250 µs per 1000 allocations on WSL2. `fit.rs` adds a two-level bitmap per run length `k` (1..=16) and kind (committed free, free): bit `i` is set iff table entry `i` has `k` contiguous spans of that kind, plus one summary bit per 64-entry word. The lowest set bit is the entry the creation-order scan picks, so placement and syscalls are unchanged. The words of all 32 maps are interleaved (`Vec<[u64; 32]>`, one row per 64 entries), so the segment push reserves two vectors (before the `PageSource` reserve) and a bit flip touches one row. `Vec::remove` of a released segment shifts every map down one bit with carry, O(segments / 64), on that cold path. Maintenance is lazy: `sync` (every run take and retire) only ORs the entry's bit into a dirty bitmap, and the search recomputes the dirty entries' run lengths (a branch-light binary search over doubled masks) before reading the index. The first, eager version recomputed them in every `sync` and slowed the same cycle on a one-segment heap from ~26 to ~38-44 µs. Callgrind put the refresh plus lookup at ~160 instructions more than a one-segment scan, so up to 16 segments (`LINEAR_SCAN_MAX`, 64 MiB) `new_run` still scans; test builds always do both and assert the same choice. Results (WSL2, `pingpong/*/64k_pair`, µs per 1000 allocations, interleaved runs): one segment 24-28 before, 27-29 after; 1 GiB 207-250 before, ~62 after. Most of the rest on the large heap is the existing O(log n) `seg_index` search in `take_run` and `retire_to_fifo` (~90 instructions each at 256 segments). Checks: `check_invariants` and the debug table check verify every bitmap, summary bit and stored run length against the table; `fit` unit tests check the index against a model with removals at the front, the middle and word boundaries, and `longest_run` against the shift-and-AND loop; `segment_search_index_matches_linear_scan` drives a heap past 64 and 128 segments with front, middle and word-boundary releases and compares the two choices at every `new_run`.
+
 ## 11. Policy revision after the performance audit (2026-12-30)
 
 The audit found two policy costs. **P-1:** at the old 16-span budget, a free
@@ -598,3 +610,68 @@ Windows 11 native, and WSL2 Ubuntu on the same machine):
 (a) and (b) now fit the 4 MiB budget and make no syscall per batch; the
 one-object cycles reuse the class's cached run, so the 1 GiB heap no longer
 pays the segment-table scan. Churn (c) rarely empties a run and is unchanged within noise (one WSL2 run read 181 ns; reruns read 157 and 161).
+
+### 11.1 M-D bench gate and RSS (2026-12-30)
+
+Gate: `SpanHeap` within 1.2× of the system allocator on every
+`forge-bench` `span_heap` workload. Criterion medians, after M-D
+(`6d2bb49` + `d573742`), WSL2 Ubuntu pinned to one core and Windows 11
+native on the same machine; ratio = SpanHeap / System.
+
+| workload | WSL2 SpanHeap | WSL2 glibc | ratio | Windows SpanHeap | Windows heap | ratio |
+|---|---|---|---|---|---|---|
+| (a) mixed 16-1024 B, 4096 LIFO | 42.5 µs | 171.3 µs | 0.25 | 43.0 µs | 374.2 µs | 0.11 |
+| (b) mixed 16-1024 B, 4096 random free | 56.9 µs | 361.5 µs | 0.16 | 48.5 µs | 360.5 µs | 0.13 |
+| (c) churn, 100k live | 389 µs | 1069 µs | 0.36 | 317 µs | 1189 µs | 0.27 |
+| one-object cycle, empty, 64 B (1000 ops) | 11.7 µs | 9.8 µs | 1.10-1.25 | 10.9 µs | 45.4 µs | 0.24 |
+| one-object cycle, empty, 64 KiB | 14.0 µs | 154.0 µs | 0.09 | 14.1 µs | 677 µs | 0.02 |
+| one-object cycle, 1 GiB pre-filled, 64 B | 11.8 µs | 9.4 µs | 1.10-1.25 | 13.2 µs | 45.9 µs | 0.29 |
+| one-object cycle, 1 GiB pre-filled, 64 KiB | 13.9 µs | 42.3 µs | 0.33 | 17.9 µs | 1003 µs | 0.02 |
+| 64 KiB pair cycle, empty (new run each cycle) | 27-29 µs | 47-137 µs | < 0.6 | | | |
+| 64 KiB pair cycle, 1 GiB pre-filled | 62-69 µs | 46-61 µs | 1.0-1.5 | | | |
+| fill 512 MiB of 1 KiB, fresh memory | 294.6 ms | 274.8 ms | 1.07 | 179.2 ms | 439.5 ms | 0.41 |
+| fill, retained memory, `keep_committed_spans = MAX` | 22.3 ms | 53.6 ms | 0.42 | 20.7 ms | 372.1 ms | 0.06 |
+| fill, retained memory, default budget | 320.9 ms | 53.6 ms | (policy) | 170.4 ms | 372.1 ms | 0.46 |
+| flush 1400 MiB in a guard | 221.6 ms | 407.0 ms | 0.54 | 398.6 ms | 826.6 ms | 0.48 |
+
+Every workload passes except these three, which are explained rather than
+fixed:
+
+- **The 64 B one-object cycle on WSL2** reads 1.10-1.25× glibc across
+  reruns (SpanHeap steady at 11.5-11.9 µs per 1000 ops; glibc's tcache
+  moves between 9.4 and 10.7). Before M-D it was 1.67-1.79× (note 30).
+  tcache's push/pop of one thread-local slot is the floor; SpanHeap pays
+  the class lookup, the run's counters and the in-object link.
+- **The retained fill with the default budget** refaults every page
+  because the heap gave the memory back after the previous iteration
+  (`keep_committed_spans` 64 spans); that is the RSS policy (R2), not
+  overhead. With the budget lifted, the same fill is 0.42× glibc.
+- The pair cycle on the 1 GiB heap (new in M-D, note 32) is a new-run
+  stress case without a pre-M-D gate; it is 1.0-1.5× glibc after the
+  search index (3.5-4× before). Its residue is the O(log n) table search
+  in `take_run` and `retire_to_fifo`.
+
+Before M-D (WSL2, HEAD `d684fea`, unpinned): (a) 68.0 vs 306.5 µs, (b) 72.0
+vs 453.6, (c) 659 vs 1643, 64 B cycle 26.6 vs 15.9 (1.67×) and 25.8 vs 14.4
+pre-filled (1.79×), and the old fill read 630.5 vs 80.2 ms because it
+compared fresh memory with glibc's warm memory (note 28).
+
+**RSS** (`tests/span_heap_rss.rs`, note 31; 256 MiB of mixed 16..=1024 B
+blocks, every byte written; MiB of resident memory above the baseline):
+
+| | full | after frees | after `trim` (System: `malloc_trim(0)`) |
+|---|---|---|---|
+| WSL2 SpanHeap, 1 heap, plain frees | 278.0 | 1.8 | 0.02 (committed: one 4 KiB header page) |
+| WSL2 SpanHeap, 17 heaps, a guard each | 278.8 | 26.2 (34.2 committed) | 0.13 (17 header pages) |
+| WSL2 glibc | 263.6 | 263.6 | 0.38 |
+| WSL2 glibc, top pinned by a later block | 263.2 | 263.2 | 0.00 |
+| Windows SpanHeap, 1 heap | 278.1 | 1.8 | 0.05 |
+| Windows SpanHeap, 17 heaps | 278.8 | 17.7 (34.2 committed) | 0.16 |
+| Windows heap | 272.2 | 2.1 | 2.08 (no trim) |
+
+Against Determ's G2 (flushed RSS ≤ 2× Redis, 10-20 MB): after a guarded
+flush each heap keeps half its budget committed (2 MiB at the default 64
+spans), so 17 heaps hold 34 MiB, over the target; `trim` after the flush
+(or `keep_committed_spans` ≤ 16, 0.5 MiB per heap after a guard, 8.5 MiB
+for 17) brings it under. glibc returns nothing to the OS until
+`malloc_trim`.

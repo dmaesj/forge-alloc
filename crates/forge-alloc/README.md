@@ -30,15 +30,50 @@ a per-release summary lives in [`CHANGELOG.md`](https://github.com/dmaesj/forge-
 | `forge-fuzz` | cargo-fuzz targets (workspace-excluded; nightly only) |
 
 Inside `forge-alloc` the three implementation layers are modules —
-**backing** (`InlineBacked`, `MmapBacked`, `System`), **layout**
+**backing** (`InlineBacked`, `MmapBacked`, `System`, and the page
+sources `OsPages` / `HeapPages` for `SpanHeap`), **layout**
 (`BumpArena`, `SharedBumpArena`, `Slab`, `SizeClassed`, `StackAlloc`,
-`ExtendableSlab`, `GenerationalSlab`, `SlabOwner`/`SlabRemote`,
+`ExtendableSlab`, `GenerationalSlab`, `SlabOwner`/`SlabRemote`, `SpanHeap`,
 `WithFallback`), and **hardening** (`Canary`, `PoisonOnFree`,
 `Quarantine`, `Statistics`, `Watermark`, `GuardPage`, `CacheJitter`,
 `HugePageAligned`, `NumaLocal`, `SplitMetadata`, plus `Faulty` for
 test-only fault injection).
 
 One wrapper is for testing rather than production: `Faulty` injects allocation failures on a policy you pick, so the out-of-memory and fallback paths your code rarely exercises can be driven deterministically in tests. See the [composition recipes](https://github.com/dmaesj/forge-alloc/blob/main/docs/COMPOSITION_RECIPES.md) for wiring.
+
+## `SpanHeap`: a growable heap that gives memory back
+
+`SpanHeap<P: PageSource>` is a general-purpose, single-threaded heap:
+60 size classes from 16 B to 1 MiB (every power of two exact), larger
+blocks in their own mapping, O(1) allocate and free with no locks or
+atomics, and a free that finds its heap from the pointer alone. Unlike a
+process-wide malloc, it returns emptied memory to the OS (Linux
+`MADV_DONTNEED`, Windows `MEM_DECOMMIT`) under a count-based keep budget,
+so the same operation sequence always makes the same syscalls and leaves
+the same exact counters (`stats()`). One heap per owner (a database, a
+tenant, a cache) lets dropping that owner give its memory back.
+
+```rust
+use forge_alloc::{Allocator, Deallocator, NonZeroLayout, OsPages, OsSpanHeap, SpanHeap};
+
+let heap: OsSpanHeap = SpanHeap::new(OsPages::new());
+let layout = NonZeroLayout::from_size_align(100, 8).unwrap();
+let blocks: Vec<_> = (0..100_000).map(|_| heap.allocate(layout).unwrap()).collect();
+
+{
+    let _guard = heap.bulk_free(); // batch the decommits of a teardown
+    for b in blocks {
+        unsafe { heap.deallocate(b.cast(), layout) };
+    }
+}
+heap.trim(); // return what the keep budget still holds
+assert_eq!(heap.stats().in_use, 0);
+```
+
+It also implements `allocator_api2::alloc::Allocator`, so `hashbrown`
+and `allocator_api2` collections can use it directly. See the
+[`SpanHeap` docs](https://docs.rs/forge-alloc/latest/forge_alloc/struct.SpanHeap.html)
+and the [design](https://github.com/dmaesj/forge-alloc/blob/main/docs/design/SPAN_HEAP.md).
 
 ## Status
 
