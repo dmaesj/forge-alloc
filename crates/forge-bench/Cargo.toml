@@ -49,3 +49,7 @@ harness = false
 [[bench]]
 name    = "typed_alloc"
 harness = false
+
+[[bench]]
+name    = "span_heap"
+harness = false
