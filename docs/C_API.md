@@ -78,21 +78,28 @@ be frozen for 1.0 once the surface has had real external use.
 
 ## Verification
 
-The FFI surface is exercised two ways:
+The FFI surface is exercised two ways, both CI-enforced on every push:
 
-- **CI-enforced:** an in-crate Rust integration test
-  ([`tests/ffi.rs`](../crates/forge-alloc-capi/tests/ffi.rs)) drives every
+- **Rust integration test:**
+  [`tests/ffi.rs`](../crates/forge-alloc-capi/tests/ffi.rs) drives every
   entry point end-to-end (init → alloc/zeroed → poison-on-free → reset →
   destroy, plus exhaustion and invalid-argument paths), so the behavior is
   covered even where a C toolchain isn't. This is the guarantee that travels
   with the repo.
-- **One-time manual check** (not yet wired into CI): the C and C++ examples were
-  compiled against the generated header and linked the built **desktop `std`
-  cdylib** (MSVC), the exported symbol names were checked against the header, and
-  both examples ran successfully. Separately, the **`no_std` `staticlib-rt`
-  staticlib was build-verified for `thumbv7em-none-eabihf`** (it cannot be built
-  on a host toolchain — see the README caveat). A CI job that compiles the
-  examples and the embedded staticlib would make all of this reproducible.
+- **C/C++ toolchain check** (the `capi_ffi` job in
+  [`ci.yml`](../.github/workflows/ci.yml)): builds the **desktop `std`
+  cdylib**, then compiles the C and C++ examples against the hand-written
+  [`include/forge_alloc.h`](../crates/forge-alloc-capi/include/forge_alloc.h),
+  links them to the library and runs them. A missing or renamed symbol, or a
+  header that no longer matches the Rust signatures closely enough to link and
+  run, fails the job. The same job builds the **`no_std` `staticlib-rt`
+  staticlib for `thumbv7em-none-eabihf`** (it cannot be built for a host
+  target; see the README caveat). This replaced an earlier one-time manual
+  MSVC check.
+
+The header is still maintained by hand, so a signature change that still
+links (for example a changed integer width) is caught only by review and by
+the examples' runtime behavior; `cbindgen` (below) would close that gap.
 
 ## Roadmap (not commitments)
 
