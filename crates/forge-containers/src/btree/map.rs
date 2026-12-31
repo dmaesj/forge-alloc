@@ -1611,6 +1611,7 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
 
 /// Node counts and layouts of a tree, from [`BTreeMap::node_usage`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct NodeUsage {
     /// Number of leaf nodes.
     pub leaves: usize,

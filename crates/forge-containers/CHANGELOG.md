@@ -91,7 +91,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `insert` into a leaf with room skips the reservation step.
   - `try_replace_key` confirms the position `new_cmp` found with at most
     two `Ord` calls against its neighbours instead of a second descent.
-  - `NodeUsage::height`.
+  - `NodeUsage::height`. `NodeUsage` is `#[non_exhaustive]`, so later fields are not breaking.
   - Benchmarks against `std::collections::BTreeMap` (`forge-bench`: the
     `btree` criterion target and the `btree_report` example); results in
     `docs/design/BTREE.md` §13.7.
