@@ -27,11 +27,12 @@
 //!   `try_from_iter_in`, `try_clone`) returns `Result`. On `Err` the tree is
 //!   exactly as before: nodes a split needs are allocated **before** the
 //!   tree is touched. The error carries the rejected key and value.
-//! - **Lookup, iteration and removal** never allocate and never fail.
-//!   `remove`, `pop_*`, `retain`, `drain_range` and dropping a tree only
-//!   free memory. After a removal a small tree may move to a smaller leaf
-//!   tier; that is best effort and skipped, without error, if the allocator
-//!   refuses.
+//! - **Lookup and iteration** never allocate. **Removal** (`remove`,
+//!   `pop_*`, `retain`, `drain_range`) never fails and never needs an
+//!   allocation: it frees nodes, and when a single-leaf tree drops below a
+//!   quarter of its leaf it makes one best-effort attempt to move to a
+//!   smaller leaf tier, skipped without error if the allocator refuses.
+//!   Dropping a tree only frees memory.
 //! - **Re-keying** without a window of failure: [`BTreeMap::try_replace_key`]
 //!   moves one entry and allocates only what the new position needs
 //!   (usually nothing); [`BTreeMap::try_reserve_insert`] reserves the nodes

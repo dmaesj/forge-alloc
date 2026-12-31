@@ -23,8 +23,9 @@ into bump / slab / hardening stacks. `forge-containers` gives you **containers**
   nodes come from any forge `Allocator` held by the tree (default: the global
   heap). Built for engines that must survive allocation failure:
   - every insertion is fallible and leaves the tree **unchanged** on `Err`,
-    handing the rejected key and value back; lookup, iteration and removal
-    never allocate;
+    handing the rejected key and value back; lookup and iteration never
+    allocate, and removal never fails (a small tree may try, best effort,
+    to move to a smaller leaf);
   - `try_replace_key` re-keys one entry (a sorted-set re-score) allocating
     only what the new position needs, and `try_reserve_insert` reserves an
     insertion up front so remove-then-insert cannot fail halfway;
@@ -39,7 +40,7 @@ into bump / slab / hardening stacks. `forge-containers` gives you **containers**
   ```rust
   use forge_containers::btree::{AllocError, BTreeMap, Counted, Global};
 
-  fn demo() -> Result<(), AllocError> {
+  fn main() -> Result<(), AllocError> {
       let mut m: BTreeMap<u64, &str, Global, Counted> = BTreeMap::default();
       m.insert(10, "a")?;
       m.insert(20, "b")?;

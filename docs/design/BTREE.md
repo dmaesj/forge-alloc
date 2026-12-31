@@ -1579,8 +1579,15 @@ refusal is ignored.
 `miri_tier_growth_is_transactional` 7 s, `miri_counted_queries` 27 s,
 `miri_try_replace_key_edge_cases` 10 s (Tree Borrows: 15 s),
 `miri_counted_try_replace_key_edge_cases` 26 s.
-`miri_try_replace_key_next_to_the_hole` (unchanged) exceeds 120 s and
-was not run.
+`miri_try_replace_key_next_to_the_hole` exceeded 120 s at its B-5 Miri
+size; the B-6 review shrank it (10 keys, every other start, `±1`/`±9`,
+both orders; the native run also checks that configuration's coverage)
+to about 40 s (times from here on are test time, without the build).
+The B-6 review also added
+`miri_[counted_]fixed_offsets_match_runtime_layout` (34 / 36 s),
+`miri_[counted_]try_replace_key_lying_comparator_research_panics`
+(21 / 33 s), `miri_insert_into_leaf_with_room_never_allocates` (13 s) and
+`miri_search_node_in_bounds_for_any_comparator` (2 s).
 
 **Deferred.**
 - Fuzz target (milestone row): not in this round.

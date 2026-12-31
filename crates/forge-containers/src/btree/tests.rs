@@ -603,6 +603,9 @@ fn zst_deep<K: Ord + Debug, C: Counting>(mk: impl Fn() -> K) {
     check(&m);
     assert_eq!(m.len(), n);
     assert!(m.raw_parts().1 >= 2, "ZST tree did not get deep");
+    // Fixed-offset edges / counts of a ZST internal node (no key or value
+    // bytes before the edges).
+    assert!(check_ic_offsets(&m) > 0);
     let (k, ()) = m.first_key_value().unwrap();
     assert_eq!(k as *const K as usize % core::mem::align_of::<K>(), 0);
     for i in 0..n / 2 {
@@ -3346,12 +3349,23 @@ fn miri_try_replace_key_next_to_the_hole() {
     // neighbours (the hole's leaf, or the gap right of an internal slot),
     // or just past a neighbour (across a leaf boundary, often into a full
     // leaf next to the hole, which then splits before the hole is repaired).
-    let n = if cfg!(miri) { 16 } else { 300 };
-    let step = if cfg!(miri) { 2 } else { 1 };
+    // Under Miri: fewer keys and starting points, and only one offset per
+    // side within the neighbours (`±7` lands in the same gap as `±1`). The
+    // native run also runs that reduced configuration, so its coverage
+    // assertions are checked on every native test run.
+    if cfg!(miri) {
+        next_to_the_hole(10, 2, &[-9, -1, 1, 9]);
+    } else {
+        next_to_the_hole(300, 1, &[-9, -7, -1, 1, 7, 9]);
+        next_to_the_hole(10, 2, &[-9, -1, 1, 9]);
+    }
+}
+
+fn next_to_the_hole(n: u32, step: usize, ds: &[i32]) {
     let (mut full_hole_leaf, mut beside_hole, mut beside_hole_internal) = (0, 0, 0);
     for order in [0, 2] {
         for i in (0..n).step_by(step) {
-            for d in [-9i32, -7, -1, 1, 7, 9] {
+            for &d in ds {
                 let (st, mut m, mut model) = spaced_map(n, order, 11);
                 let from = 100 + 8 * i;
                 let to = from.wrapping_add_signed(d);
@@ -3483,6 +3497,10 @@ where
             // `Ord` panics at the 1st or 2nd comparison after `f` (the
             // neighbour check, then a re-search if it disagrees).
             fuse => {
+                // In the soft-removed tree `to` has a neighbour on one side
+                // only when `from` is the current minimum or maximum.
+                let at_end = model.keys().next().map(|k| k.k) == Some(from)
+                    || model.keys().next_back().map(|k| k.k) == Some(from);
                 let r = catch_unwind(AssertUnwindSafe(|| {
                     let _ = m.try_replace_key(
                         &DKey::mk(from),
@@ -3496,7 +3514,9 @@ where
                 let fired = CMP_FUSE.with(|f| f.replace(None)).is_none();
                 if !fired {
                     // The new gap is at an end of the tree: one comparison
-                    // confirmed it, and the move went through.
+                    // confirmed it, and the move went through. Anywhere
+                    // else the second comparison must have fired.
+                    assert!(fuse == 3 && at_end, "{from}: fuse {fuse} did not fire");
                     assert!(matches!(r, Ok(())));
                     let v = model.remove(&DKey::mk(from)).unwrap();
                     model.insert(DKey::mk(to), v);
@@ -5656,4 +5676,339 @@ fn rr_grow_shrink_cycle_is_amortized() {
          [u8; 14], (); [u8; 15], (); u128, (); [u8; 17], (); [u8; 20], (); [u8; 24], ();
          [u8; 28], (); [u8; 32], (); [u8; 40], (); [u8; 48], (); [u8; 64], (); [u8; 100], ();
          [u8; 250], (); (u64, u64), u64; [u64; 3], u64; [u64; 5], u8; Big, u64);
+}
+
+// ------------------------------------------------------------ B-6 review
+
+/// Walk every internal node of `m`: the fixed-offset accessors used by
+/// descent and `add_path` (`edge_ic` / `count_ptr_ic` at `I_CAP`) must
+/// address exactly what the header-driven ones do, inside the internal
+/// layout; and `node_usage().height` is the tree's height. Returns the
+/// number of internal nodes seen.
+fn check_ic_offsets<K, V, A: Allocator, C: Counting>(m: &BTreeMap<K, V, A, C>) -> usize {
+    let (root, height) = m.raw_parts();
+    assert_eq!(m.node_usage().height, height, "NodeUsage::height");
+    let Some(root) = root else { return 0 };
+    let i_cap = Plan::<K, V, C>::I_CAP;
+    let size = Plan::<K, V, C>::INTERNAL_LAYOUT.size().get();
+    let mut internals = 0;
+    let mut stack = vec![(root, height)];
+    while let Some((n, h)) = stack.pop() {
+        if h == 0 {
+            continue;
+        }
+        internals += 1;
+        // SAFETY: test-only walk over the live internal nodes of a live tree;
+        // every index is `<= len` (I4).
+        unsafe {
+            assert_eq!(S::<K, V>::cap(n), i_cap, "internal node cap");
+            let base = n.as_ptr() as usize;
+            for i in 0..=S::<K, V>::len(n) {
+                let e = S::<K, V>::edge(n, i);
+                assert_eq!(S::<K, V>::edge_ic(n, i, i_cap), e, "edge {i}");
+                if C::COUNTED {
+                    let p = S::<K, V>::count_ptr_ic(n, i, i_cap);
+                    assert_eq!(p, S::<K, V>::count_ptr(n, i), "count {i}");
+                    assert_eq!(p as usize % core::mem::align_of::<usize>(), 0);
+                }
+                stack.push((e, h - 1));
+            }
+            // The last slot of the fixed-offset arrays ends inside the block.
+            let end = if C::COUNTED {
+                S::<K, V>::count_ptr_ic(n, i_cap, i_cap) as usize + core::mem::size_of::<usize>()
+            } else {
+                S::<K, V>::edge_ptr(n, i_cap) as usize + core::mem::size_of::<NodePtr>()
+            };
+            assert!(end - base <= size, "fixed offsets overrun the node");
+        }
+    }
+    internals
+}
+
+/// A 3-byte, align-1 key (big-endian, so byte order is numeric order).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Odd3([u8; 3]);
+impl MakeKey for Odd3 {
+    fn mk(k: u32) -> Self {
+        let b = k.to_be_bytes();
+        Odd3([b[1], b[2], b[3]])
+    }
+}
+
+#[repr(align(16))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct A16(u32);
+impl MakeKey for A16 {
+    fn mk(k: u32) -> Self {
+        A16(k)
+    }
+}
+impl MakeKey for u128 {
+    fn mk(k: u32) -> Self {
+        u128::from(k) << 64 | u128::from(k)
+    }
+}
+
+/// Grow a tree of `K -> V` from a small-tier root leaf to height >= 1 in a
+/// scrambled order, then shrink it back to one leaf, checking the fixed
+/// offsets, every lookup and the invariants along the way.
+fn ic_layout<K: MakeKey, V: PartialEq + Debug, C: Counting>(mkv: impl Fn(u32) -> V, n: u32) {
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<K, V, _, C>::new_in(a);
+    let order = |i: u32| (i * 7919 + 13) % n;
+    assert_ne!(n % 7919, 0);
+    let mut saw_small_root = false;
+    for i in 0..n {
+        let k = order(i);
+        assert_eq!(m.insert(K::mk(k), mkv(k)).ok(), Some(None));
+        // SAFETY: test-only header read of the live root.
+        if m.raw_parts().1 == 0
+            && unsafe { S::<K, V>::cap(m.raw_parts().0.unwrap()) } < Plan::<K, V, C>::L_CAP
+        {
+            saw_small_root = true;
+            // A small-tier root leaf: lookups never take the internal path.
+            assert_eq!(check_ic_offsets(&m), 0);
+            assert_eq!(m.get(&K::mk(k)), Some(&mkv(k)));
+        }
+    }
+    assert!(saw_small_root || Plan::<K, V, C>::TIERS.1 == 1);
+    assert!(m.raw_parts().1 >= 1, "tree did not get internal nodes");
+    assert!(check_ic_offsets(&m) > 0);
+    check(&m);
+    for k in 0..n {
+        assert_eq!(m.get(&K::mk(k)), Some(&mkv(k)));
+    }
+    for i in 0..n {
+        let k = order(i);
+        assert_eq!(m.remove(&K::mk(k)), Some(mkv(k)));
+        assert_eq!(m.get(&K::mk(k)), None);
+        if i % 16 == 0 {
+            check_ic_offsets(&m);
+        }
+    }
+    assert!(m.is_empty());
+    assert_eq!(check_ic_offsets(&m), 0);
+    drop(m);
+    assert_eq!(st.live.get(), 0);
+}
+
+fn ic_layouts<C: Counting>() {
+    let s = |native: u32, miri: u32| if cfg!(miri) { miri } else { native };
+    ic_layout::<u32, (), C>(|_| (), s(3000, 300));
+    ic_layout::<u8, u8, C>(|k| k as u8, 256);
+    ic_layout::<Odd3, [u8; 5], C>(|k| [k as u8; 5], s(3000, 200));
+    ic_layout::<u32, [u8; 33], C>(|k| [k as u8; 33], s(2000, 60));
+    ic_layout::<A16, u8, C>(|k| k as u8, s(2000, 150));
+    ic_layout::<u128, [u8; 3], C>(|k| [k as u8; 3], s(2000, 150));
+    ic_layout::<u8, A64, C>(A64, 256);
+    ic_layout::<A64, u16, C>(|k| k as u16, s(2000, 60));
+    ic_layout::<Big, [u8; 7], C>(|k| [k as u8; 7], s(600, 40));
+}
+
+#[test]
+fn miri_fixed_offsets_match_runtime_layout() {
+    ic_layouts::<Plain>();
+}
+
+#[test]
+fn miri_counted_fixed_offsets_match_runtime_layout() {
+    ic_layouts::<Counted>();
+}
+
+#[test]
+fn miri_search_node_in_bounds_for_any_comparator() {
+    // Nodes above `LINEAR_SEARCH_MAX` keys take the binary path, whose
+    // result std leaves unspecified for an inconsistent comparator: every
+    // index must still address an initialized key (`Found`) or an edge.
+    use super::map::Search;
+    let n = if cfg!(miri) { 300 } else { 5000 };
+    let mut m = BTreeMap::<u32, u32>::default();
+    for i in 0..n {
+        m.insert(i, i).unwrap();
+    }
+    let (root, h) = m.raw_parts();
+    assert!(h >= 1);
+    // SAFETY: test-only header read of the live root.
+    assert!(unsafe { S::<u32, u32>::len(root.unwrap()) } >= 1);
+    let mut rng = adv_rng(0x5eed);
+    let rounds = if cfg!(miri) { 60 } else { 20_000 };
+    for r in 0..rounds {
+        let bias = r % 4;
+        let res = m.search_by(|_| match (rng() % 4, bias) {
+            (0, _) | (_, 1) => Ordering::Less,
+            (1, 2) => Ordering::Equal,
+            (_, 3) => Ordering::Greater,
+            _ => Ordering::Greater,
+        });
+        // SAFETY: test-only header reads of live nodes.
+        unsafe {
+            match res.unwrap() {
+                Search::Found(nd, _, i) => assert!(i < S::<u32, u32>::len(nd)),
+                Search::GoDown(nd, i) => {
+                    assert!(i <= S::<u32, u32>::len(nd));
+                    assert_eq!(S::<u32, u32>::cap(nd), Plan::<u32, u32, Plain>::L_CAP);
+                }
+            }
+        }
+    }
+    // Leaves of `u32 -> u32` hold far more than the linear-scan limit.
+    const { assert!(Plan::<u32, u32, Plain>::L_CAP > 16) };
+}
+
+#[test]
+fn miri_insert_into_leaf_with_room_never_allocates() {
+    // The insert fast path skips `reserve_for`: with the allocator refusing
+    // everything, an insert into a leaf with room (small-tier root, full-size
+    // root, or a leaf under internal nodes, counted or not) still succeeds,
+    // and an insert into a full leaf is refused with the map unchanged.
+    fn run<C: Counting>()
+    where
+        DMap<C>: Stats<DKey, DVal>,
+    {
+        let n = if cfg!(miri) { 12 } else { 120 };
+        let (st, mut m, mut model) = spaced_map_in::<C>(n, 2, 3);
+        let mut fit = 0;
+        let mut refused = 0;
+        for i in 0..n {
+            let k = 100 + 8 * i + 1;
+            let leaf = target_leaf(&m, k).unwrap();
+            let room = !full(leaf);
+            let allocs = st.allocs.get();
+            st.budget.set(Some(0));
+            let r = m.insert(DKey::mk(k), DVal::of(u64::from(k)));
+            st.budget.set(None);
+            assert_eq!(st.allocs.get(), allocs);
+            match r {
+                Ok(None) => {
+                    assert!(room, "{k}: a full leaf took an insert without a node");
+                    model.insert(DKey::mk(k), DVal::of(u64::from(k)));
+                    fit += 1;
+                }
+                Ok(Some(_)) => unreachable!(),
+                Err(e) => {
+                    assert!(!room, "{k}: a leaf with room was refused");
+                    drop(e);
+                    refused += 1;
+                }
+            }
+            assert_clean(&st, &m, &model);
+        }
+        assert!(fit > 0 && refused > 0);
+        // A fresh tree: every root-leaf tier takes inserts at budget 0 until
+        // full; then the next insert needs a node (the next tier, finally a
+        // split). After the split, appends into the right leaf fit again and
+        // update the counts on the path.
+        let (st2, a) = test_alloc();
+        let mut t = BTreeMap::<u32, u32, _, C>::new_in(a);
+        t.insert(0, 0).unwrap();
+        let mut next = 1u32;
+        let mut tiers_seen = 0;
+        while t.raw_parts().1 == 0 {
+            let root = t.raw_parts().0.unwrap();
+            // SAFETY: test-only header reads of the live root.
+            let (len, cap) = unsafe { (S::<u32, u32>::len(root), S::<u32, u32>::cap(root)) };
+            tiers_seen += 1;
+            for _ in len..cap {
+                st2.budget.set(Some(0));
+                assert_eq!(t.insert(next, next), Ok(None), "room, yet refused");
+                st2.budget.set(None);
+                next += 1;
+            }
+            st2.budget.set(Some(0));
+            let r = t.insert(next, next);
+            st2.budget.set(None);
+            assert!(r.is_err(), "a full root leaf took an insert without a node");
+            t.insert(next, next).unwrap();
+            next += 1;
+            check(&t);
+        }
+        assert!(tiers_seen >= 2, "no small tier");
+        for _ in 0..4 {
+            st2.budget.set(Some(0));
+            assert_eq!(t.insert(next, next), Ok(None));
+            st2.budget.set(None);
+            next += 1;
+            check(&t);
+        }
+        assert_eq!(t.len(), next as usize);
+        drop(t);
+        assert_eq!(st2.live.get(), 0);
+    }
+    run::<Plain>();
+    run::<Counted>();
+}
+
+#[test]
+fn miri_try_replace_key_lying_comparator_research_panics() {
+    rekey_research_panics::<Plain>();
+}
+
+#[test]
+fn miri_counted_try_replace_key_lying_comparator_research_panics() {
+    rekey_research_panics::<Counted>();
+}
+
+/// `new_cmp` points at the old key's own position, `f` returns a key far
+/// away: the neighbour check disagrees and `Ord` searches again. A panic at
+/// every comparison after `f` (the neighbour check first, then the second
+/// descent) leaves the map valid with the old entry gone, nothing leaked or
+/// dropped twice; past the last comparison the move goes through.
+#[allow(clippy::result_large_err)] // `DKey` is 128 B on purpose
+fn rekey_research_panics<C: Counting>()
+where
+    DMap<C>: Stats<DKey, DVal>,
+{
+    let n: u32 = if cfg!(miri) { 16 } else { 120 };
+    let picks: Vec<u32> = if cfg!(miri) {
+        // One leaf key and one internal key.
+        let (_, m, _) = spaced_map_in::<C>(n, 2, 5);
+        let is_internal = |i: u32| hole_leaf(&m, 100 + 8 * i).1 > 0;
+        let leaf = (0..n).find(|&i| !is_internal(i)).unwrap();
+        let int = (0..n).find(|&i| is_internal(i)).unwrap();
+        vec![leaf, int]
+    } else {
+        (0..n).collect()
+    };
+    let (mut in_research, mut internal) = (0, 0);
+    for i in picks {
+        let from = 100 + 8 * i;
+        let to = 100 + 8 * ((i + n / 2) % n) + 3;
+        for fuse in 0.. {
+            let (st, mut m, mut model) = spaced_map_in::<C>(n, 2, 5);
+            if hole_leaf(&m, from).1 > 0 {
+                internal += 1;
+            }
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                m.replace_key_impl(
+                    &DKey::mk(from),
+                    |k| from.cmp(&k.k),
+                    |_, v| {
+                        CMP_FUSE.with(|f| f.set(Some(fuse)));
+                        (DKey::mk(to), v)
+                    },
+                    false,
+                )
+            }));
+            let fired = CMP_FUSE.with(|f| f.replace(None)).is_none();
+            let v = model.remove(&DKey::mk(from)).unwrap();
+            if fired {
+                assert!(r.is_err());
+                // Two comparisons at most in the neighbour check.
+                if fuse >= 2 {
+                    in_research += 1;
+                }
+                drop(v);
+                assert!(m.get(&DKey::mk(to)).is_none());
+                assert_clean(&st, &m, &model);
+                continue;
+            }
+            let r = r.unwrap();
+            assert_eq!(r, Ok(Some(None)));
+            model.insert(DKey::mk(to), v);
+            assert_clean(&st, &m, &model);
+            assert!(fuse >= 3, "the re-search ran no comparison");
+            break;
+        }
+    }
+    assert!(in_research > 0 && internal > 0);
 }

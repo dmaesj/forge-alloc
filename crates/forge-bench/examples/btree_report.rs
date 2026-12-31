@@ -27,18 +27,28 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 // SAFETY: forwards to `System`, only adding bookkeeping.
 unsafe impl GlobalAlloc for Tracking {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        LIVE.fetch_add(l.size(), Ordering::Relaxed);
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
-        unsafe { System.alloc(l) }
+        // SAFETY: forwarded with the caller's layout.
+        let p = unsafe { System.alloc(l) };
+        if !p.is_null() {
+            LIVE.fetch_add(l.size(), Ordering::Relaxed);
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        p
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         LIVE.fetch_sub(l.size(), Ordering::Relaxed);
+        // SAFETY: forwarded; `p` came from `alloc` / `realloc` with `l`.
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        LIVE.fetch_sub(l.size(), Ordering::Relaxed);
-        LIVE.fetch_add(n, Ordering::Relaxed);
-        unsafe { System.realloc(p, l, n) }
+        // SAFETY: forwarded with the caller's block, layout and size.
+        let q = unsafe { System.realloc(p, l, n) };
+        // On failure the old block stays allocated: count nothing.
+        if !q.is_null() {
+            LIVE.fetch_sub(l.size(), Ordering::Relaxed);
+            LIVE.fetch_add(n, Ordering::Relaxed);
+        }
+        q
     }
 }
 

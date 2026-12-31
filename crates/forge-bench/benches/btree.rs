@@ -91,6 +91,10 @@ fn workloads<M: Map>(c: &mut Criterion, name: &str, make: &dyn Fn() -> M) {
         let keys = shuffled(n, 0x9e37_79b9);
         let probes = shuffled(n, 0x1234_5678);
         let asc: Vec<u64> = (0..n as u64).map(|i| 2 * i).collect();
+        // The insert benches time the build only: `iter_batched` drops each
+        // map outside the measurement (`iter` would time its drop too), and
+        // `PerIteration` keeps one map alive at a time, so the allocator sees
+        // the same build-then-free cycle as before.
         let build = |ks: &[u64]| {
             let mut m = make();
             for &k in ks {
@@ -99,10 +103,10 @@ fn workloads<M: Map>(c: &mut Criterion, name: &str, make: &dyn Fn() -> M) {
             m
         };
         g.bench_function(BenchmarkId::new("insert_random", n), |b| {
-            b.iter(|| black_box(build(&keys)))
+            b.iter_batched(|| (), |()| build(black_box(&keys)), BatchSize::PerIteration)
         });
         g.bench_function(BenchmarkId::new("insert_ascending", n), |b| {
-            b.iter(|| black_box(build(&asc)))
+            b.iter_batched(|| (), |()| build(black_box(&asc)), BatchSize::PerIteration)
         });
         let m = build(&keys);
         g.bench_function(BenchmarkId::new("get_hit", n), |b| {

@@ -1622,8 +1622,8 @@ pub struct NodeUsage {
     pub leaf_layout: Option<NonZeroLayout>,
     /// The layout of an internal node.
     pub internal_layout: NonZeroLayout,
-    /// Internal levels above the leaves: 0 for a single leaf (or an empty
-    /// tree), so a lookup visits `height + 1` nodes.
+    /// Internal levels above the leaves: 0 for a single leaf or an empty
+    /// tree. A lookup in a non-empty tree visits `height + 1` nodes.
     pub height: usize,
 }
 
@@ -1907,9 +1907,14 @@ pub(crate) unsafe fn search_node<K, V>(
         }
         return (false, keys.len());
     }
+    // `binary_search_by` leaves its result unspecified for an inconsistent
+    // comparator, and callers index edges and slots with it: clamp, so the
+    // bound above holds by construction rather than by std's implementation.
+    let len = keys.len();
     match keys.binary_search_by(|k| cmp(k).reverse()) {
-        Ok(i) => (true, i),
-        Err(i) => (false, i),
+        Ok(i) if i < len => (true, i),
+        Ok(_) => (false, len),
+        Err(i) => (false, i.min(len)),
     }
 }
 

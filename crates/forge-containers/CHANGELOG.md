@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-30
+## [0.2.0] - 2026-12-31
 
 ### Added
 
@@ -89,8 +89,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     a compile-time offset. Against B-5: lookups 1.6-2.6x faster, random
     inserts 25-30% faster (`u64` and 32 B keys, 1k and 100k elements).
   - `insert` into a leaf with room skips the reservation step.
-  - `try_replace_key` confirms the position `new_cmp` found with two `Ord`
-    calls against its neighbours instead of a second descent.
+  - `try_replace_key` confirms the position `new_cmp` found with at most
+    two `Ord` calls against its neighbours instead of a second descent.
   - `NodeUsage::height`.
   - Benchmarks against `std::collections::BTreeMap` (`forge-bench`: the
     `btree` criterion target and the `btree_report` example); results in
