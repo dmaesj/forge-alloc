@@ -226,6 +226,13 @@ impl<K, A: Allocator, C: Counting> BTreeSet<K, A, C> {
     /// `InsertError` holding `None`: allocation refused, set **unchanged**,
     /// `f` did not run. `Some(k)` happens only if `f`'s result disagrees with
     /// `new_cmp` and its real position could not be allocated; `old` is gone.
+    ///
+    /// # Panics
+    ///
+    /// With debug assertions on, panics (set valid, `old` gone) if `new_cmp`
+    /// does not return `Equal` for the element `f` returned. Panics in
+    /// `new_cmp`, `Ord` or `f` are handled as in
+    /// [`BTreeMap::try_replace_key`].
     pub fn try_replace<Q, F>(
         &mut self,
         old: &Q,

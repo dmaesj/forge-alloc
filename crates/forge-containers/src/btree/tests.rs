@@ -21,7 +21,7 @@ use std::rc::Rc;
 use forge_alloc_core::{AllocError, Allocator, Deallocator, MoveStable, NonZeroLayout};
 
 use super::node::{NodePtr, Plan, Slots};
-use super::{BTreeMap, BTreeSet, Counting, Entry, Plain};
+use super::{BTreeMap, BTreeSet, Counting, Entry, InsertError, Plain};
 
 // ------------------------------------------------------------ test allocator
 
@@ -31,6 +31,9 @@ struct State {
     allocs: Cell<usize>,
     /// `Some(n)`: allow `n` more allocations, then refuse.
     budget: Cell<Option<usize>>,
+    /// `Some(n)`: refuse while `n` or more blocks are live (a memory cap,
+    /// unlike `budget`, which counts allocations).
+    cap_live: Cell<Option<usize>>,
     /// Drops of `TestAlloc` handles (the test keeps the `Rc<State>`, not a
     /// handle, so only the tree's handle counts).
     handle_drops: Cell<usize>,
@@ -63,6 +66,14 @@ unsafe impl Allocator for TestAlloc {
                 return Err(AllocError);
             }
             self.0.budget.set(Some(b - 1));
+        }
+        if self
+            .0
+            .cap_live
+            .get()
+            .is_some_and(|c| self.0.live.get() >= c)
+        {
+            return Err(AllocError);
         }
         // SAFETY: non-zero size.
         let p = NonNull::new(unsafe { std::alloc::alloc(layout.to_layout()) }).ok_or(AllocError)?;
@@ -2782,25 +2793,180 @@ fn miri_reserved_guard_accounting() {
 
 // ------------------------------------------- try_replace_key: holes and gaps
 
-/// Move `from` to `to` (value kept) under every allocation budget from 0 up.
-/// Each refusal must leave the map unchanged (contents and shape), leak
-/// nothing and not run `f`. The first success must allocate exactly its
-/// budget, leave a valid tree that matches the model, and free the unused
-/// reservation. Returns that budget.
-fn rekey_every_budget(
-    st: &State,
-    m: &mut BTreeMap<Big, u64, TestAlloc>,
-    model: &mut StdMap<Big, u64>,
+std::thread_local! {
+    /// Ids of live `DKey` / `DVal` objects. Dropping a dead id (a double
+    /// drop) panics; more live ids than the map and model hold is a leak.
+    static OBJS: RefCell<std::collections::BTreeSet<u64>> =
+        const { RefCell::new(std::collections::BTreeSet::new()) };
+    static NEXT_OBJ: Cell<u64> = const { Cell::new(0) };
+}
+
+fn new_obj() -> u64 {
+    let id = NEXT_OBJ.with(|n| {
+        let id = n.get();
+        n.set(id + 1);
+        id
+    });
+    OBJS.with(|o| o.borrow_mut().insert(id));
+    id
+}
+
+fn drop_obj(id: u64) {
+    let live = OBJS.with(|o| o.borrow_mut().remove(&id));
+    assert!(live, "double drop of object {id}");
+}
+
+fn live_objs() -> usize {
+    OBJS.with(|o| o.borrow().len())
+}
+
+/// A 128 B key like `Big` (nodes of `MIN_CAP` = 5, so trees get deep),
+/// drop-tracked. Ordered by `k` through `CMP_FUSE`, so `Ord` can be made to
+/// panic.
+struct DKey {
+    k: u32,
+    id: u64,
+    _pad: [u64; 14],
+}
+
+impl Drop for DKey {
+    fn drop(&mut self) {
+        drop_obj(self.id);
+    }
+}
+impl Clone for DKey {
+    fn clone(&self) -> Self {
+        Self::mk(self.k)
+    }
+}
+impl Debug for DKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "K{}", self.k)
+    }
+}
+impl PartialEq for DKey {
+    fn eq(&self, o: &Self) -> bool {
+        self.k == o.k
+    }
+}
+impl Eq for DKey {}
+impl PartialOrd for DKey {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for DKey {
+    fn cmp(&self, o: &Self) -> Ordering {
+        CMP_FUSE.with(|f| match f.get() {
+            Some(0) => {
+                f.set(None);
+                panic!("Ord fuse");
+            }
+            Some(n) => f.set(Some(n - 1)),
+            None => {}
+        });
+        self.k.cmp(&o.k)
+    }
+}
+impl MakeKey for DKey {
+    fn mk(k: u32) -> Self {
+        Self {
+            k,
+            id: new_obj(),
+            _pad: [0; 14],
+        }
+    }
+}
+
+/// A drop-tracked value.
+struct DVal {
+    v: u64,
+    id: u64,
+}
+
+impl DVal {
+    fn of(v: u64) -> Self {
+        Self { v, id: new_obj() }
+    }
+}
+impl Drop for DVal {
+    fn drop(&mut self) {
+        drop_obj(self.id);
+    }
+}
+impl Clone for DVal {
+    fn clone(&self) -> Self {
+        Self::of(self.v)
+    }
+}
+impl Debug for DVal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "V{}", self.v)
+    }
+}
+impl PartialEq for DVal {
+    fn eq(&self, o: &Self) -> bool {
+        self.v == o.v
+    }
+}
+
+type DMap = BTreeMap<DKey, DVal, TestAlloc>;
+type DModel = StdMap<DKey, DVal>;
+type DS = S<DKey, DVal>;
+
+/// Every key and value is held exactly once by the map or the model, every
+/// node block is in the tree, and the tree is valid and equals the model.
+fn assert_clean(st: &State, m: &DMap, model: &DModel) {
+    assert_clean_with(st, m, model, 0);
+}
+
+/// [`assert_clean`] while the caller holds `extra` other live objects.
+fn assert_clean_with(st: &State, m: &DMap, model: &DModel, extra: usize) {
+    check(m);
+    assert_same(m, model);
+    let u = m.node_usage();
+    assert_eq!(st.live.get(), u.leaves + u.internals, "node leak");
+    assert_eq!(
+        live_objs(),
+        2 * (m.len() + model.len()) + extra,
+        "key/value leaked or dropped twice"
+    );
+}
+
+/// Move `from` to `to`, value kept, with an honest comparator.
+#[allow(clippy::result_large_err)] // test helper; `DKey` is 128 B on purpose
+fn rescore_d(
+    m: &mut DMap,
     from: u32,
     to: u32,
-) -> usize {
+    called: &Cell<bool>,
+) -> super::map::ReplaceKeyResult<DKey, DVal> {
+    m.try_replace_key(
+        &DKey::mk(from),
+        |k| to.cmp(&k.k),
+        |_, v| {
+            called.set(true);
+            (DKey::mk(to), v)
+        },
+    )
+}
+
+/// Move `from` to `to` (value kept) under every allocation budget from 0 up.
+/// Each refusal must leave the map unchanged (contents and shape), leak
+/// nothing (nodes, keys, values) and not run `f`. The first success must
+/// allocate exactly its budget, leave a valid tree that matches the model,
+/// and free the unused reservation. Returns that budget.
+fn rekey_every_budget(st: &State, m: &mut DMap, model: &mut DModel, from: u32, to: u32) -> usize {
     let before = fingerprint(m);
     let live = st.live.get();
+    let objs = live_objs();
+    // Objects the caller holds besides the map and model (and `before`).
+    let extra = objs - 2 * (m.len() + model.len() + before.kvs.len());
     for budget in 0.. {
         let called = Cell::new(false);
         let allocs = st.allocs.get();
         st.budget.set(Some(budget));
-        let r = rescore(m, from, to, &called);
+        let r = rescore_d(m, from, to, &called);
         st.budget.set(None);
         match r {
             Err(e) => {
@@ -2808,17 +2974,16 @@ fn rekey_every_budget(
                 assert!(!called.get(), "f ran before the reservation");
                 assert_eq!(fingerprint(m), before, "map changed on failure");
                 assert_eq!(st.live.get(), live, "leak on failure");
+                assert_eq!(live_objs(), objs, "key/value leak or double drop");
             }
             Ok(r) => {
                 assert_eq!(st.allocs.get() - allocs, budget, "reservation not exact");
                 let displaced = model
-                    .remove(&Big::mk(from))
-                    .map(|v| model.insert(Big::mk(to), v));
+                    .remove(&DKey::mk(from))
+                    .map(|v| model.insert(DKey::mk(to), v));
                 assert_eq!(r, displaced, "{from} -> {to}");
-                check(m);
-                assert_same(m, model);
-                let u = m.node_usage();
-                assert_eq!(st.live.get(), u.leaves + u.internals, "leak on success");
+                drop((r, displaced, before));
+                assert_clean_with(st, m, model, extra);
                 return budget;
             }
         }
@@ -2826,13 +2991,10 @@ fn rekey_every_budget(
     unreachable!()
 }
 
-/// A `Big` map with keys `100 + 8 * i` for `i in 0..n`, inserted ascending
-/// (`order == 0`, leaves left full), descending (1) or shuffled by `seed`.
-fn spaced_map(
-    n: u32,
-    order: u8,
-    seed: u64,
-) -> (Rc<State>, BTreeMap<Big, u64, TestAlloc>, StdMap<Big, u64>) {
+/// A map with keys `100 + 8 * i` for `i in 0..n` (value = key), inserted
+/// ascending (`order == 0`, leaves left full), descending (1) or shuffled by
+/// `seed`.
+fn spaced_map(n: u32, order: u8, seed: u64) -> (Rc<State>, DMap, DModel) {
     let mut ks: Vec<u32> = (0..n).map(|i| 100 + 8 * i).collect();
     match order {
         0 => {}
@@ -2851,8 +3013,8 @@ fn spaced_map(
     let mut m = BTreeMap::<_, _, _>::new_in(a);
     let mut model = StdMap::new();
     for k in ks {
-        m.insert(Big::mk(k), u64::from(k)).unwrap();
-        model.insert(Big::mk(k), u64::from(k));
+        m.insert(DKey::mk(k), DVal::of(u64::from(k))).unwrap();
+        model.insert(DKey::mk(k), DVal::of(u64::from(k)));
     }
     (st, m, model)
 }
@@ -2864,11 +3026,69 @@ fn spaced_map(
 unsafe fn gap_leaf(node: NodePtr, height: usize, idx: usize) -> NodePtr {
     // SAFETY: caller.
     unsafe {
-        let mut n = S::<Big, u64>::edge(node, idx + 1);
+        let mut n = DS::edge(node, idx + 1);
         for _ in 1..height {
-            n = S::<Big, u64>::edge(n, 0);
+            n = DS::edge(n, 0);
         }
         n
+    }
+}
+
+/// The leaf that loses an element when `key` (present) is removed: its own
+/// leaf, or its predecessor's when it is internal. Also returns its height.
+fn hole_leaf(m: &DMap, key: u32) -> (NodePtr, usize) {
+    use super::map::Search;
+    let Some(Search::Found(node, h, idx)) = m.search(&DKey::mk(key)) else {
+        unreachable!("{key} absent")
+    };
+    if h == 0 {
+        return (node, 0);
+    }
+    // SAFETY: test-only header reads of live nodes.
+    unsafe {
+        let mut n = DS::edge(node, idx);
+        for _ in 1..h {
+            n = DS::edge(n, DS::len(n));
+        }
+        (n, h)
+    }
+}
+
+/// The leaf an absent `key` would be inserted into.
+fn target_leaf(m: &DMap, key: u32) -> Option<NodePtr> {
+    use super::map::Search;
+    match m.search(&DKey::mk(key)) {
+        Some(Search::GoDown(l, _)) => Some(l),
+        _ => None,
+    }
+}
+
+/// `true` if node `n` is full.
+fn full(n: NodePtr) -> bool {
+    // SAFETY: test-only header reads of a live node.
+    unsafe { DS::len(n) == DS::cap(n) }
+}
+
+/// `true` if inserting into full leaf `t` splits up to a node on the path
+/// from `h` to the root (a common ancestor of `t` and `h`, which is `h`'s
+/// parent when they are siblings), or splits the root.
+fn split_reaches_ancestor(t: NodePtr, h: NodePtr) -> bool {
+    // SAFETY: test-only header reads of live nodes.
+    unsafe {
+        let mut anc = Vec::new();
+        let mut p = DS::parent(h);
+        while let Some(n) = p {
+            anc.push(n);
+            p = DS::parent(n);
+        }
+        let mut n = t;
+        while full(n) {
+            match DS::parent(n) {
+                None => return true, // a new root, above everything
+                Some(p) => n = p,
+            }
+        }
+        anc.contains(&n)
     }
 }
 
@@ -2879,15 +3099,16 @@ fn miri_try_replace_key_same_key_is_free_and_shape_preserving() {
     // allocation and leaves the tree bit-for-bit the same shape, even when
     // the leaf right of an internal key is full.
     use super::map::Search;
-    let n = if cfg!(miri) { 30 } else { 300 };
+    let n = if cfg!(miri) { 8 } else { 300 };
     let mut full_gap = 0;
-    for order in [0, 1, 2] {
+    let orders: &[u8] = if cfg!(miri) { &[1] } else { &[0, 1, 2] };
+    for &order in orders {
         let (st, mut m, mut model) = spaced_map(n, order, 7);
         // Fill the leaf right of every internal key: inserts at its front
         // fit without a split.
         for i in 0..n {
             let k = 100 + 8 * i;
-            let Some(Search::Found(node, h, idx)) = m.search(&Big::mk(k)) else {
+            let Some(Search::Found(node, h, idx)) = m.search(&DKey::mk(k)) else {
                 unreachable!()
             };
             if h == 0 {
@@ -2896,26 +3117,21 @@ fn miri_try_replace_key_same_key_is_free_and_shape_preserving() {
             // SAFETY: test-only header reads of live nodes.
             let g = unsafe { gap_leaf(node, h, idx) };
             let mut j = 7;
-            // SAFETY: as above; `g` stays live (no split while it has room).
-            while unsafe { S::<Big, u64>::len(g) < S::<Big, u64>::cap(g) } {
-                m.insert(Big::mk(k + j), 0).unwrap();
-                model.insert(Big::mk(k + j), 0);
+            // `g` stays live: no split while it has room.
+            while !full(g) {
+                m.insert(DKey::mk(k + j), DVal::of(0)).unwrap();
+                model.insert(DKey::mk(k + j), DVal::of(0));
                 j -= 1;
             }
         }
-        check(&m);
-        let keys: Vec<u32> = model.keys().map(|k| k.0).collect();
+        assert_clean(&st, &m, &model);
+        let keys: Vec<u32> = model.keys().map(|k| k.k).collect();
         for k in keys {
-            let Some(Search::Found(node, h, idx)) = m.search(&Big::mk(k)) else {
+            let Some(Search::Found(node, h, idx)) = m.search(&DKey::mk(k)) else {
                 unreachable!()
             };
             // SAFETY: test-only header reads of live nodes.
-            if h > 0
-                && unsafe {
-                    let g = gap_leaf(node, h, idx);
-                    S::<Big, u64>::len(g) == S::<Big, u64>::cap(g)
-                }
-            {
+            if h > 0 && full(unsafe { gap_leaf(node, h, idx) }) {
                 full_gap += 1;
             }
             let before = fingerprint(&m);
@@ -2932,127 +3148,422 @@ fn miri_try_replace_key_next_to_the_hole() {
     // neighbours (the hole's leaf, or the gap right of an internal slot),
     // or just past a neighbour (across a leaf boundary, often into a full
     // leaf next to the hole, which then splits before the hole is repaired).
-    use super::map::Search;
-    let n = if cfg!(miri) { 30 } else { 300 };
-    let step = if cfg!(miri) { 3 } else { 1 };
-    let (mut splits_beside_hole, mut full_hole_leaf) = (0, 0);
+    let n = if cfg!(miri) { 16 } else { 300 };
+    let step = if cfg!(miri) { 2 } else { 1 };
+    let (mut full_hole_leaf, mut beside_hole, mut beside_hole_internal) = (0, 0, 0);
     for order in [0, 2] {
         for i in (0..n).step_by(step) {
             for d in [-9i32, -7, -1, 1, 7, 9] {
                 let (st, mut m, mut model) = spaced_map(n, order, 11);
                 let from = 100 + 8 * i;
                 let to = from.wrapping_add_signed(d);
-                let Some(Search::Found(fnode, fh, _)) = m.search(&Big::mk(from)) else {
-                    unreachable!()
-                };
-                // SAFETY: test-only header reads of a live leaf.
-                if fh == 0
-                    && d.abs() < 8
-                    && unsafe { S::<Big, u64>::len(fnode) == S::<Big, u64>::cap(fnode) }
-                {
+                let (hole, fh) = hole_leaf(&m, from);
+                if fh == 0 && d.abs() < 8 && full(hole) {
                     full_hole_leaf += 1;
                 }
+                // Past a neighbour: `to` is absent and its leaf is the same
+                // before and after the soft removal.
+                let t = target_leaf(&m, to).unwrap();
+                let splits = t != hole && full(t);
+                let reaches = splits && split_reaches_ancestor(t, hole);
                 let used = rekey_every_budget(&st, &mut m, &mut model, from, to);
                 if d.abs() < 8 {
                     assert_eq!(used, 0, "{from} -> {to} within its neighbours allocated");
-                } else if used > 0 {
-                    splits_beside_hole += 1;
+                } else {
+                    assert_eq!(used > 0, splits, "{from} -> {to}: split prediction");
+                    if reaches {
+                        beside_hole += 1;
+                        if fh > 0 {
+                            beside_hole_internal += 1;
+                        }
+                    }
                 }
             }
         }
     }
     assert!(full_hole_leaf > 0, "no move within a full leaf");
     assert!(
-        splits_beside_hole > 0,
-        "no move split a leaf beside the hole"
+        beside_hole > 0,
+        "no split reached the hole's sibling or ancestor"
+    );
+    assert!(
+        beside_hole_internal > 0,
+        "no internal key's move split up to the hole's ancestors"
     );
 }
 
 #[test]
-fn miri_try_replace_key_ord_panics_after_f() {
-    // `Ord` panics in the re-search after `f`: the old entry is gone, the
-    // hole repaired, nothing leaked or dropped twice.
-    let n = if cfg!(miri) { 30 } else { 200 };
-    for from in [0, 2, 8, 14, 2 * n - 2] {
-        let (st, a) = test_alloc();
-        let mut m = BTreeMap::<Fused, u64, _>::new_in(a);
-        for i in 0..n {
-            m.insert(Fused::mk(2 * i), 0).unwrap();
+fn miri_try_replace_key_internal_to_distant_full_leaf() {
+    // An internal old key (the predecessor's leaf is short) moves to a full
+    // leaf under another parent: the split runs before the hole is repaired.
+    let n = if cfg!(miri) { 40 } else { 300 };
+    let mut moved = 0;
+    for order in [1, 2] {
+        let (st, mut m, mut model) = spaced_map(n, order, 5);
+        let keys: Vec<u32> = model.keys().map(|k| k.k).collect();
+        for (i, &from) in keys.iter().enumerate() {
+            if !model.contains_key(&DKey::mk(from)) {
+                continue;
+            }
+            let (hole, fh) = hole_leaf(&m, from);
+            if fh == 0 {
+                continue;
+            }
+            // SAFETY: test-only header reads of live nodes.
+            let hp = unsafe { DS::parent(hole) };
+            // The farthest full leaf (scan from the other end).
+            let far = (0..n)
+                .map(|j| if i < keys.len() / 2 { n - 1 - j } else { j })
+                .map(|j| 100 + 8 * j + 3)
+                .find(|&to| {
+                    target_leaf(&m, to)
+                        // SAFETY: as above.
+                        .is_some_and(|t| full(t) && unsafe { DS::parent(t) } != hp)
+                });
+            let Some(to) = far else { continue };
+            let used = rekey_every_budget(&st, &mut m, &mut model, from, to);
+            assert!(used > 0, "{from} -> {to}: a full leaf needs a node");
+            moved += 1;
         }
-        let r = catch_unwind(AssertUnwindSafe(|| {
-            let _ = m.try_replace_key(
-                &Fused::mk(from),
-                |k| (from + 1).cmp(&k.0),
-                |_, v| {
-                    CMP_FUSE.with(|f| f.set(Some(0)));
-                    (Fused::mk(from + 1), v)
-                },
-            );
-        }));
-        CMP_FUSE.with(|f| f.set(None));
-        assert!(r.is_err());
-        check(&m);
-        assert_eq!(m.len(), n as usize - 1);
-        assert!(m.get(&Fused::mk(from)).is_none());
-        assert!(m.get(&Fused::mk(from + 1)).is_none());
-        let u = m.node_usage();
-        assert_eq!(st.live.get(), u.leaves + u.internals);
     }
+    assert!(moved > 0, "no internal key moved to a distant full leaf");
+}
+
+#[test]
+fn miri_try_replace_key_panics_drop_each_pair_once() {
+    // Panics in `new_cmp`, in `f` and in `Ord` after `f`, for leaf and
+    // internal old keys: the map stays valid, nothing leaks, and every key
+    // and value is dropped exactly once (`DKey`/`DVal` count natively).
+    let n = if cfg!(miri) { 16 } else { 200 };
+    let (st, mut m, mut model) = spaced_map(n, 2, 3);
+    let keys: Vec<u32> = model.keys().map(|k| k.k).collect();
+    let step = if cfg!(miri) { 2 } else { 1 };
+    for (i, &from) in keys.iter().enumerate().step_by(step) {
+        let to = from + 1;
+        match i % 4 {
+            // `new_cmp` panics during the first search: nothing changes.
+            0 => {
+                let before = fingerprint(&m);
+                let objs = live_objs();
+                let r = catch_unwind(AssertUnwindSafe(|| {
+                    let _ = m.try_replace_key(&DKey::mk(from), |_| panic!("cmp"), |k, v| (k, v));
+                }));
+                assert!(r.is_err());
+                assert_eq!(fingerprint(&m), before);
+                assert_eq!(live_objs(), objs);
+                drop(before);
+                assert_clean(&st, &m, &model);
+                continue;
+            }
+            // `f` panics holding the old pair and a new key.
+            1 => {
+                let r = catch_unwind(AssertUnwindSafe(|| {
+                    let _ = m.try_replace_key(
+                        &DKey::mk(from),
+                        |k| to.cmp(&k.k),
+                        |k, v| {
+                            let _held = (k, v, DKey::mk(to));
+                            panic!("f")
+                        },
+                    );
+                }));
+                assert!(r.is_err());
+            }
+            // `Ord` panics at the 1st..3rd comparison of the re-search.
+            fuse => {
+                let r = catch_unwind(AssertUnwindSafe(|| {
+                    let _ = m.try_replace_key(
+                        &DKey::mk(from),
+                        |k| to.cmp(&k.k),
+                        |_, v| {
+                            CMP_FUSE.with(|f| f.set(Some(fuse - 2)));
+                            (DKey::mk(to), v)
+                        },
+                    );
+                }));
+                CMP_FUSE.with(|f| f.set(None));
+                assert!(r.is_err());
+            }
+        }
+        model.remove(&DKey::mk(from));
+        assert!(m.get(&DKey::mk(from)).is_none());
+        assert!(m.get(&DKey::mk(to)).is_none());
+        assert_clean(&st, &m, &model);
+    }
+    drop((m, model));
+    assert_eq!(live_objs(), 0);
+    assert_eq!(st.live.get(), 0);
 }
 
 #[test]
 #[cfg(debug_assertions)]
 fn miri_try_replace_key_debug_asserts_comparator_contract() {
-    let (st, mut m, model) = even_map(if cfg!(miri) { 30 } else { 200 });
-    let r = catch_unwind(AssertUnwindSafe(|| {
-        let _ = m.try_replace_key(&Big::mk(4), |_| Ordering::Less, |_, v| (Big::mk(5), v));
-    }));
-    let msg = r.unwrap_err();
-    assert!(msg
-        .downcast_ref::<&str>()
-        .is_some_and(|s| s.contains("new_cmp")));
-    check(&m);
-    assert_eq!(m.len(), model.len() - 1);
-    let u = m.node_usage();
-    assert_eq!(st.live.get(), u.leaves + u.internals);
+    // A `new_cmp` that is not `Equal` for `f`'s key trips the assertion; a
+    // `new_cmp` that panics inside that check unwinds the same way. Either
+    // way the old entry is gone, the map valid, every object dropped once.
+    let n = if cfg!(miri) { 16 } else { 200 };
+    let (st, mut m, mut model) = spaced_map(n, 0, 0);
+    let keys: Vec<u32> = model.keys().map(|k| k.k).collect();
+    let step = if cfg!(miri) { 3 } else { 1 };
+    for (i, &from) in keys.iter().enumerate().step_by(step) {
+        let to = from + 3;
+        let r = if i % 2 == 0 {
+            catch_unwind(AssertUnwindSafe(|| {
+                let _ = m.try_replace_key(
+                    &DKey::mk(from),
+                    |_| Ordering::Less,
+                    |_, v| (DKey::mk(to), v),
+                );
+            }))
+        } else {
+            // Stored keys never equal `to`: only the post-`f` check panics.
+            catch_unwind(AssertUnwindSafe(|| {
+                let _ = m.try_replace_key(
+                    &DKey::mk(from),
+                    |k| {
+                        assert_ne!(k.k, to, "new_cmp panics in the contract check");
+                        to.cmp(&k.k)
+                    },
+                    |_, v| (DKey::mk(to), v),
+                );
+            }))
+        };
+        let msg = r.unwrap_err();
+        let text = msg
+            .downcast_ref::<&str>()
+            .map(|s| String::from(*s))
+            .or_else(|| msg.downcast_ref::<String>().cloned())
+            .unwrap();
+        if i % 2 == 0 {
+            assert!(text.contains("`new_cmp` disagrees"), "{text}");
+        } else {
+            assert!(text.contains("contract check"), "{text}");
+        }
+        model.remove(&DKey::mk(from));
+        assert_clean(&st, &m, &model);
+    }
+}
+
+/// The stored neighbours of `from` (`0` / `u32::MAX` at the ends).
+fn neighbours(model: &DModel, from: u32) -> (u32, u32) {
+    let pred = model
+        .range(..DKey::mk(from))
+        .next_back()
+        .map_or(0, |(k, _)| k.k);
+    let succ = model
+        .range((Bound::Excluded(DKey::mk(from)), Bound::Unbounded))
+        .next()
+        .map_or(u32::MAX, |(k, _)| k.k);
+    (pred, succ)
+}
+
+/// Fill some leaf not in `skip`, with all its keys outside `avoid` (an open
+/// interval), by appending keys after its last one (no split). If
+/// `one_leaf`, its parent has room, so an insertion into it needs exactly
+/// one node. Returns a vacant key that lands at the end of that full leaf.
+fn make_full_leaf(
+    m: &mut DMap,
+    model: &mut DModel,
+    skip: &[NodePtr],
+    one_leaf: bool,
+    avoid: (u32, u32),
+) -> Option<u32> {
+    use super::map::Search;
+    let keys: Vec<u32> = model.keys().map(|k| k.k).collect();
+    for w in keys.windows(2) {
+        let (x, y) = (w[0], w[1]);
+        if y - x < 2 || (y > avoid.0 && x < avoid.1) {
+            continue;
+        }
+        let Some(Search::Found(l, 0, idx)) = m.search(&DKey::mk(x)) else {
+            continue;
+        };
+        // SAFETY: test-only header reads of live nodes.
+        let ok = unsafe {
+            idx + 1 == DS::len(l)
+                && !skip.contains(&l)
+                && (!one_leaf || DS::parent(l).is_some_and(|p| !full(p)))
+        };
+        if !ok {
+            continue;
+        }
+        // `x` is last in `l`, `y` is in an ancestor: keys in between are
+        // appended to `l`, which has room until full.
+        let mut t = x + 1;
+        while !full(l) && t + 1 < y {
+            m.insert(DKey::mk(t), DVal::of(0)).unwrap();
+            model.insert(DKey::mk(t), DVal::of(0));
+            t += 1;
+        }
+        if !full(l) {
+            continue; // no room between `x` and `y`; the fillers stay
+        }
+        assert_eq!(target_leaf(m, t), Some(l));
+        return Some(t);
+    }
+    None
 }
 
 #[test]
 fn miri_try_replace_key_lying_comparator_refused() {
-    // `new_cmp` points at a leaf with room, the real key needs a split and
-    // the allocation is refused: the pair comes back, the old entry is gone,
-    // the tree is valid and nothing leaks.
-    let n = if cfg!(miri) { 30 } else { 200 };
+    // `new_cmp` points at the hole (never needs a node), the real key needs
+    // a split and the allocation is refused: the pair comes back, the old
+    // entry is gone, the tree is valid and nothing leaks.
+    let n = if cfg!(miri) { 16 } else { 200 };
     let (st, mut m, mut model) = spaced_map(n, 0, 0);
     let mut refused = 0;
     for i in 0..n {
         let from = 100 + 8 * i;
         let to = 100 + 8 * ((i * 7 + 3) % n) + 3;
-        if !model.contains_key(&Big::mk(from)) {
-            continue;
-        }
         st.budget.set(Some(0));
         let r = m.replace_key_impl(
-            &Big::mk(from),
-            |k| Big::mk(from).cmp(k), // the hole: never needs a node
-            |_, v| (Big::mk(to), v),
+            &DKey::mk(from),
+            |k| from.cmp(&k.k),
+            |_, v| (DKey::mk(to), v),
             false,
         );
         st.budget.set(None);
-        let v = model.remove(&Big::mk(from)).unwrap();
+        let v = model.remove(&DKey::mk(from)).unwrap();
         match r {
-            Ok(r) => assert_eq!(r, Some(model.insert(Big::mk(to), v))),
+            Ok(r) => assert_eq!(r, Some(model.insert(DKey::mk(to), v))),
             Err(e) => {
-                assert_eq!(e.into_inner(), Some((Big::mk(to), v)));
+                assert_eq!(e.into_inner(), Some((DKey::mk(to), v)));
                 refused += 1;
             }
         }
-        check(&m);
-        assert_same(&m, &model);
-        let u = m.node_usage();
-        assert_eq!(st.live.get(), u.leaves + u.internals);
+        assert_clean(&st, &m, &model);
     }
     assert!(refused > 0, "no lying move was refused");
+}
+
+#[test]
+fn miri_try_replace_key_lying_comparator_shapes() {
+    // `new_cmp` and `Ord` disagree on the kind of position:
+    // 0: a full leaf, then the gap (same key, internal): refused at budget 0
+    //    with the map unchanged; otherwise the reservation is freed and the
+    //    tree keeps its exact shape.
+    // 1/2: `Found`, then a full leaf: the fallback insert allocates; refused
+    //    at budget 0 (the pair comes back, the old entry is gone) or not.
+    // 3: a full leaf, then `Found`: the colliding entry takes the value.
+    // 4: one full leaf, then another that also needs one node, under a
+    //    memory cap that fits one node: the stale reservation is freed
+    //    first, so the real one fits.
+    let n = if cfg!(miri) { 40 } else { 200 };
+    let mut seen = [0usize; 5];
+    let orders: &[u8] = if cfg!(miri) { &[2] } else { &[0, 1, 2] };
+    for &order in orders {
+        let (st, mut m, mut model) = spaced_map(n, order, 9);
+        let keys: Vec<u32> = model.keys().map(|k| k.k).collect();
+        for (i, &from) in keys.iter().enumerate() {
+            if cfg!(miri) && seen.iter().all(|&s| s > 0) {
+                break; // every kind covered: enough under Miri
+            }
+            if !model.contains_key(&DKey::mk(from)) {
+                continue;
+            }
+            let (hole, fh) = hole_leaf(&m, from);
+            let nb = neighbours(&model, from);
+            let other = keys[(i + keys.len() / 2) % keys.len()];
+            let other_ok = other != from && model.contains_key(&DKey::mk(other));
+            let kind = if fh > 0 && (i % 2 == 0 || seen[0] == 0) {
+                0
+            } else {
+                1 + i % 4
+            };
+            match kind {
+                0 => {
+                    let Some(far) = make_full_leaf(&mut m, &mut model, &[hole], false, nb) else {
+                        continue;
+                    };
+                    let before = fingerprint(&m);
+                    let objs = live_objs();
+                    st.budget.set(Some(0));
+                    let r = m.replace_key_impl(
+                        &DKey::mk(from),
+                        |k| far.cmp(&k.k),
+                        |k, v| (k, v),
+                        false,
+                    );
+                    st.budget.set(None);
+                    assert_eq!(r, Err(InsertError::new(None)));
+                    assert_eq!(fingerprint(&m), before);
+                    let r = m.replace_key_impl(
+                        &DKey::mk(from),
+                        |k| far.cmp(&k.k),
+                        |k, v| (k, v),
+                        false,
+                    );
+                    assert_eq!(r, Ok(Some(None)));
+                    assert_eq!(fingerprint(&m), before, "gap undo changed the shape");
+                    assert_eq!(live_objs(), objs);
+                    seen[0] += 1;
+                }
+                c @ (1 | 2) if other_ok => {
+                    let Some(to) = make_full_leaf(&mut m, &mut model, &[hole], false, nb) else {
+                        continue;
+                    };
+                    let refuse = c == 1;
+                    if refuse {
+                        st.budget.set(Some(0));
+                    }
+                    let r = m.replace_key_impl(
+                        &DKey::mk(from),
+                        |k| other.cmp(&k.k),
+                        |_, v| (DKey::mk(to), v),
+                        false,
+                    );
+                    st.budget.set(None);
+                    let v = model.remove(&DKey::mk(from)).unwrap();
+                    if refuse {
+                        assert_eq!(r, Err(InsertError::new(Some((DKey::mk(to), v)))));
+                    } else {
+                        assert_eq!(r, Ok(Some(None)));
+                        model.insert(DKey::mk(to), v);
+                    }
+                    seen[c] += 1;
+                }
+                3 if other_ok => {
+                    let Some(far) = make_full_leaf(&mut m, &mut model, &[hole], false, nb) else {
+                        continue;
+                    };
+                    let r = m.replace_key_impl(
+                        &DKey::mk(from),
+                        |k| far.cmp(&k.k),
+                        |_, v| (DKey::mk(other), v),
+                        false,
+                    );
+                    let v = model.remove(&DKey::mk(from)).unwrap();
+                    let old = model.insert(DKey::mk(other), v);
+                    assert_eq!(r, Ok(Some(old)));
+                    seen[3] += 1;
+                }
+                4 => {
+                    let Some(a) = make_full_leaf(&mut m, &mut model, &[hole], true, nb) else {
+                        continue;
+                    };
+                    let la = target_leaf(&m, a).unwrap();
+                    let Some(b) = make_full_leaf(&mut m, &mut model, &[hole, la], true, nb) else {
+                        continue;
+                    };
+                    st.cap_live.set(Some(st.live.get() + 1));
+                    let r = m.replace_key_impl(
+                        &DKey::mk(from),
+                        |k| a.cmp(&k.k),
+                        |_, v| (DKey::mk(b), v),
+                        false,
+                    );
+                    st.cap_live.set(None);
+                    assert_eq!(r, Ok(Some(None)), "stale reservation not freed first");
+                    let v = model.remove(&DKey::mk(from)).unwrap();
+                    model.insert(DKey::mk(b), v);
+                    seen[4] += 1;
+                }
+                _ => continue,
+            }
+            assert_clean(&st, &m, &model);
+        }
+    }
+    assert!(seen.iter().all(|&s| s > 0), "{seen:?}");
 }
 
 mod rekey_prop {
@@ -3061,7 +3572,7 @@ mod rekey_prop {
 
     proptest! {
         #![proptest_config(ProptestConfig {
-            cases: 256,
+            cases: if cfg!(miri) { 4 } else { 256 },
             failure_persistence: None,
             ..ProptestConfig::default()
         })]
@@ -3078,13 +3589,41 @@ mod rekey_prop {
         ) {
             let (st, mut m, mut model) = spaced_map(n, order, seed);
             for (pick, d) in moves {
-                let keys: Vec<u32> = model.keys().map(|k| k.0).collect();
+                let keys: Vec<u32> = model.keys().map(|k| k.k).collect();
                 let from = keys[pick.index(keys.len())];
                 let to = from.wrapping_add_signed(d);
                 rekey_every_budget(&st, &mut m, &mut model, from, to);
             }
-            drop(m);
+            drop((m, model));
             prop_assert_eq!(st.live.get(), 0);
+            prop_assert_eq!(live_objs(), 0);
+        }
+
+        /// Any key to any target (a vacant key, or onto another key) over
+        /// descending and shuffled builds, under fault injection at every
+        /// allocation.
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn rekey_far_fault_injection(
+            n in 1u32..300,
+            order in 1u8..3,
+            seed in any::<u64>(),
+            moves in prop::collection::vec(
+                (any::<prop::sample::Index>(), any::<prop::sample::Index>()),
+                1..12,
+            ),
+        ) {
+            let (st, mut m, mut model) = spaced_map(n, order, seed);
+            for (pick, target) in moves {
+                let keys: Vec<u32> = model.keys().map(|k| k.k).collect();
+                let from = keys[pick.index(keys.len())];
+                // 96..100 + 8n + 12: below, between, onto and past the keys.
+                let to = 96 + target.index(8 * n as usize + 16) as u32;
+                rekey_every_budget(&st, &mut m, &mut model, from, to);
+            }
+            drop((m, model));
+            prop_assert_eq!(st.live.get(), 0);
+            prop_assert_eq!(live_objs(), 0);
         }
     }
 }

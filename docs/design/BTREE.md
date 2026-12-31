@@ -1043,6 +1043,18 @@ proptest of these moves with fault injection at every allocation (unchanged
 fingerprint and no leak on refusal; valid, model-equal and leak-free on
 success).
 
+Third pass (with Determ's read review): the re-key tests use drop-tracked
+128 B keys and values, so a leaked or twice-dropped key or value fails
+natively, not only under Miri. Added: a far-move proptest (any key to any
+target, descending and shuffled builds); internal keys moved to distant
+full leaves; split chains that reach the hole leaf's sibling or a shared
+ancestor, counted and asserted for leaf and internal old keys; `new_cmp`
+panicking inside the debug contract check; lying comparators of every kind
+(full leaf then gap, `Found` then full leaf, full leaf then `Found`); and a
+memory cap showing that the stale reservation is freed before the fallback
+allocates. `replace_key_impl` debug-asserts that the reservation it
+overwrites is empty. No behaviour change.
+
 Panics: if `new_cmp` or the search panics, the soft removal is undone. If
 `f` or `Ord` panics after `f`, the old entry is gone, the underflow is
 repaired and the reservation freed. A guard (`SoftRemoval`) owns the

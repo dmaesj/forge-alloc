@@ -101,6 +101,11 @@ impl Reserve {
         n
     }
 
+    /// `true` if no node is reserved (dropping it would leak nothing).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.leaves.is_none() && self.internals.is_none()
+    }
+
     /// Number of reserved `(leaves, internal nodes)`.
     fn counts(&self) -> (usize, usize) {
         let count = |mut c: Option<NodePtr>| {
@@ -1131,7 +1136,11 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     ///   gone and the new pair comes back.
     ///
     /// If `new_cmp`, `Ord` or `f` panics, the map stays valid. Before `f`
-    /// runs, the old entry is restored; after, it is gone.
+    /// runs, the old entry is restored; after, it is gone, and the pair `f`
+    /// holds or returned is dropped by the unwind (each key and value
+    /// exactly once). On a collision (`Ok(Some(Some(_)))`) the new key is
+    /// dropped after the old entry's slot is repaired, so a panicking
+    /// `K::drop` there also leaves the map valid.
     ///
     /// # Panics
     ///
@@ -1195,6 +1204,8 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
             Some(Search::GoDown(leaf, i)) => Some(Some((leaf, i))),
             None => Some(None),
         };
+        // `Reserve` has no `Drop`: overwriting a non-empty one would leak.
+        debug_assert!(soft.res.is_empty());
         soft.res = match at {
             None => Reserve::new(),
             Some(at) => match soft.map.reserve_for(at) {
