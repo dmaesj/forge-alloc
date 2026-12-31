@@ -41,8 +41,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - B-3 review fixes:
   - `BTreeMap::try_replace_key` / `BTreeSet::try_replace` move an entry to a
     new key without cloning it. They allocate only what the new position
-    needs, which is zero unless its leaf is full. If an allocation is
-    refused, the map is unchanged.
+    needs, which is zero unless its leaf is full. A move that keeps the key
+    between its neighbours (including the same key) never allocates. If an
+    allocation is refused, the map is unchanged. With debug assertions on,
+    a `new_cmp` that disagrees with the key `f` returns panics.
   - `ReservedInsert::reserved_bytes`. The set guard gains `set()` and a
     useful `Debug`. The guard's cost and its `mem::forget` behaviour are
     documented.

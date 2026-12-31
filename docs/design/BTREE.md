@@ -1023,6 +1023,26 @@ command arguments without building a key. If the new key equals another
 stored key, that entry keeps its key and takes the value, and its old value
 is returned, as with `insert`.
 
+B-3 re-review (2026-12-30): if the old entry was internal, its slot holds
+the predecessor after the soft removal, and a new key between the old
+key's neighbours lands either at the end of the short leaf (which has room)
+or in the **gap**: edge 0 of the leftmost leaf right of the slot. That leaf
+may be full, so a same-key move (ZINCRBY by 0) could allocate and fail. A
+key whose `Ord` position is the gap is now written into the internal slot
+and the predecessor returns to its leaf (the undo path with the new pair):
+no node, no split, no repair. So any move that stays between the old key's
+neighbours, including the same key, allocates nothing and cannot fail. With
+debug assertions on, `try_replace_key` asserts that `new_cmp` returns
+`Equal` for the key `f` returned (the map stays valid; the old entry is
+gone); tests exercise a lying comparator through an internal entry point
+with the check off. Tests: same-key moves of every key, including internal
+keys whose gap leaf is full (no allocation, identical shape); moves to just
+before or after the old key and just past a neighbour; `Ord` panicking in
+the re-search after `f`; a lying comparator refused at budget 0; and a
+proptest of these moves with fault injection at every allocation (unchanged
+fingerprint and no leak on refusal; valid, model-equal and leak-free on
+success).
+
 Panics: if `new_cmp` or the search panics, the soft removal is undone. If
 `f` or `Ord` panics after `f`, the old entry is gone, the underflow is
 repaired and the reservation freed. A guard (`SoftRemoval`) owns the

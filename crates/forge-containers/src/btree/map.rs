@@ -1092,9 +1092,11 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     /// `f` takes the old key and value and returns the new pair.
     ///
     /// **Cost:** a lookup, plus only the node allocations the new position
-    /// needs. That is **zero** unless the target leaf is full. The old entry
-    /// is read out without rebalancing, so the tree keeps its shape until the
-    /// new pair is in. Then any underflow is repaired, which never allocates.
+    /// needs. That is **zero** unless the target leaf is full, and always zero
+    /// (the call cannot fail) when the new key stays between the old key's
+    /// neighbours, e.g. the same key. The old entry is read out without
+    /// rebalancing, so the tree keeps its shape until the new pair is in. Then
+    /// any underflow is repaired, which never allocates.
     ///
     /// ```
     /// use forge_containers::BTreeMap;
@@ -1130,6 +1132,12 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     ///
     /// If `new_cmp`, `Ord` or `f` panics, the map stays valid. Before `f`
     /// runs, the old entry is restored; after, it is gone.
+    ///
+    /// # Panics
+    ///
+    /// With debug assertions on, panics (leaving the map valid, the old entry
+    /// gone) if `new_cmp` does not return `Equal` for the key `f` returned:
+    /// a broken contract surfaces in tests instead of as a lost entry.
     pub fn try_replace_key<Q, F>(
         &mut self,
         old: &Q,
@@ -1141,13 +1149,48 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
         Q: ?Sized + Ord,
         F: FnOnce(K, V) -> (K, V),
     {
+        self.replace_key_impl(old, new_cmp, f, cfg!(debug_assertions))
+    }
+
+    /// [`Self::try_replace_key`]; `check` asserts the `new_cmp` contract.
+    /// Tests pass `false` to exercise a lying comparator.
+    pub(crate) fn replace_key_impl<Q, F>(
+        &mut self,
+        old: &Q,
+        mut new_cmp: impl FnMut(&K) -> Ordering,
+        f: F,
+        check: bool,
+    ) -> ReplaceKeyResult<K, V>
+    where
+        K: Borrow<Q> + Ord,
+        Q: ?Sized + Ord,
+        F: FnOnce(K, V) -> (K, V),
+    {
         let Some(Search::Found(node, height, idx)) = self.search(old) else {
             return Ok(None);
         };
         // SAFETY: the position comes from the search above.
         let mut soft = unsafe { SoftRemoval::new(self, node, height, idx) };
+        // If the old entry was internal, its slot now holds the predecessor
+        // and the gap it left is the first edge of the leftmost leaf right of
+        // it. A key landing there goes into the internal slot (the
+        // predecessor returns to its leaf), which never allocates. Without
+        // this, a same-key move of an internal entry could need a split.
+        // SAFETY: the tree's edges are unchanged by the soft removal.
+        let gap = (height > 0).then(|| unsafe {
+            let mut n = S::<K, V>::edge(node, idx + 1);
+            for _ in 1..height {
+                n = S::<K, V>::edge(n, 0);
+            }
+            n
+        });
+        let in_gap =
+            |s: &Option<Search>| matches!(s, Some(Search::GoDown(l, 0)) if Some(*l) == gap);
         // The new position in the soft-removed tree, whose shape is unchanged.
-        let at = match soft.map.search_by(new_cmp) {
+        // `None`: nothing to reserve (a collision, or the gap).
+        let found = soft.map.search_by(&mut new_cmp);
+        let at = match found {
+            _ if in_gap(&found) => None,
             Some(Search::Found(..)) => None,
             Some(Search::GoDown(leaf, i)) => Some(Some((leaf, i))),
             None => Some(None),
@@ -1165,7 +1208,22 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
         // exit path (including a panic in `f` or `Ord`).
         let (k, v) = soft.take();
         let (k, v) = f(k, v);
-        let out = match soft.map.search::<K>(&k) {
+        if check {
+            assert!(
+                new_cmp(&k) == Ordering::Equal,
+                "try_replace_key: `new_cmp` disagrees with the key `f` returned"
+            );
+        }
+        let found = soft.map.search::<K>(&k);
+        if in_gap(&found) {
+            // Put the new pair where the old one was: `soft`'s restore path
+            // writes it into the internal slot and returns the predecessor
+            // to its leaf. Nothing was mutated since the soft removal.
+            soft.kv = Some((k, v));
+            drop(soft);
+            return Ok(Some(None));
+        }
+        let out = match found {
             Some(Search::Found(n, _, i)) => {
                 // SAFETY: the slot is initialized.
                 Ok(Some(Some(unsafe { ptr::replace(S::<K, V>::val(n, i), v) })))
@@ -1188,7 +1246,10 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
                     }
                     Ok(Some(None))
                 } else {
-                    // `new_cmp` disagreed with `Ord`; insert normally.
+                    // `new_cmp` disagreed with `Ord`; insert normally. Free
+                    // the reservation for the wrong leaf first, so it does
+                    // not compete with the real one near OOM.
+                    soft.res.release::<K, V, C, A>(&soft.map.alloc);
                     // SAFETY: `at2` comes from the search just above.
                     match unsafe { soft.map.insert_vacant(at2, k, v) } {
                         Ok(_) => Ok(Some(None)),
