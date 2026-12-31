@@ -2745,8 +2745,16 @@ fn miri_try_replace_key_allocates_nothing_without_split() {
 
 #[test]
 fn miri_fault_try_replace_key_every_allocation() {
+    // The Miri-sized run is also run natively, so a shrunk configuration
+    // that stops reaching a split fails here, not only in CI Miri.
+    fault_try_replace_key_every_allocation(40, 2);
+    if !cfg!(miri) {
+        fault_try_replace_key_every_allocation(400, 1);
+    }
+}
+
+fn fault_try_replace_key_every_allocation(n: u32, step: usize) {
     // Ascending inserts leave full leaves, so many moves need splits.
-    let n: u32 = if cfg!(miri) { 40 } else { 400 };
     let (st, a) = test_alloc();
     let mut m = BTreeMap::<_, _, _>::new_in(a);
     let mut model = StdMap::new();
@@ -2755,7 +2763,6 @@ fn miri_fault_try_replace_key_every_allocation() {
         model.insert(Big::mk(4 * i), u64::from(i));
     }
     let mut saw_split = 0;
-    let step = if cfg!(miri) { 5 } else { 1 };
     for i in (0..n).step_by(step) {
         let (from, to) = (4 * ((i * 7) % n), 4 * ((i * 13 + 5) % n) + 1 + (i % 3));
         if model.contains_key(&Big::mk(to)) || !model.contains_key(&Big::mk(from)) {

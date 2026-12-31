@@ -194,6 +194,9 @@ impl<P: PageSource> HeapInner<P> {
     #[cold]
     #[allow(clippy::unused_self)]
     fn os_refused(&self, what: &str) {
+        // Only the debug message reads `what`; Kani's older toolchain does not
+        // count the implicit format-arg capture as a use under `-D warnings`.
+        let _ = what;
         #[cfg(feature = "std")]
         if std::thread::panicking() {
             return;
