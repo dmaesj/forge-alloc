@@ -12,6 +12,11 @@
 //! growable byte buffer for zero-copy columnar / FFI interop (hand a
 //! 64-byte-aligned buffer to Apache Arrow without a copy).
 //!
+//! [`BTreeMap`] and [`BTreeSet`] (module [`btree`]) are ordered containers
+//! whose nodes come from any forge [`Allocator`]: every insertion is fallible
+//! and leaves the tree unchanged when the allocator refuses, and removal
+//! never requires an allocation.
+//!
 //! The crate is `#![no_std]` (it needs only `alloc`) and takes no heavyweight
 //! interop dependency — in particular it ships **no Arrow dependency**; see
 //! [`AlignedColBuffer`] for the dependency-free zero-copy handoff recipe.
@@ -26,7 +31,11 @@
 #![warn(missing_docs)]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 mod aligned_col;
+pub mod btree;
 
 pub use aligned_col::AlignedColBuffer;
+pub use btree::{BTreeMap, BTreeSet, InsertError};

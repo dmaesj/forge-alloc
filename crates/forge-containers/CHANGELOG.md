@@ -5,6 +5,22 @@ All notable changes to `forge-containers` are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `btree` module (milestone B-2 of `docs/design/BTREE.md`): `BTreeMap<K, V, A, C>`
+  and `BTreeSet<K, A, C>` over a forge `Allocator` (`A: MoveStable` on the
+  constructors; default `Global`, a ZST). Transactional `insert` (exact node
+  reservation; on failure the tree is unchanged and `InsertError<T>` hands the
+  input back, converting into `AllocError` with `?`), entry API, `get` /
+  `get_mut` / `get_key_value` / `contains_key` with `Q: ?Sized` borrowed
+  queries (`[u8]`, trait objects), infallible `remove` / `remove_entry` /
+  `take` / `pop_first` / `pop_last`, `first` / `last`, `len` / `is_empty` /
+  `clear`, `Debug` / `PartialEq` / `Eq` / `Default`. Empty trees own no node;
+  elements drop before the allocator. Iterators, ranges, `try_clone`,
+  counted trees and small-leaf tiers follow in B-3..B-5.
+
 ## [0.1.0]
 
 ### Added

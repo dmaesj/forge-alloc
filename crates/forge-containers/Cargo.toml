@@ -18,6 +18,13 @@ categories  = ["memory-management", "no-std", "data-structures"]
 forge-alloc-core = { version = "0.3.0", path = "../forge-alloc-core", default-features = false }
 allocator-api2   = { version = "0.2", default-features = false, features = ["alloc"] }
 
+[dev-dependencies]
+# Tests only: `SpanHeap` + `HeapPages` for the B-tree `in_use == 0` checks and
+# the size-class cross-check. Not a normal dependency: the tree copies the
+# 60-entry class table as a `const fn` (design BTREE.md §4.2).
+forge-alloc = { path = "../forge-alloc" }
+proptest    = "1"
+
 [lib]
 doctest = true
 

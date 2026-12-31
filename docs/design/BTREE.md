@@ -1,7 +1,7 @@
 # Design: fallible, allocator-parametric `BTreeMap` / `BTreeSet` (forge-containers 0.2.0)
 
 Status: **r1, 2026-12-30: reviewed by Determ; D1-D3 accepted, Q3-Q15
-answered (§15, binding); B-2 (plain map/set core) in progress.** Consumer:
+answered (§15, binding); B-2 (plain map/set core) implemented 2026-12-30, notes in §13.1, pending adversarial review.** Consumer:
 Determ / determ-kv (zset, expiry, WATCH, streams), determ-cache.
 Supersedes: `docs/design/BTREE_API_SUBSET_DETERM.md` (2026-12-29). Where the
 two disagree, **this document wins**; §14 lists every difference.
@@ -83,7 +83,7 @@ pub enum Counted {}   // per-edge subtree counts in internal nodes
 pub struct BTreeMap<K, V, A: Allocator = Global, C: Counting = Plain> {
     root: Option<NonNull<u8>>, // I1
     len: usize,
-    height: u8,                // <= MAX_HEIGHT (I12)
+    height: usize,             // <= MAX_HEIGHT (I12)
     alloc: A,
     _m: PhantomData<(K, V, C)>,
 }
@@ -849,6 +849,41 @@ re-review until only low findings).
 | B-4 | `Counted`: count maintenance, `rank` (lower bound), `index_of`, `nth`, `nth_mut`, `range_by_index`, `count_range`, `drain_range_by_index`; model tests vs indices. |
 | B-5 | Small-leaf tiers (growth on insert, best-effort shrink on removal, §4.3), append split, class-landing test (§4.5), search tuning by benchmark. |
 | B-6 | Benchmarks + gates incl. the 1/3/10-member churn report, 1024 B target evaluation for large zsets, fuzz target, rustdoc/README/CHANGELOG, forge-containers 0.2.0 (full CI sequence locally before push, including `cargo doc -D warnings`). |
+
+### 13.1 B-2 implementation notes (2026-12-30)
+
+Code: `crates/forge-containers/src/btree/` (`node.rs` raw layout and slot
+primitives, `map.rs`, `set.rs`, `entry.rs`, `tests.rs`). As designed, with
+these specifics:
+
+- `height` is a `usize` (the struct is still 3 words with a ZST allocator).
+- Internal nodes record `cap = I_CAP` in the header, so value and edge offsets
+  come from the header alone and do not depend on `C`; the public iterators
+  (B-3) can therefore be generic over `K, V` only.
+- Removal of an internal element reads it out and writes the predecessor into
+  its slot (equivalent to the swap in §6.4).
+- Only `Plain` exists; `Counting` is sealed so `Counted` (B-4) is additive.
+  All leaves are full-capacity until the tiers of B-5 (`Header::cap` and the
+  cap-derived offsets are already in place).
+- A crate-private in-order `Walk` backs `Debug` / `PartialEq` until the public
+  iterators.
+- `forge-alloc` is a **dev**-dependency only (`SpanHeap` + `HeapPages` for the
+  `in_use == 0` test and the class-table cross-check). The normal
+  dependencies are unchanged.
+
+Tests (`btree::tests`): proptest model tests against `std` (128 B keys for
+depth, `u32` keys, a 16-key collision-heavy space; `check_invariants` and a
+full content comparison after every op); fault injection refusing the n-th
+allocation for every n on every probe (tree fingerprint and live-block count
+unchanged on failure, success uses exactly the refused count, a root split
+is observed); entry `or_insert_with` reserving before `f` and freeing on a
+panicking `f`; `Ord` panic injection at every comparison index (tree
+unchanged, no leak); panicking element `Drop` in `clear` and `drop` (every
+other element dropped exactly once, every node freed); elements drop before
+the allocator (Q14); `SpanHeap::stats().in_use == 0` after `clear` and after
+drop; frees use the exact allocation layout; `[u8]` and `dyn Trait` queries;
+the plan-capacity rows of §4.5. Tests named `miri_*` (and the small unit
+tests) are sized for Miri and were run one at a time.
 
 ## 14. Reconciliation with `BTREE_API_SUBSET_DETERM.md`
 

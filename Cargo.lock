@@ -356,7 +356,9 @@ name = "forge-containers"
 version = "0.1.0"
 dependencies = [
  "allocator-api2",
+ "forge-alloc",
  "forge-alloc-core",
+ "proptest",
 ]
 
 [[package]]
