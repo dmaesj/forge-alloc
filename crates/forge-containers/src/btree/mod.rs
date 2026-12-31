@@ -6,6 +6,41 @@
 //! when the allocator refuses; removal never requires an allocation. Design:
 //! `docs/design/BTREE.md`.
 //!
+//! # Overview
+//!
+//! | Type | What it is |
+//! |---|---|
+//! | [`BTreeMap<K, V, A, C>`](BTreeMap) | Ordered map; `A` defaults to [`Global`], `C` to [`Plain`]. |
+//! | [`BTreeSet<K, A, C>`](BTreeSet) | Ordered set over the same tree. |
+//! | [`Plain`] / [`Counted`] | Without / with subtree counts. [`Counted`] adds O(log n) `rank`, `nth`, `index_of`, `count_range`, `range_by_index` and `drain_range_by_index`. |
+//! | [`InsertError`] | A refused insertion; hands the input back, converts into [`AllocError`]. |
+//! | [`NodeUsage`] | Node counts, capacities and height, for memory accounting. |
+//!
+//! Nodes are sized to about 512 bytes. A tree that fits in one leaf uses a
+//! smaller leaf from a short ladder of capacity tiers, so a 1-member set of
+//! 32-byte keys holds a 48-byte block, not a full node. Ascending inserts
+//! split append-style and fill leaves densely.
+//!
+//! # Fallibility model
+//!
+//! - **Insertion** (`insert`, `entry(..).or_insert*`, `try_extend`,
+//!   `try_from_iter_in`, `try_clone`) returns `Result`. On `Err` the tree is
+//!   exactly as before: nodes a split needs are allocated **before** the
+//!   tree is touched. The error carries the rejected key and value.
+//! - **Lookup, iteration and removal** never allocate and never fail.
+//!   `remove`, `pop_*`, `retain`, `drain_range` and dropping a tree only
+//!   free memory. After a removal a small tree may move to a smaller leaf
+//!   tier; that is best effort and skipped, without error, if the allocator
+//!   refuses.
+//! - **Re-keying** without a window of failure: [`BTreeMap::try_replace_key`]
+//!   moves one entry and allocates only what the new position needs
+//!   (usually nothing); [`BTreeMap::try_reserve_insert`] reserves the nodes
+//!   of one insertion up front, after which removals plus one insertion
+//!   cannot fail.
+//! - **Panics** in `Ord`, `Drop` or user closures leave the tree valid and
+//!   drop each element at most once; no memory is lost beyond what the
+//!   panicking code itself held.
+//!
 //! What differs from `std::collections`:
 //!
 //! - `insert` returns `Result<_, InsertError<_>>`. The error hands the
@@ -27,6 +62,9 @@
 //! - Borrowed data in keys or values must outlive the tree (stable Rust has
 //!   no `#[may_dangle]`). Every element is dropped before the tree's
 //!   allocator.
+//! - The crate is `no_std`, so drop paths cannot ask whether the thread is
+//!   already panicking. A removal-time shrink attempt (one allocation, which
+//!   may be refused) can therefore run during unwinding; it never panics.
 //!
 //! ```
 //! use forge_containers::{BTreeMap, BTreeSet};
@@ -43,6 +81,30 @@
 //! let mut s = BTreeSet::new();
 //! assert!(s.insert(b"key".to_vec())?);
 //! assert!(s.contains(&b"key"[..])); // lookup by a borrowed form
+//! # Ok::<(), forge_containers::btree::AllocError>(())
+//! ```
+//!
+//! # Allocators
+//!
+//! Any forge allocator that is [`MoveStable`](forge_alloc_core::MoveStable)
+//! works; a refusal surfaces as an `Err`, never as an abort. A sorted set on
+//! a size-class heap, with exact accounting of the bytes it holds:
+//!
+//! ```
+//! use forge_alloc::{HeapPages, SpanHeap};
+//! use forge_containers::btree::{BTreeSet, Counted};
+//!
+//! let pages = HeapPages::new();
+//! let heap = SpanHeap::new(&pages);
+//! let mut zset: BTreeSet<(u64, u64), _, Counted> = BTreeSet::new_in(heap.clone());
+//! for member in 0..1000u64 {
+//!     zset.insert((member % 97, member))?;
+//! }
+//! assert_eq!(zset.rank(&(10, 0)), 110); // scores 0..=9 hold 110 members
+//! let held = zset.heap_bytes(|l| SpanHeap::<&HeapPages>::class_size(l).unwrap());
+//! assert_eq!(held, heap.stats().in_use);
+//! drop(zset);
+//! assert_eq!(heap.stats().in_use, 0);
 //! # Ok::<(), forge_containers::btree::AllocError>(())
 //! ```
 

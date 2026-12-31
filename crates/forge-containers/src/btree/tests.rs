@@ -3480,7 +3480,8 @@ where
                 }));
                 assert!(r.is_err());
             }
-            // `Ord` panics at the 1st..3rd comparison of the re-search.
+            // `Ord` panics at the 1st or 2nd comparison after `f` (the
+            // neighbour check, then a re-search if it disagrees).
             fuse => {
                 let r = catch_unwind(AssertUnwindSafe(|| {
                     let _ = m.try_replace_key(
@@ -3492,7 +3493,16 @@ where
                         },
                     );
                 }));
-                CMP_FUSE.with(|f| f.set(None));
+                let fired = CMP_FUSE.with(|f| f.replace(None)).is_none();
+                if !fired {
+                    // The new gap is at an end of the tree: one comparison
+                    // confirmed it, and the move went through.
+                    assert!(matches!(r, Ok(())));
+                    let v = model.remove(&DKey::mk(from)).unwrap();
+                    model.insert(DKey::mk(to), v);
+                    assert_clean(&st, &m, &model);
+                    continue;
+                }
                 assert!(r.is_err());
             }
         }

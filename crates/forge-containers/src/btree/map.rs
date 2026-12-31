@@ -14,7 +14,7 @@ pub use super::entry::{Entry, OccupiedEntry, VacantEntry};
 pub use super::iter::{DrainRange, IntoIter, Iter, IterMut, Keys, Range, Values, ValuesMut};
 
 use super::node::{NodePtr, Plan, Slots};
-use super::raw::{next_edge, next_kv, prev_edge, DyingRange, Edge, Kv, RawRange};
+use super::raw::{next_edge, next_kv, prev_edge, prev_kv, DyingRange, Edge, Kv, RawRange};
 use super::{Counting, Global, InsertError, Plain};
 
 #[path = "bulk.rs"]
@@ -314,7 +314,7 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
                 return Some(Search::GoDown(node, idx));
             }
             // SAFETY: internal node, `idx <= len` (I4).
-            node = unsafe { S::<K, V>::edge(node, idx) };
+            node = unsafe { S::<K, V>::edge_ic(node, idx, Plan::<K, V, C>::I_CAP) };
             height -= 1;
         }
     }
@@ -424,7 +424,22 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
                 // value back without dropping it here.
                 return Ok(Some(unsafe { ptr::replace(S::<K, V>::val(n, i), value) }));
             }
-            Some(Search::GoDown(leaf, i)) => Some((leaf, i)),
+            Some(Search::GoDown(leaf, i)) => {
+                // SAFETY: `leaf` is live (it came from the search).
+                if unsafe { S::<K, V>::len(leaf) < S::<K, V>::cap(leaf) } {
+                    // Fast path: room in the leaf, nothing to reserve.
+                    // SAFETY: room for one slot; `i <= len` (search).
+                    unsafe {
+                        S::<K, V>::insert_kv_fit(leaf, i, key, value);
+                        if C::COUNTED {
+                            add_path::<K, V, C>(leaf, true);
+                        }
+                    }
+                    self.len += 1;
+                    return Ok(None);
+                }
+                Some((leaf, i))
+            }
             None => None,
         };
         // SAFETY: `at` came from the search above with no mutation since.
@@ -607,7 +622,7 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
                     }
                     if C::COUNTED {
                         // Every subtree above `node` gained one element.
-                        add_path::<K, V>(node, true);
+                        add_path::<K, V, C>(node, true);
                     }
                     return pos.unwrap_or((node, idx));
                 }
@@ -792,7 +807,7 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
             };
             self.len -= 1;
             if C::COUNTED {
-                add_path::<K, V>(leaf, false);
+                add_path::<K, V, C>(leaf, false);
             }
             let mut pos = Some(pos);
             self.fix_underflow(leaf, &mut pos);
@@ -1454,7 +1469,17 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
                 "try_replace_key: `new_cmp` disagrees with the key `f` returned"
             );
         }
-        let found = soft.map.search::<K>(&k);
+        // Usually `new_cmp` placed the key right: confirm its position with at
+        // most two `Ord` calls against the neighbours instead of a second
+        // descent; search again only if they disagree.
+        // SAFETY: `found` came from a search of the soft-removed tree, which
+        // nothing has changed since (`reserve_for` only allocates; `f` has no
+        // access to the map).
+        let found = if unsafe { confirms::<K, V>(&found, &k) } {
+            found
+        } else {
+            soft.map.search::<K>(&k)
+        };
         if in_gap(&found) {
             // Put the new pair where the old one was: `soft`'s restore path
             // writes it into the internal slot and returns the predecessor
@@ -1533,6 +1558,7 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
             root_leaf_cap: None,
             leaf_layout: None,
             internal_layout: Plan::<K, V, C>::INTERNAL_LAYOUT,
+            height: self.height,
         };
         let Some(root) = self.root else { return u };
         if self.height == 0 {
@@ -1596,6 +1622,9 @@ pub struct NodeUsage {
     pub leaf_layout: Option<NonZeroLayout>,
     /// The layout of an internal node.
     pub internal_layout: NonZeroLayout,
+    /// Internal levels above the leaves: 0 for a single leaf (or an empty
+    /// tree), so a lookup visits `height + 1` nodes.
+    pub height: usize,
 }
 
 /// Where a range bound falls inside one node.
@@ -1849,7 +1878,11 @@ impl<K, V, A: Allocator + MoveStable, C: Counting> BTreeMap<K, V, A, C> {
     }
 }
 
-/// Binary search of `key` among the initialized keys of `n`. Returns
+/// Nodes with at most this many keys are searched linearly (design §13.7).
+const LINEAR_SEARCH_MAX: usize = 16;
+
+/// Search for `key` among the initialized keys of `n` (linear up to
+/// [`LINEAR_SEARCH_MAX`] keys, binary above). Returns
 /// `(true, i)` if found at `i`, else `(false, edge)`; the index is always in
 /// `[0, len]` whatever `Ord` returns.
 ///
@@ -1859,19 +1892,46 @@ pub(crate) unsafe fn search_node<K, V>(
     n: NodePtr,
     cmp: &mut impl FnMut(&K) -> Ordering,
 ) -> (bool, usize) {
-    let (mut lo, mut hi) = (0usize, unsafe { S::<K, V>::len(n) });
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        // SAFETY: `mid < len`, the slot is initialized (I3); a shared
-        // reference to one key slot (I13).
-        let k = unsafe { &*S::<K, V>::key(n, mid) };
-        match cmp(k) {
-            Ordering::Less => hi = mid,
-            Ordering::Greater => lo = mid + 1,
-            Ordering::Equal => return (true, mid),
+    // SAFETY: keys `[0, len)` are initialized and contiguous (I3); shared
+    // references to key slots only (I13).
+    let keys = unsafe { core::slice::from_raw_parts(S::<K, V>::key(n, 0), S::<K, V>::len(n)) };
+    if keys.len() <= LINEAR_SEARCH_MAX {
+        // Short nodes: a linear scan mispredicts once, where a binary
+        // search over non-trivial keys mispredicts at every step.
+        for (i, k) in keys.iter().enumerate() {
+            match cmp(k) {
+                Ordering::Greater => {}
+                Ordering::Equal => return (true, i),
+                Ordering::Less => return (false, i),
+            }
+        }
+        return (false, keys.len());
+    }
+    match keys.binary_search_by(|k| cmp(k).reverse()) {
+        Ok(i) => (true, i),
+        Err(i) => (false, i),
+    }
+}
+
+/// `true` if `k` belongs exactly at search result `found` of the current
+/// tree: equal to the element found, or strictly between the neighbours of
+/// the leaf edge. Calls `Ord` at most twice.
+///
+/// # Safety
+/// `found` is a search result for the current, unchanged tree.
+unsafe fn confirms<K: Ord, V>(found: &Option<Search>, k: &K) -> bool {
+    // SAFETY: caller; neighbour slots are initialized (I3).
+    unsafe {
+        match *found {
+            None => true,
+            Some(Search::Found(n, _, i)) => k.cmp(&*S::<K, V>::key(n, i)) == Ordering::Equal,
+            Some(Search::GoDown(node, idx)) => {
+                let e = Edge { node, idx };
+                prev_kv::<K, V>(e).is_none_or(|p| p.key::<K, V>().cmp(k) == Ordering::Less)
+                    && next_kv::<K, V>(e).is_none_or(|nx| k.cmp(nx.key::<K, V>()) == Ordering::Less)
+            }
         }
     }
-    (false, lo)
 }
 
 /// Remap leaf edge `e` across the leaf-level step of
@@ -1970,17 +2030,18 @@ unsafe fn fix_count<K, V>(child: NodePtr, h: usize) {
 /// # Safety
 /// `n` is a live node of a counted tree.
 #[inline]
-unsafe fn add_path<K, V>(mut n: NodePtr, inc: bool) {
+unsafe fn add_path<K, V, C: Counting>(mut n: NodePtr, inc: bool) {
     // SAFETY: caller; parent links are valid (I4, I5).
     unsafe {
         while let Some(p) = S::<K, V>::parent(n) {
             let i = S::<K, V>::parent_idx(n);
-            let c = S::<K, V>::count(p, i);
+            let cp = S::<K, V>::count_ptr_ic(p, i, Plan::<K, V, C>::I_CAP);
+            let c = *cp;
             // Exact counts (I9) never wrap: a subtree losing an element
             // held one. Catch a broken invariant here, not as a silent wrap
             // that later sends `nth` out of bounds.
             debug_assert!(inc || c > 0, "I9: count underflow at edge {i}");
-            S::<K, V>::set_count(p, i, if inc { c + 1 } else { c - 1 });
+            *cp = if inc { c + 1 } else { c - 1 };
             n = p;
         }
     }
@@ -2353,7 +2414,7 @@ impl<'a, K, V, A: Allocator, C: Counting> SoftRemoval<'a, K, V, A, C> {
             };
             map.len -= 1;
             if C::COUNTED {
-                add_path::<K, V>(leaf, false);
+                add_path::<K, V, C>(leaf, false);
             }
             Self {
                 map,
@@ -2391,7 +2452,7 @@ impl<K, V, A: Allocator, C: Counting> Drop for SoftRemoval<'_, K, V, A, C> {
                 }
                 self.map.len += 1;
                 if C::COUNTED {
-                    add_path::<K, V>(self.leaf, true);
+                    add_path::<K, V, C>(self.leaf, true);
                 }
             } else {
                 self.map.fix_underflow(self.leaf, &mut None);

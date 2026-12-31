@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-30
+
 ### Added
 
 - `btree` module (milestone B-2 of `docs/design/BTREE.md`): `BTreeMap<K, V, A, C>`
@@ -73,7 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `ReservedInsert` guard or an in-progress re-key never shrinks.
     `heap_bytes` stays exact.
   - **Append-aware split:** inserting past the current maximum keeps the
-    left node full, so ascending fills pack nodes to about 95â98%.
+    left node full, so ascending fills pack nodes to about 95–98%.
     `try_from_iter_in` uses a one-comparison append fast path for sorted
     input.
   - **Bulk removal for `drain_range` / `drain_range_by_index`:** dropping
@@ -81,6 +83,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     freed and the two boundary paths are repaired, without allocating.
     `count()` uses the same path. A counted `drain_range` gets its length
     in O(log n).
+- B-tree milestone B-6:
+  - Node search scans short nodes linearly (up to 16 keys) and binary
+    searches longer ones over the key slice; descent reads child edges at
+    a compile-time offset. Against B-5: lookups 1.6-2.6x faster, random
+    inserts 25-30% faster (`u64` and 32 B keys, 1k and 100k elements).
+  - `insert` into a leaf with room skips the reservation step.
+  - `try_replace_key` confirms the position `new_cmp` found with two `Ord`
+    calls against its neighbours instead of a second descent.
+  - `NodeUsage::height`.
+  - Benchmarks against `std::collections::BTreeMap` (`forge-bench`: the
+    `btree` criterion target and the `btree_report` example); results in
+    `docs/design/BTREE.md` §13.7.
+  - Crate and module docs: overview, fallibility model, allocator example.
 
 ## [0.1.0]
 
@@ -95,4 +110,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `reserve` / `with_capacity` / `clear`. Dependency-free — no Arrow dependency;
   the consumer performs the zero-copy handoff with its own arrow-rs version.
 
+[Unreleased]: https://github.com/dmaesj/forge-alloc/compare/forge-containers-v0.2.0...HEAD
+[0.2.0]: https://github.com/dmaesj/forge-alloc/compare/forge-containers-v0.1.0...forge-containers-v0.2.0
 [0.1.0]: https://github.com/dmaesj/forge-alloc/releases/tag/forge-containers-v0.1.0

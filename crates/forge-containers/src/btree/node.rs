@@ -304,6 +304,36 @@ impl<K, V> Slots<K, V> {
         }
     }
 
+    /// [`Self::edge`] for an internal node whose capacity `cap` is known at
+    /// compile time (`I_CAP`), so the offset folds to a constant.
+    ///
+    /// # Safety
+    /// As [`Self::edge`]; `cap == Self::cap(n)`.
+    #[inline]
+    pub(crate) unsafe fn edge_ic(n: NodePtr, i: usize, cap: usize) -> NodePtr {
+        // SAFETY: caller.
+        unsafe {
+            debug_assert_eq!(cap, Self::cap(n));
+            let off = Self::edges_off(cap) + i * size_of::<NodePtr>();
+            *n.as_ptr().cast::<u8>().add(off).cast::<NodePtr>()
+        }
+    }
+
+    /// [`Self::count_ptr`] with the capacity known at compile time.
+    ///
+    /// # Safety
+    /// As [`Self::count_ptr`]; `cap == Self::cap(n)`.
+    #[inline]
+    pub(crate) unsafe fn count_ptr_ic(n: NodePtr, i: usize, cap: usize) -> *mut usize {
+        // SAFETY: caller.
+        unsafe {
+            debug_assert_eq!(cap, Self::cap(n));
+            let off =
+                Self::edges_off(cap) + (cap + 1) * size_of::<NodePtr>() + i * size_of::<usize>();
+            n.as_ptr().cast::<u8>().add(off).cast()
+        }
+    }
+
     /// Count `i`: elements in the subtree under edge `i`.
     ///
     /// # Safety

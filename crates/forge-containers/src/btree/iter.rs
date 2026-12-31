@@ -233,17 +233,27 @@ macro_rules! project {
 
 project!(
     /// Iterator over the keys in order, from [`BTreeMap::keys`](super::BTreeMap::keys).
-    Keys, Iter, &'a K, |k, _v| k, sorted
+    Keys,
+    Iter,
+    &'a K,
+    |k, _v| k,
+    sorted
 );
 project!(
     /// Iterator over the values in key order, from
     /// [`BTreeMap::values`](super::BTreeMap::values).
-    Values, Iter, &'a V, |_k, v| v
+    Values,
+    Iter,
+    &'a V,
+    |_k, v| v
 );
 project!(
     /// Iterator over mutable values in key order, from
     /// [`BTreeMap::values_mut`](super::BTreeMap::values_mut).
-    ValuesMut, IterMut, &'a mut V, |_k, v| v
+    ValuesMut,
+    IterMut,
+    &'a mut V,
+    |_k, v| v
 );
 
 impl<K, V> Clone for Keys<'_, K, V> {

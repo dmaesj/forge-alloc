@@ -1,6 +1,6 @@
 [package]
 name        = "forge-containers"
-version     = "0.1.0"
+version     = "0.2.0"
 description = "Container and interop primitives for the forge-alloc memory family — over-aligned, zero-copy-friendly data structures"
 edition.workspace      = true
 rust-version.workspace = true

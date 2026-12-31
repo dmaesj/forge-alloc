@@ -21,6 +21,9 @@ siphasher = ["forge-alloc/siphasher"]
 forge-alloc = { version = "0.4.1", path = "../forge-alloc" }
 
 [dev-dependencies]
+# The B-tree benches (`btree`, `examples/btree_report.rs`) compare
+# `forge_containers::BTreeMap` with `std::collections::BTreeMap`.
+forge-containers = { path = "../forge-containers" }
 # `codspeed-criterion-compat` is a drop-in for `criterion`: the `package =`
 # rename keeps every `use criterion::...` in the bench files unchanged.
 # When run under `cargo codspeed` it switches to CodSpeed's deterministic
@@ -57,4 +60,8 @@ harness = false
 
 [[bench]]
 name    = "span_heap"
+harness = false
+
+[[bench]]
+name    = "btree"
 harness = false

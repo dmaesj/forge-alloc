@@ -37,5 +37,10 @@ extern crate std;
 mod aligned_col;
 pub mod btree;
 
+// The README examples compile as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
 pub use aligned_col::AlignedColBuffer;
 pub use btree::{BTreeMap, BTreeSet, InsertError};
