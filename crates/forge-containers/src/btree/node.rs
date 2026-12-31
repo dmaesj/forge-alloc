@@ -623,6 +623,22 @@ impl<K, V, C: Counting> Plan<K, V, C> {
         None
     }
 
+    /// The tier a root leaf of capacity `cap` holding `len >= 1` elements
+    /// shrinks to (design §4.3): the smallest tier below `cap` with room for
+    /// twice `len`, else the tier just below if `len` stays under it; `None`
+    /// if no smaller tier leaves room. A bulk removal settles in one step.
+    pub(crate) fn shrink_tier(cap: usize, len: usize) -> Option<usize> {
+        let (t, n) = Self::TIERS;
+        let mut i = 0;
+        while i < n && t[i] < cap {
+            if t[i] >= 2 * len {
+                return Some(t[i]);
+            }
+            i += 1;
+        }
+        Self::prev_tier(cap).filter(|&lower| len < lower)
+    }
+
     /// Layout of a leaf of capacity `cap` (`L_CAP` or a root tier, I10).
     #[inline]
     pub(crate) fn leaf_layout(cap: usize) -> NonZeroLayout {

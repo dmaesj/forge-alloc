@@ -67,7 +67,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     time; growth is one allocation and is transactional, like a split. A
     1-member zset now takes 48 B and a 3-member zset 160 B.
   - **Best-effort shrink:** after a removal leaves a single root leaf
-    under 1/4 full, it moves down one tier. If the allocation is refused,
+    under 1/4 full, it moves down to the smallest tier with room for
+    twice its length, in one step. If the allocation is refused,
     the leaf is kept and the removal still succeeds. A live
     `ReservedInsert` guard or an in-progress re-key never shrinks.
     `heap_bytes` stays exact.

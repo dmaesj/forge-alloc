@@ -993,7 +993,8 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     }
 
     /// Best-effort shrink (design §4.3, Determ Q13): a root leaf holding
-    /// fewer than a quarter of its tier moves down one tier. If the
+    /// fewer than a quarter of its tier moves down to the smallest tier with
+    /// room for twice its length (`Plan::shrink_tier`). If the
     /// allocator refuses, the leaf is kept. Call only when no position into
     /// the tree is held (never inside a [`ReservedInsert`] guard or a
     /// re-key in progress).
@@ -1007,15 +1008,14 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
         if len >= cap / 4 {
             return;
         }
-        let Some(lower) = Plan::<K, V, C>::prev_tier(cap) else {
+        // Straight to the smallest tier with room for twice `len`, so a bulk
+        // removal settles at once (Determ review D-5).
+        let Some(lower) = Plan::<K, V, C>::shrink_tier(cap, len) else {
             return;
         };
-        if len > lower {
-            return;
-        }
         if let Ok(block) = self.alloc.allocate(Plan::<K, V, C>::leaf_layout(lower)) {
             let new: NodePtr = block.cast();
-            // SAFETY: a fresh block of `leaf_layout(lower)`; `len <= lower`.
+            // SAFETY: a fresh block of `leaf_layout(lower)`; `len < lower`.
             unsafe {
                 S::<K, V>::init(new, lower);
                 self.relocate_root_leaf(root, new);
@@ -1175,8 +1175,13 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
 
     /// Remove the elements whose keys lie in `range`, yielding them by value
     /// in order. Dropping the iterator early removes (and drops) the rest of
-    /// the range in bulk: apart from the drops, the work does not grow with
-    /// the range. Never allocates; never panics on reversed bounds (the range is then empty).
+    /// the range in bulk: the tree is cut in O(height² + height · fan-out)
+    /// structural steps, not one removal per element. Locating the range
+    /// still walks it on `Plain` trees (counting its length, and finding its
+    /// end after a partial consumption), so the total is O(k) plus the drops
+    /// there; `Counted` trees use ranks instead (O(log n) plus the drops).
+    /// Never allocates; never panics on reversed bounds (the range is then
+    /// empty).
     ///
     /// The map is valid between calls to `next`, and after `mem::forget` of
     /// the iterator (the forgotten part stays in the map).
@@ -1433,7 +1438,8 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
             None => Reserve::new(),
             Some(at) => match soft.map.reserve_for(at) {
                 Ok(r) => r,
-                // `soft` drops here and puts the old entry back.
+                // `soft` drops here and puts the old entry back. (No shrink:
+                // a refusal needs a split, so the tree is not a root leaf.)
                 Err(AllocError) => return Err(InsertError::new(None)),
             },
         };
@@ -1455,6 +1461,7 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
             // to its leaf. Nothing was mutated since the soft removal.
             soft.kv = Some((k, v));
             drop(soft);
+            // No shrink: the gap exists only above a leaf (height > 0).
             return Ok(Some(None));
         }
         let out = match found {
@@ -1823,7 +1830,8 @@ impl<K, V, A: Allocator + MoveStable, C: Counting> BTreeMap<K, V, A, C> {
                 // SAFETY: the last leaf of a non-empty tree is live and
                 // holds >= 1 element.
                 let len = unsafe { S::<K, V>::len(leaf) };
-                if k > *unsafe { &*S::<K, V>::key(leaf, len - 1) } {
+                // `Ord::cmp`, as every search uses (not `PartialOrd`).
+                if k.cmp(unsafe { &*S::<K, V>::key(leaf, len - 1) }) == Ordering::Greater {
                     // SAFETY: `(leaf, len)` is where a search for a key above
                     // the maximum ends.
                     let (n, _) = unsafe { m.insert_vacant(Some((leaf, len)), k, v) }
@@ -2280,6 +2288,8 @@ impl<'a, K, V, A: Allocator, C: Counting> ReservedInsert<'a, K, V, A, C> {
 impl<K, V, A: Allocator, C: Counting> Drop for ReservedInsert<'_, K, V, A, C> {
     fn drop(&mut self) {
         self.reserve.release::<K, V, C, A>(&self.map.alloc);
+        // The guard held no position; removals inside it did not shrink.
+        self.map.maybe_shrink();
     }
 }
 

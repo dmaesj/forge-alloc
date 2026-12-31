@@ -350,8 +350,9 @@ starts at tier 0 again (Determ Q9: accepted).
 
 **Best-effort automatic shrink** (Determ Q13; no `try_shrink_to_fit`). After a
 removal has fully completed, if the tree is a single root leaf (`h = 0`) and
-`len < cap / 4` and a smaller tier exists, the leaf is moved to the next lower
-tier: allocate the smaller block, copy, free the old block, set `root`. If the
+`len < cap / 4` and a smaller tier exists, the leaf is moved to the smallest
+tier with room for `2 · len` (else the next lower tier, if `len` stays under
+it), in one step: allocate the smaller block, copy, free the old block, set `root`. If the
 allocator refuses, the current leaf is kept and the removal still succeeds.
 `remove`/`take`/`pop_*` stay infallible (`Option`). Because the attempt starts
 only once the tree is consistent and the removed `(K, V)` is held in a local,
@@ -570,7 +571,7 @@ Removal of a KV found by search, `pop_first`/`pop_last`, `retain`,
 6. If the root is an internal node with `len == 0` (one edge), make its only
    child the root (`parent = None`), free the old root, `height -= 1`.
 7. (Best effort, §4.3) if `h == 0` and `len < cap / 4` and a smaller tier
-   exists, try to move the root leaf to the next lower tier.
+   exists, try to move the root leaf to a lower tier (§4.3).
 
 Every step moves KVs/edges between nodes that already exist or frees a node.
 No step calls `allocate`. Small leaves (§4.3) are only ever roots, which have
@@ -1236,8 +1237,10 @@ the tree is held:
 - at the end of a `DrainRange`;
 - after `try_replace_key` has dropped its soft-removal guard.
 
-`ReservedInsert`'s removals use non-shrinking internal variants. The leaf
-moves down one tier when `len < cap / 4` (and `len` fits the lower tier).
+`ReservedInsert`'s removals use non-shrinking internal variants; dropping
+the guard (also after its `insert`) runs the shrink. The leaf moves down
+when `len < cap / 4`, straight to the smallest tier with room for
+`2 · len` (`Plan::shrink_tier`; B-5 review D-5).
 If the allocation is refused, the leaf is kept and the removal still
 succeeds. `heap_bytes` stays exact because it reads each root's recorded
 capacity (`small_tree_churn_accounting` checks it after every operation
@@ -1309,6 +1312,31 @@ is unchanged (tracked removal).
   B-6, with the benches.
 - A bulk path for `retain` is not planned.
 - Prepend-aware split: not in the design.
+
+### 13.6 B-5 review (2026-12-30)
+
+Own adversarial pass plus Determ's findings (D-1..D-7).
+- The bulk cut, the repair, the cached last leaf of `try_from_iter_in`, the
+  growth relocation and the shrink were traced; no unsoundness found. Only
+  a split frees the right-spine status of a node, and a split needs a full
+  node, so the right-spine relaxation of I6 never leaves an underfull node
+  off the spine.
+- D-4: the append fast path compares with `Ord::cmp` (was `PartialOrd`).
+- D-5: the shrink goes straight to `Plan::shrink_tier` (smallest tier with
+  room for `2 · len`) and also runs when a `ReservedInsert` guard drops.
+  Not added after `try_replace_key`'s early returns: both happen only on
+  trees of height >= 1, where the shrink does nothing.
+- D-6: a `DrainRange` that removed nothing does not try to shrink.
+- D-7: the `drain_range` doc states the Plain O(k) locating cost.
+- `set::DrainRange::count` forwards to the map's bulk `count`.
+- Tests (`b5r` in the name): random-shape bulk drains with exact byte
+  accounting (a byte counter in the test allocator), small-tree churn
+  through every operation with exact bytes, the shrink hysteresis for many
+  layouts, the drop-panic matrix (key or value bomb, take 0/1, tier root,
+  middle, tail; Plain and Counted), tier faults for both counting modes
+  (insert, `VacantEntry`, `or_insert_with`, `try_reserve_insert`, re-key on a
+  full tier root, `try_from_iter_in` at every budget), removals next to every
+  right-spine node right after a multi-level append split.
 
 ## 14. Reconciliation with `BTREE_API_SUBSET_DETERM.md`
 

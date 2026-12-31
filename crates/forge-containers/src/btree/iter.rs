@@ -423,6 +423,9 @@ pub struct DrainRange<'a, K, V, A: Allocator = Global, C: Counting = Plain> {
     /// (until the first `next`).
     back: Option<Edge>,
     remaining: usize,
+    /// `true` once `next` has removed an element (its removals skip the
+    /// shrink, so the drop runs it).
+    removed: bool,
 }
 
 impl<'a, K, V, A: Allocator, C: Counting> DrainRange<'a, K, V, A, C> {
@@ -436,6 +439,7 @@ impl<'a, K, V, A: Allocator, C: Counting> DrainRange<'a, K, V, A, C> {
             front: range.map(|r| r.front),
             back: range.map(|r| r.back),
             remaining,
+            removed: false,
         }
     }
 
@@ -536,6 +540,7 @@ impl<K, V, A: Allocator, C: Counting> Iterator for DrainRange<'_, K, V, A, C> {
             self.front = next;
             self.back = None;
             self.remaining -= 1;
+            self.removed = true;
             Some(pair)
         }
     }
@@ -556,8 +561,11 @@ impl<K, V, A: Allocator, C: Counting> FusedIterator for DrainRange<'_, K, V, A, 
 impl<K, V, A: Allocator, C: Counting> Drop for DrainRange<'_, K, V, A, C> {
     fn drop(&mut self) {
         let Some(front) = self.front.filter(|_| self.remaining > 0) else {
-            // Everything was yielded (by tracked removals).
-            self.map.maybe_shrink();
+            // Everything was yielded (by tracked removals), or the range was
+            // empty: shrink only if something was removed.
+            if self.removed {
+                self.map.maybe_shrink();
+            }
             return;
         };
         // SAFETY: `front` is followed by the `remaining` elements of the

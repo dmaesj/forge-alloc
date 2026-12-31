@@ -410,6 +410,13 @@ macro_rules! set_iter {
 
         impl<$($b)*> FusedIterator for $name<$($p),*> {}
     };
+    // Removing iterators: `count` lets the drop remove the rest in bulk
+    // (instead of one tracked removal per element).
+    (@drain $item:ty) => {
+        fn count(self) -> usize {
+            self.inner.count()
+        }
+    };
     // Sorted, double-ended borrowing iterators: `last`/`min`/`max` take one
     // step from an end (O(height)) instead of walking everything (as std).
     (@sorted $item:ty) => {
@@ -436,7 +443,7 @@ macro_rules! set_iter {
 set_iter!(Iter<'a, K> where ['a, K], &'a K, |k| k, sorted);
 set_iter!(Range<'a, K> where ['a, K], &'a K, |kv| kv.0, sorted);
 set_iter!(IntoIter<K, A, C> where [K, A: Allocator, C: Counting], K, |kv| kv.0);
-set_iter!(DrainRange<'a, K, A, C> where ['a, K, A: Allocator, C: Counting], K, |kv| kv.0);
+set_iter!(DrainRange<'a, K, A, C> where ['a, K, A: Allocator, C: Counting], K, |kv| kv.0, drain);
 
 impl<K> DoubleEndedIterator for Iter<'_, K> {
     fn next_back(&mut self) -> Option<Self::Item> {
