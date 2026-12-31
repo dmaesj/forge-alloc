@@ -5874,10 +5874,14 @@ fn miri_insert_into_leaf_with_room_never_allocates() {
             let leaf = target_leaf(&m, k).unwrap();
             let room = !full(leaf);
             let allocs = st.allocs.get();
-            st.budget.set(Some(0));
+            // `allocs` counts granted blocks only, so a refusing budget would
+            // make an "allocated nothing" check vacuous. With room the
+            // allocator grants everything and must see no request at all;
+            // a full leaf gets a zero budget and must be refused.
+            st.budget.set(if room { None } else { Some(0) });
             let r = m.insert(DKey::mk(k), DVal::of(u64::from(k)));
             st.budget.set(None);
-            assert_eq!(st.allocs.get(), allocs);
+            assert_eq!(st.allocs.get(), allocs, "{k}: insert allocated");
             match r {
                 Ok(None) => {
                     assert!(room, "{k}: a full leaf took an insert without a node");

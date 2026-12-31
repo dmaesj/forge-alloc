@@ -1359,7 +1359,7 @@ by up to about ±10% (allocator placement on `Global` in particular); the
 tables are one complete run, unedited.
 
 **Tuning.** B-5 searched every node with a branchy binary search. The first
-runs put get at 1.4-1.9x std for 32 B keys. Three changes:
+runs put get at 1.4-1.9x std for 32 B keys. Four changes:
 - `search_node`: a linear scan when `len <= 16` (`LINEAR_SEARCH_MAX`),
   else `slice::binary_search_by`. The scan mispredicts once per node,
   where the binary search over 32 B keys mispredicted at every step.

@@ -25,7 +25,8 @@ mod bulk;
 /// Fallible where it can allocate, infallible where it removes; see the
 /// [module docs](super) for how it differs from `std`.
 ///
-/// `C` selects the counting mode; only [`Plain`] exists today.
+/// `C` selects the counting mode: [`Plain`] (the default) or
+/// [`Counted`](super::Counted), which adds O(log n) order statistics.
 pub struct BTreeMap<K, V, A: Allocator = Global, C: Counting = Plain> {
     /// `None` iff `len == 0` (I1).
     root: Option<NodePtr>,
