@@ -324,7 +324,7 @@ jobs:
 
   # ----------------------------------------------------------------
   # MSRV: verify the declared `rust-version = "1.84"` promise for the
-  # two PUBLISHED library crates. Lib-only on purpose — rust-version is
+  # three PUBLISHED library crates. Lib-only on purpose — rust-version is
   # the contract for *depending on* the crate, not for building our own
   # dev-dependency-backed test/bench targets (proptest/criterion track a
   # newer toolchain of their own). The `incompatible_msrv` clippy lint
@@ -342,9 +342,9 @@ jobs:
           key: msrv
 
       - name: cargo check published crates (default features)
-        run: cargo check -p forge-alloc -p forge-alloc-core --lib
+        run: cargo check -p forge-alloc -p forge-alloc-core -p forge-containers --lib
       - name: cargo check published crates (all features)
-        run: cargo check -p forge-alloc -p forge-alloc-core --lib --all-features
+        run: cargo check -p forge-alloc -p forge-alloc-core -p forge-containers --lib --all-features
 
   # ----------------------------------------------------------------
   # Supply-chain gate: cargo-deny vets the dependency tree for known
