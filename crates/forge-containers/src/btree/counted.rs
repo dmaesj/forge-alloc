@@ -4,7 +4,6 @@
 //! of the internal nodes on the way: O(height · fan-out), no allocation.
 
 use core::borrow::Borrow;
-use core::cmp::Ordering;
 use core::ops::{Bound, RangeBounds};
 
 use forge_alloc_core::Allocator;
@@ -59,10 +58,12 @@ unsafe fn kv_at<K, V>(mut node: NodePtr, mut h: usize, mut i: usize) -> Kv {
                 }
                 i -= c + 1;
                 e += 1;
+                debug_assert!(e <= S::<K, V>::len(node), "I9: counts below the index");
             }
             node = S::<K, V>::edge(node, e);
             h -= 1;
         }
+        debug_assert!(i < S::<K, V>::len(node), "I9: counts below the index");
         Kv {
             node,
             height: 0,
@@ -87,23 +88,26 @@ unsafe fn edge_at<K, V>(mut node: NodePtr, mut h: usize, mut pos: usize) -> Edge
                 }
                 pos -= c + 1;
                 e += 1;
+                debug_assert!(e <= S::<K, V>::len(node), "I9: counts below the index");
             }
             node = S::<K, V>::edge(node, e);
             h -= 1;
         }
+        debug_assert!(pos <= S::<K, V>::len(node), "I9: counts below the index");
         Edge { node, idx: pos }
     }
 }
 
 impl<K, V, A: Allocator> BTreeMap<K, V, A, Counted> {
-    /// Number of elements `< key`, or `<= key` if `le`.
-    fn rank_impl<Q>(&self, key: &Q, le: bool) -> usize
+    /// Whether `key` is present, and the number of elements `< key` (or
+    /// `<= key` if `le`). One descent.
+    fn rank_impl<Q>(&self, key: &Q, le: bool) -> (bool, usize)
     where
         K: Borrow<Q>,
         Q: ?Sized + Ord,
     {
         let (Some(mut node), mut h) = self.raw_parts() else {
-            return 0;
+            return (false, 0);
         };
         let mut rank = 0;
         let mut cmp = |k: &K| key.cmp(k.borrow());
@@ -116,10 +120,10 @@ impl<K, V, A: Allocator> BTreeMap<K, V, A, Counted> {
                     (0..upto).map(|e| S::<K, V>::count(n, e)).sum::<usize>()
                 };
                 if h == 0 {
-                    return rank + i + usize::from(found && le);
+                    return (found, rank + i + usize::from(found && le));
                 }
                 if found {
-                    return rank + below(node, i + 1) + i + usize::from(le);
+                    return (true, rank + below(node, i + 1) + i + usize::from(le));
                 }
                 rank += below(node, i) + i;
                 node = S::<K, V>::edge(node, i);
@@ -131,24 +135,25 @@ impl<K, V, A: Allocator> BTreeMap<K, V, A, Counted> {
     /// The number of elements less than `key`: the index `key` has, or
     /// would have once inserted (a lower bound). Defined whether or not
     /// `key` is present. O(log n).
+    ///
+    /// For the number of elements `<= key`, use
+    /// [`count_range(..=key)`](Self::count_range).
     pub fn rank<Q>(&self, key: &Q) -> usize
     where
         K: Borrow<Q>,
         Q: ?Sized + Ord,
     {
-        self.rank_impl(key, false)
+        self.rank_impl(key, false).1
     }
 
-    /// The index of `key` in key order, if present. O(log n).
+    /// The index of `key` in key order, if present. O(log n), one descent.
     pub fn index_of<Q>(&self, key: &Q) -> Option<usize>
     where
         K: Borrow<Q>,
         Q: ?Sized + Ord,
     {
-        let r = self.rank_impl(key, false);
-        // One extra comparison: is the element at `r` equal to `key`?
-        let (k, _) = self.nth(r)?;
-        (key.cmp(k.borrow()) == Ordering::Equal).then_some(r)
+        let (found, r) = self.rank_impl(key, false);
+        found.then_some(r)
     }
 
     /// The `i`-th smallest key and its value. O(log n).
@@ -201,6 +206,11 @@ impl<K, V, A: Allocator> BTreeMap<K, V, A, Counted> {
     /// is clamped to `[0, len]`; reversed or empty ranges give an empty
     /// iterator (never a panic). Double-ended, exact-size. O(log n) to
     /// create.
+    ///
+    /// The iterator has no O(log n) `nth`: `.skip(offset)` or `.nth(offset)`
+    /// on it walks `offset` elements. To start at an offset, put it in the
+    /// range instead: `range_by_index(offset..)` (pagination:
+    /// `range_by_index(offset..offset + limit)`).
     pub fn range_by_index<R: RangeBounds<usize>>(&self, r: R) -> Iter<'_, K, V> {
         let (range, n) = self.index_range(&r);
         Iter::new(range, n)
@@ -227,13 +237,13 @@ impl<K, V, A: Allocator> BTreeMap<K, V, A, Counted> {
         R: RangeBounds<Q>,
     {
         let lower = match r.start_bound() {
-            Bound::Included(x) => self.rank_impl(x, false),
-            Bound::Excluded(x) => self.rank_impl(x, true),
+            Bound::Included(x) => self.rank_impl(x, false).1,
+            Bound::Excluded(x) => self.rank_impl(x, true).1,
             Bound::Unbounded => 0,
         };
         let upper = match r.end_bound() {
-            Bound::Included(x) => self.rank_impl(x, true),
-            Bound::Excluded(x) => self.rank_impl(x, false),
+            Bound::Included(x) => self.rank_impl(x, true).1,
+            Bound::Excluded(x) => self.rank_impl(x, false).1,
             Bound::Unbounded => self.len(),
         };
         upper.saturating_sub(lower)

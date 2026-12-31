@@ -853,7 +853,7 @@ re-review until only low findings).
 | B-3 | `iter`, `iter_mut`, `keys`, `values`, `values_mut`, `IntoIterator` x3 (dying), `range` (§6.5), `retain`, `drain_range` (drop removes the rest), `try_clone`, `try_from_iter_in` (last pair wins), `try_extend`, `try_reserve_insert` / `ReservedInsert`, `heap_bytes(class_fn)` + `node_usage`; variance/dropck/Send compile tests. |
 | B-4 | `Counted`: count maintenance, `rank` (lower bound), `index_of`, `nth`, `nth_mut`, `range_by_index`, `count_range`, `drain_range_by_index`; model tests vs indices. |
 | B-5 | Small-leaf tiers (growth on insert, best-effort shrink on removal, §4.3), append split, bulk `drain_range` by tree split (§13.3), class-landing test (§4.5), search tuning by benchmark. |
-| B-6 | Benchmarks + gates incl. the 1/3/10-member churn report, re-score bench (ZINCRBY on 1k members: `try_replace_key` vs remove + insert, §13.3), 1024 B target evaluation for large zsets, fuzz target, rustdoc/README/CHANGELOG, forge-containers 0.2.0 (full CI sequence locally before push, including `cargo doc -D warnings`). |
+| B-6 | Benchmarks + gates incl. the 1/3/10-member churn report, Counted ≤ 1.08x Plain reported with ZKey Counted tree height and node count at 1k/100k/1M (§13.4), re-score bench (ZINCRBY on 1k members: `try_replace_key` vs remove + insert, §13.3), 1024 B target evaluation for large zsets, fuzz target, rustdoc/README/CHANGELOG, forge-containers 0.2.0 (full CI sequence locally before push, including `cargo doc -D warnings`). |
 
 ### 13.1 B-2 implementation notes (2026-12-30)
 
@@ -1173,12 +1173,23 @@ The set has `rank`, `index_of`, `nth`, `range_by_index`, `count_range` and
   - `miri_counted_panic_in_ord_leaves_tree_unchanged`.
 - Mutation check: disabling the removal decrement, or the soft-removal
   undo increment, makes the I9 checks fail.
+- Review mutation sweep (22 mutants): rotate counts both ways, split
+  `fix_count` (left child, new edge, root), merge `+ 1`, counts moved with
+  edges, predecessor-swap `add_path`, soft-removal decrement and undo,
+  clone, `rank` and `edge_at` off-by-ones are all caught. An off-by-one in
+  the index-range clamp (`Excluded` start) survived until
+  `range_by_index_alternating_ends` checked it against an independent
+  clamp. The lying-comparator and edge-case `try_replace_key` tests, ZST
+  and over-aligned trees now also run on `Counted`.
 
 **Bench gate prep (B-6).** Counted must stay within 1.08× Plain on the
 insert, remove and re-score benches. It will be measured in B-6 against
 `BTreeMap<_, _, _, Plain>` on the same keys. The expected cost is one
 `add_path` walk per insert or remove (O(height) writes), and fewer edges
-per internal node.
+per internal node. Next to the 1.08× result, B-6 reports the tree height
+and node count (leaves, internal nodes) of a ZKey `Counted` tree and its
+`Plain` twin at 1k, 100k and 1M members, so a gate miss can be traced to
+a taller tree or to the count walk.
 
 **Deferred.**
 - To B-5: a bulk `drain_range_by_index` (split at both indices,

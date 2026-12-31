@@ -574,12 +574,12 @@ impl Ord for Z64 {
     }
 }
 
-fn zst_deep<K: Ord + Debug>(mk: impl Fn() -> K) {
+fn zst_deep<K: Ord + Debug, C: Counting>(mk: impl Fn() -> K) {
     assert_eq!(core::mem::size_of::<K>(), 0);
     ZDROPS.with(|d| d.set(0));
     let n = if cfg!(miri) { 150 } else { 3000 };
     let (st, a) = test_alloc();
-    let mut m = BTreeMap::<K, (), _>::new_in(a);
+    let mut m = BTreeMap::<K, (), _, C>::new_in(a);
     for i in 0..n {
         assert_eq!(m.insert(mk(), ()).ok(), Some(None));
         if i % 16 == 0 {
@@ -612,17 +612,25 @@ fn zst_deep<K: Ord + Debug>(mk: impl Fn() -> K) {
 
 #[test]
 fn miri_zst_deep_tree() {
-    zst_deep(|| ZLess::<false>);
-    zst_deep(|| Z64(ZLess));
+    zst_deep::<_, Plain>(|| ZLess::<false>);
+    zst_deep::<_, Plain>(|| Z64(ZLess));
+}
+
+#[test]
+fn miri_counted_zst_deep_tree() {
+    // The counts array of a ZST internal node (`I_CAP = ZST_CAP`, no key or
+    // value bytes): `check` verifies every count (I9).
+    zst_deep::<_, Counted>(|| ZLess::<false>);
+    zst_deep::<_, Counted>(|| Z64(ZLess));
 }
 
 #[repr(align(64))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct A64(u32);
 
-fn over_aligned<K: MakeKey, V: Debug + PartialEq>(mkv: impl Fn(u32) -> V, keys: u32) {
+fn over_aligned<K: MakeKey, V: Debug + PartialEq, C: Counting>(mkv: impl Fn(u32) -> V, keys: u32) {
     let (st, a) = test_alloc();
-    let mut m = BTreeMap::<K, V, _>::new_in(a);
+    let mut m = BTreeMap::<K, V, _, C>::new_in(a);
     let mut model = StdMap::new();
     let n = if cfg!(miri) { keys.min(60) } else { keys };
     for i in 0..n {
@@ -662,9 +670,18 @@ impl MakeKey for A64 {
 
 #[test]
 fn miri_over_aligned_keys_and_values() {
-    over_aligned::<A64, u8>(|k| k as u8, 200);
-    over_aligned::<u8, A64>(A64, 200);
-    over_aligned::<u32, A64>(A64, 400);
+    over_aligned::<A64, u8, Plain>(|k| k as u8, 200);
+    over_aligned::<u8, A64, Plain>(A64, 200);
+    over_aligned::<u32, A64, Plain>(A64, 400);
+}
+
+#[test]
+fn miri_counted_over_aligned_keys_and_values() {
+    // Counts after the edges of an over-aligned internal node; `check`
+    // verifies every count (I9), Miri every access.
+    over_aligned::<A64, u8, Counted>(|k| k as u8, 200);
+    over_aligned::<u8, A64, Counted>(A64, 200);
+    over_aligned::<u32, A64, Counted>(A64, 400);
 }
 
 // ------------------------------------------------------------ model test
@@ -1459,8 +1476,16 @@ fn layouts_match_allocations() {
 /// A `Big`-keyed map with keys `0, 2, 4, ..` (`n` of them) on a test
 /// allocator, plus the std model.
 fn even_map(n: u32) -> (Rc<State>, BTreeMap<Big, u64, TestAlloc>, StdMap<Big, u64>) {
+    even_map_in::<Plain>(n)
+}
+
+/// A `Big`-keyed map on the test allocator, in either counting mode.
+type BigMap<C> = BTreeMap<Big, u64, TestAlloc, C>;
+
+/// [`even_map`] for either counting mode.
+fn even_map_in<C: Counting>(n: u32) -> (Rc<State>, BigMap<C>, StdMap<Big, u64>) {
     let (st, a) = test_alloc();
-    let mut m = BTreeMap::<_, _, _>::new_in(a);
+    let mut m = BTreeMap::<_, _, _, C>::new_in(a);
     let mut model = StdMap::new();
     for i in 0..n {
         m.insert(Big::mk(2 * i), u64::from(i)).unwrap();
@@ -2570,8 +2595,8 @@ fn miri_sorted_iter_min_max_last() {
 /// Re-score `(score, id)` keys: move `from` to `to`, via `try_replace_key`.
 /// The comparator describes the new key without building it.
 #[allow(clippy::result_large_err)] // test helper; `Big` is 128 B on purpose
-fn rescore<A: Allocator>(
-    m: &mut BTreeMap<Big, u64, A>,
+fn rescore<A: Allocator, C: Counting>(
+    m: &mut BTreeMap<Big, u64, A, C>,
     from: u32,
     to: u32,
     called: &Cell<bool>,
@@ -2731,18 +2756,42 @@ fn miri_fault_try_replace_key_every_allocation() {
 
 #[test]
 fn miri_try_replace_key_edge_cases() {
+    try_replace_key_edge_cases::<Plain>();
+}
+
+#[test]
+fn miri_counted_try_replace_key_edge_cases() {
+    try_replace_key_edge_cases::<Counted>();
+}
+
+/// Invariants, model contents and (on `Counted`) the order statistics.
+fn verify_big<C: Counting>(m: &BTreeMap<Big, u64, TestAlloc, C>, model: &StdMap<Big, u64>)
+where
+    BTreeMap<Big, u64, TestAlloc, C>: Stats<Big, u64>,
+{
+    check(m);
+    assert_same(m, model);
+    m.check_stats(model);
+}
+
+/// Collision, same key, internal keys, lying comparators (with and without
+/// memory), panics, the last element and sets; `verify_big` (counts
+/// included) after every step.
+fn try_replace_key_edge_cases<C: Counting>()
+where
+    BTreeMap<Big, u64, TestAlloc, C>: Stats<Big, u64>,
+{
     let n = if cfg!(miri) { 40 } else { 300 };
-    let (st, mut m, mut model) = even_map(n);
+    let (st, mut m, mut model) = even_map_in::<C>(n);
     let called = Cell::new(false);
     // Onto an existing key: that entry keeps its key, takes the moved value.
     assert_eq!(rescore(&mut m, 2, 4, &called), Ok(Some(Some(2))));
     model.remove(&Big::mk(2));
     model.insert(Big::mk(4), 1);
-    check(&m);
-    assert_same(&m, &model);
+    verify_big(&m, &model);
     // Same key: a no-op move.
     assert_eq!(rescore(&mut m, 6, 6, &called), Ok(Some(None)));
-    assert_same(&m, &model);
+    verify_big(&m, &model);
     // Internal-node keys (predecessor path), every key once.
     for k in (8..2 * n).step_by(2) {
         if model.contains_key(&Big::mk(k)) {
@@ -2751,8 +2800,7 @@ fn miri_try_replace_key_edge_cases() {
             model.insert(Big::mk(k + 1), v);
         }
     }
-    check(&m);
-    assert_same(&m, &model);
+    verify_big(&m, &model);
     // A comparator that disagrees with `Ord` still lands the key correctly
     // (`replace_key_impl` with `check = false` skips the debug assertion).
     let r = m.replace_key_impl(
@@ -2764,8 +2812,7 @@ fn miri_try_replace_key_edge_cases() {
     assert_eq!(r, Ok(Some(None)));
     let v = model.remove(&Big::mk(9)).unwrap();
     model.insert(Big::mk(10_000), v);
-    check(&m);
-    assert_same(&m, &model);
+    verify_big(&m, &model);
     // ...and with no allocation possible: an error only if its real position
     // needs a node; then the new pair comes back.
     st.budget.set(Some(0));
@@ -2784,8 +2831,7 @@ fn miri_try_replace_key_edge_cases() {
             }
             Err(e) => assert_eq!(e.into_inner(), Some((Big::mk(20_000 + k), v))),
         }
-        check(&m);
-        assert_same(&m, &model);
+        verify_big(&m, &model);
     }
     st.budget.set(None);
     // Panic in the comparator: map unchanged.
@@ -2795,31 +2841,33 @@ fn miri_try_replace_key_edge_cases() {
     }));
     assert!(r.is_err());
     assert_eq!(fingerprint(&m), before);
+    verify_big(&m, &model);
     // Panic in `f`: the old entry is gone, the map valid, nothing leaked.
     let r = catch_unwind(AssertUnwindSafe(|| {
         let _ = m.try_replace_key(&Big::mk(19), |k| Big::mk(20).cmp(k), |_, _| panic!("f"));
     }));
     assert!(r.is_err());
     model.remove(&Big::mk(19));
-    check(&m);
-    assert_same(&m, &model);
+    verify_big(&m, &model);
     let u = m.node_usage();
     assert_eq!(st.live.get(), u.leaves + u.internals);
     // The last element: the root leaf empties and refills.
     let (st, a) = test_alloc();
-    let mut one = BTreeMap::<_, _, _>::new_in(a);
+    let mut one = BTreeMap::<_, _, _, C>::new_in(a);
     one.insert(Big::mk(1), 1).unwrap();
     assert_eq!(rescore(&mut one, 1, 2, &called), Ok(Some(None)));
     assert!(one.keys().map(|k| k.0).eq([2]));
+    verify_big(&one, &StdMap::from([(Big::mk(2), 1)]));
     let r = catch_unwind(AssertUnwindSafe(|| {
         let _ = one.try_replace_key(&Big::mk(2), |k| Big::mk(3).cmp(k), |_, _| panic!("f"));
     }));
     assert!(r.is_err());
     assert!(one.is_empty());
+    verify_big(&one, &StdMap::new());
     assert_eq!(st.live.get(), 0, "emptied root freed");
     // Sets.
     let (_st, a) = test_alloc();
-    let mut s = BTreeSet::<_, _>::new_in(a);
+    let mut s = BTreeSet::<_, _, C>::new_in(a);
     for i in 0..n {
         s.insert(i * 2).unwrap();
     }
@@ -3139,7 +3187,7 @@ unsafe fn gap_leaf(node: NodePtr, height: usize, idx: usize) -> NodePtr {
 
 /// The leaf that loses an element when `key` (present) is removed: its own
 /// leaf, or its predecessor's when it is internal. Also returns its height.
-fn hole_leaf(m: &DMap, key: u32) -> (NodePtr, usize) {
+fn hole_leaf<C: Counting>(m: &DMap<C>, key: u32) -> (NodePtr, usize) {
     use super::map::Search;
     let Some(Search::Found(node, h, idx)) = m.search(&DKey::mk(key)) else {
         unreachable!("{key} absent")
@@ -3158,7 +3206,7 @@ fn hole_leaf(m: &DMap, key: u32) -> (NodePtr, usize) {
 }
 
 /// The leaf an absent `key` would be inserted into.
-fn target_leaf(m: &DMap, key: u32) -> Option<NodePtr> {
+fn target_leaf<C: Counting>(m: &DMap<C>, key: u32) -> Option<NodePtr> {
     use super::map::Search;
     match m.search(&DKey::mk(key)) {
         Some(Search::GoDown(l, _)) => Some(l),
@@ -3477,8 +3525,8 @@ fn neighbours(model: &DModel, from: u32) -> (u32, u32) {
 /// interval), by appending keys after its last one (no split). If
 /// `one_leaf`, its parent has room, so an insertion into it needs exactly
 /// one node. Returns a vacant key that lands at the end of that full leaf.
-fn make_full_leaf(
-    m: &mut DMap,
+fn make_full_leaf<C: Counting>(
+    m: &mut DMap<C>,
     model: &mut DModel,
     skip: &[NodePtr],
     one_leaf: bool,
@@ -3522,11 +3570,23 @@ fn make_full_leaf(
 
 #[test]
 fn miri_try_replace_key_lying_comparator_refused() {
+    lying_comparator_refused::<Plain>();
+}
+
+#[test]
+fn miri_counted_try_replace_key_lying_comparator_refused() {
+    lying_comparator_refused::<Counted>();
+}
+
+fn lying_comparator_refused<C: Counting>()
+where
+    DMap<C>: Stats<DKey, DVal>,
+{
     // `new_cmp` points at the hole (never needs a node), the real key needs
     // a split and the allocation is refused: the pair comes back, the old
     // entry is gone, the tree is valid and nothing leaks.
     let n = if cfg!(miri) { 16 } else { 200 };
-    let (st, mut m, mut model) = spaced_map(n, 0, 0);
+    let (st, mut m, mut model) = spaced_map_in::<C>(n, 0, 0);
     let mut refused = 0;
     for i in 0..n {
         let from = 100 + 8 * i;
@@ -3554,6 +3614,18 @@ fn miri_try_replace_key_lying_comparator_refused() {
 
 #[test]
 fn miri_try_replace_key_lying_comparator_shapes() {
+    lying_comparator_shapes::<Plain>();
+}
+
+#[test]
+fn miri_counted_try_replace_key_lying_comparator_shapes() {
+    lying_comparator_shapes::<Counted>();
+}
+
+fn lying_comparator_shapes<C: Counting>()
+where
+    DMap<C>: Stats<DKey, DVal>,
+{
     // `new_cmp` and `Ord` disagree on the kind of position:
     // 0: a full leaf, then the gap (same key, internal): refused at budget 0
     //    with the map unchanged; otherwise the reservation is freed and the
@@ -3568,7 +3640,7 @@ fn miri_try_replace_key_lying_comparator_shapes() {
     let mut seen = [0usize; 5];
     let orders: &[u8] = if cfg!(miri) { &[2] } else { &[0, 1, 2] };
     for &order in orders {
-        let (st, mut m, mut model) = spaced_map(n, order, 9);
+        let (st, mut m, mut model) = spaced_map_in::<C>(n, order, 9);
         let keys: Vec<u32> = model.keys().map(|k| k.k).collect();
         for (i, &from) in keys.iter().enumerate() {
             if cfg!(miri) && seen.iter().all(|&s| s > 0) {
@@ -3603,6 +3675,7 @@ fn miri_try_replace_key_lying_comparator_shapes() {
                     st.budget.set(None);
                     assert_eq!(r, Err(InsertError::new(None)));
                     assert_eq!(fingerprint(&m), before);
+                    check(&m);
                     let r = m.replace_key_impl(
                         &DKey::mk(from),
                         |k| far.cmp(&k.k),
@@ -3632,6 +3705,7 @@ fn miri_try_replace_key_lying_comparator_shapes() {
                     let v = model.remove(&DKey::mk(from)).unwrap();
                     if refuse {
                         assert_eq!(r, Err(InsertError::new(Some((DKey::mk(to), v)))));
+                        check(&m);
                     } else {
                         assert_eq!(r, Ok(Some(None)));
                         model.insert(DKey::mk(to), v);
@@ -4249,4 +4323,87 @@ fn miri_counted_rekey_every_budget() {
     drop((m, model));
     assert_eq!(st.live.get(), 0);
     assert_eq!(live_objs(), 0);
+}
+
+mod counted_prop {
+    use super::*;
+    use proptest::prelude::*;
+    use std::collections::VecDeque;
+
+    fn idx_bound() -> impl Strategy<Value = Bound<usize>> {
+        prop_oneof![
+            Just(Bound::Unbounded),
+            (0usize..720).prop_map(Bound::Included),
+            (0usize..720).prop_map(Bound::Excluded),
+            Just(Bound::Included(usize::MAX)),
+            Just(Bound::Excluded(usize::MAX)),
+        ]
+    }
+
+    /// `[a, b)` of `(lo, hi)` clamped to `len`, computed without overflow
+    /// (independently of `index_bounds`).
+    fn expect(lo: Bound<usize>, hi: Bound<usize>, len: usize) -> (usize, usize) {
+        let a = match lo {
+            Bound::Included(a) => a as u128,
+            Bound::Excluded(a) => a as u128 + 1,
+            Bound::Unbounded => 0,
+        };
+        let b = match hi {
+            Bound::Included(b) => b as u128 + 1,
+            Bound::Excluded(b) => b as u128,
+            Bound::Unbounded => len as u128,
+        };
+        let b = b.min(len as u128) as usize;
+        (a.min(b as u128) as usize, b)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: if cfg!(miri) { 4 } else { 256 },
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// `range_by_index` over wide index ranges of a deep tree (128 B
+        /// keys: many internal levels), consumed by an arbitrary mix of
+        /// `next` and `next_back`: the same elements as the std model, in
+        /// order from both ends, with an exact `len` at every step.
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn range_by_index_alternating_ends(
+            n in 0u32..700,
+            seed in any::<u64>(),
+            lo in idx_bound(),
+            hi in idx_bound(),
+            sides in prop::collection::vec(any::<bool>(), 0..800),
+        ) {
+            let mut ks: Vec<u32> = (0..n).map(|i| 2 * i).collect();
+            let mut x = seed | 1;
+            for i in (1..ks.len()).rev() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                ks.swap(i, (x % (i as u64 + 1)) as usize);
+            }
+            let (_st, a) = test_alloc();
+            let mut m = BTreeMap::<Big, u64, _, Counted>::new_in(a);
+            for &k in &ks {
+                m.insert(Big::mk(k), u64::from(k)).unwrap();
+            }
+            let (a, b) = expect(lo, hi, n as usize);
+            let mut want: VecDeque<u32> = (a..b).map(|i| 2 * i as u32).collect();
+            let mut it = m.range_by_index((lo, hi));
+            prop_assert_eq!(it.len(), want.len());
+            for back in sides {
+                let (got, exp) = if back {
+                    (it.next_back(), want.pop_back())
+                } else {
+                    (it.next(), want.pop_front())
+                };
+                prop_assert_eq!(got.map(|(k, v)| (k.0, *v)), exp.map(|k| (k, u64::from(k))));
+                prop_assert_eq!(it.len(), want.len());
+            }
+            prop_assert!(it.map(|(k, _)| k.0).eq(want.iter().copied()));
+        }
+    }
 }

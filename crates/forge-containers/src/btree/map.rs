@@ -1762,6 +1762,10 @@ unsafe fn add_path<K, V>(mut n: NodePtr, inc: bool) {
         while let Some(p) = S::<K, V>::parent(n) {
             let i = S::<K, V>::parent_idx(n);
             let c = S::<K, V>::count(p, i);
+            // Exact counts (I9) never wrap: a subtree losing an element
+            // held one. Catch a broken invariant here, not as a silent wrap
+            // that later sends `nth` out of bounds.
+            debug_assert!(inc || c > 0, "I9: count underflow at edge {i}");
             S::<K, V>::set_count(p, i, if inc { c + 1 } else { c - 1 });
             n = p;
         }
