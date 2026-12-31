@@ -478,6 +478,153 @@ fn zst_keys_and_values() {
     assert!(s.is_empty());
 }
 
+/// A zero-sized key that compares `Less` than everything, so every insert
+/// lands at the front and a ZST-only tree (`SLOT == 0`, header-only leaf
+/// blocks) grows to several levels. Counts its drops. With `ALIGN64` the
+/// ZST is over-aligned (keys start at offset 64, not 16).
+#[derive(Debug)]
+struct ZLess<const ALIGN64: bool>;
+
+std::thread_local! {
+    static ZDROPS: Cell<usize> = const { Cell::new(0) };
+}
+
+impl<const A: bool> PartialEq for ZLess<A> {
+    fn eq(&self, _: &Self) -> bool {
+        false
+    }
+}
+impl<const A: bool> Eq for ZLess<A> {}
+impl<const A: bool> PartialOrd for ZLess<A> {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl<const A: bool> Ord for ZLess<A> {
+    fn cmp(&self, _: &Self) -> Ordering {
+        Ordering::Less
+    }
+}
+impl<const A: bool> Drop for ZLess<A> {
+    fn drop(&mut self) {
+        ZDROPS.with(|d| d.set(d.get() + 1));
+    }
+}
+
+#[repr(C, align(64))]
+#[derive(Debug)]
+struct Z64(ZLess<true>);
+
+impl PartialEq for Z64 {
+    fn eq(&self, _: &Self) -> bool {
+        false
+    }
+}
+impl Eq for Z64 {}
+impl PartialOrd for Z64 {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Z64 {
+    fn cmp(&self, _: &Self) -> Ordering {
+        Ordering::Less
+    }
+}
+
+fn zst_deep<K: Ord + Debug>(mk: impl Fn() -> K) {
+    assert_eq!(core::mem::size_of::<K>(), 0);
+    ZDROPS.with(|d| d.set(0));
+    let n = if cfg!(miri) { 150 } else { 3000 };
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<K, (), _>::new_in(a);
+    for i in 0..n {
+        assert_eq!(m.insert(mk(), ()).ok(), Some(None));
+        if i % 16 == 0 {
+            check(&m);
+        }
+    }
+    check(&m);
+    assert_eq!(m.len(), n);
+    assert!(m.raw_parts().1 >= 2, "ZST tree did not get deep");
+    let (k, ()) = m.first_key_value().unwrap();
+    assert_eq!(k as *const K as usize % core::mem::align_of::<K>(), 0);
+    for i in 0..n / 2 {
+        let kv = if i % 2 == 0 {
+            m.pop_first()
+        } else {
+            m.pop_last()
+        };
+        assert!(kv.is_some());
+        if i % 16 == 0 {
+            check(&m);
+        }
+    }
+    check(&m);
+    assert_eq!(m.len(), n - n / 2);
+    assert_eq!(ZDROPS.with(Cell::get), n / 2);
+    drop(m);
+    assert_eq!(ZDROPS.with(Cell::get), n, "every ZST key dropped once");
+    assert_eq!(st.live.get(), 0);
+}
+
+#[test]
+fn miri_zst_deep_tree() {
+    zst_deep(|| ZLess::<false>);
+    zst_deep(|| Z64(ZLess));
+}
+
+#[repr(align(64))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct A64(u32);
+
+fn over_aligned<K: MakeKey, V: Debug + PartialEq>(mkv: impl Fn(u32) -> V, keys: u32) {
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<K, V, _>::new_in(a);
+    let mut model = StdMap::new();
+    let n = if cfg!(miri) { keys.min(60) } else { keys };
+    for i in 0..n {
+        let k = (i * 37) % n;
+        let fresh = m.insert(K::mk(k), mkv(k)).ok().map(|old| old.is_none());
+        assert_eq!(fresh, Some(model.insert(K::mk(k), ()).is_none()));
+    }
+    check(&m);
+    assert!(m.raw_parts().1 >= 1);
+    let aligned = |k: &K, v: &V| {
+        k as *const K as usize % core::mem::align_of::<K>() == 0
+            && v as *const V as usize % core::mem::align_of::<V>() == 0
+    };
+    assert!(m.walk().all(|(k, v)| aligned(k, v)));
+    for i in (0..n).step_by(2) {
+        assert_eq!(m.remove(&K::mk(i)), Some(mkv(i)));
+        model.remove(&K::mk(i));
+    }
+    check(&m);
+    assert!(m.walk().map(|(k, _)| k).eq(model.keys()));
+    assert!(m.walk().all(|(k, v)| aligned(k, v)));
+    drop(m);
+    assert_eq!(st.live.get(), 0);
+}
+
+impl MakeKey for u8 {
+    fn mk(k: u32) -> Self {
+        u8::try_from(k).unwrap()
+    }
+}
+
+impl MakeKey for A64 {
+    fn mk(k: u32) -> Self {
+        A64(k)
+    }
+}
+
+#[test]
+fn miri_over_aligned_keys_and_values() {
+    over_aligned::<A64, u8>(|k| k as u8, 200);
+    over_aligned::<u8, A64>(A64, 200);
+    over_aligned::<u32, A64>(A64, 400);
+}
+
 // ------------------------------------------------------------ model test
 
 #[derive(Clone, Debug)]
@@ -555,18 +702,21 @@ mod model {
     use super::*;
     use proptest::prelude::*;
 
+    /// `Clear` must stay rare (~1 op in 1000): at weight parity it emptied
+    /// the tree every ~26 ops, so `u32` trees never grew past one split and
+    /// 128 B-key trees past height 2 (deep merges/steals went untested).
     fn op(keys: u32) -> impl Strategy<Value = Op> {
         prop_oneof![
-            8 => (0..keys, any::<u64>()).prop_map(|(k, v)| Op::Insert(k, v)),
-            5 => (0..keys).prop_map(Op::Remove),
-            2 => (0..keys).prop_map(Op::Get),
-            1 => (0..keys, any::<u64>()).prop_map(|(k, v)| Op::GetMut(k, v)),
-            1 => Just(Op::PopFirst),
-            1 => Just(Op::PopLast),
-            2 => (0..keys, any::<u64>()).prop_map(|(k, v)| Op::OrInsert(k, v)),
-            1 => (0..keys, any::<u64>()).prop_map(|(k, v)| Op::OrInsertWith(k, v)),
-            1 => (0..keys).prop_map(Op::EntryRemove),
-            1 => Just(Op::Clear).prop_filter("rare", |_| true),
+            320 => (0..keys, any::<u64>()).prop_map(|(k, v)| Op::Insert(k, v)),
+            200 => (0..keys).prop_map(Op::Remove),
+            80 => (0..keys).prop_map(Op::Get),
+            40 => (0..keys, any::<u64>()).prop_map(|(k, v)| Op::GetMut(k, v)),
+            40 => Just(Op::PopFirst),
+            40 => Just(Op::PopLast),
+            80 => (0..keys, any::<u64>()).prop_map(|(k, v)| Op::OrInsert(k, v)),
+            40 => (0..keys, any::<u64>()).prop_map(|(k, v)| Op::OrInsertWith(k, v)),
+            40 => (0..keys).prop_map(Op::EntryRemove),
+            1 => Just(Op::Clear),
         ]
     }
 
