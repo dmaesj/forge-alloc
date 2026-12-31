@@ -5464,3 +5464,186 @@ fn miri_b5r_set_drain_count_is_bulk() {
     drop(s);
     assert_eq!(st.live.get(), 0);
 }
+
+// ---- B-5 re-review (rr): settled shrink, guards with many removals
+
+/// A single root leaf that a best-effort shrink (with a willing allocator)
+/// would move is a missed shrink.
+fn assert_settled<K, V, A: Allocator, C: Counting>(m: &BTreeMap<K, V, A, C>) {
+    let (root, h) = m.raw_parts();
+    if let (Some(root), 0) = (root, h) {
+        // SAFETY: live root leaf.
+        let (len, cap) = unsafe { (S::<K, V>::len(root), S::<K, V>::cap(root)) };
+        assert!(
+            len >= cap / 4 || Plan::<K, V, C>::shrink_tier(cap, len).is_none(),
+            "missed shrink: len {len} cap {cap}"
+        );
+    }
+}
+
+/// Random ops (all paths, plus guards holding several removals and
+/// sometimes no insert, and `try_from_iter_in` rebuilds) with exact bytes,
+/// validity and the settled-shrink property after each.
+fn rr_stress<K: MakeKey, C: Counting>(keys: u32, steps: usize, seed: u64)
+where
+    BTreeMap<K, u64, TestAlloc, C>: IdxOps<K> + Stats<K, u64>,
+{
+    let mut x = seed;
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<K, u64, _, C>::new_in(a.clone());
+    let mut model = StdMap::new();
+    let mut target = 0usize;
+    for step in 0..steps {
+        let r = xs(&mut x);
+        let k = ((r >> 8) % u64::from(keys)) as u32;
+        let k2 = ((r >> 24) % u64::from(keys)) as u32;
+        if step % 400 == 0 {
+            target = (xs(&mut x) % u64::from(keys + 1)) as usize;
+        }
+        let grow = model.len() < target || model.len() < 2;
+        let sel = if grow && (r >> 33) % 4 != 0 {
+            0
+        } else {
+            r % 20
+        };
+        match sel {
+            0..=5 if grow => apply(&mut m, &mut model, &Op::Insert(k, r)),
+            0..=5 => apply(&mut m, &mut model, &Op::Remove(k)),
+            6 => apply(&mut m, &mut model, &Op::Rekey(k, k2)),
+            7 => apply(&mut m, &mut model, &Op::Move(k, k2)),
+            8 => apply(&mut m, &mut model, &Op::PopLast),
+            9 => apply(&mut m, &mut model, &Op::EntryRemove(k)),
+            10 => apply(
+                &mut m,
+                &mut model,
+                &Op::Drain(
+                    Bnd::Inc(k.min(k2)),
+                    if r & 1 << 60 != 0 {
+                        Bnd::Unb
+                    } else {
+                        Bnd::Exc(k.max(k2))
+                    },
+                    (r >> 50) as usize % 4,
+                ),
+            ),
+            11 => {
+                let n = model.len() + 1;
+                let (i, j) = ((r >> 8) as usize % n, (r >> 30) as usize % n);
+                apply(
+                    &mut m,
+                    &mut model,
+                    &Op::DrainIdx(i.min(j), i.max(j), (r >> 50) as usize % 3),
+                );
+            }
+            12 => apply(&mut m, &mut model, &Op::Retain(r)),
+            13..=15 => {
+                // A guard: several removals (maybe all), maybe one insert.
+                let removes = (r >> 44) as usize % 6;
+                let all = r & 7 << 58 == 0;
+                let mut g = m.try_reserve_insert().unwrap();
+                let mut i = 0;
+                while (all || i < removes) && !model.is_empty() {
+                    let which = (xs(&mut x) >> 7) % 3;
+                    match which {
+                        0 => assert_eq!(g.pop_first(), model.pop_first()),
+                        1 => assert_eq!(g.pop_last(), model.pop_last()),
+                        _ => {
+                            let kk = K::mk((xs(&mut x) % u64::from(keys)) as u32);
+                            assert_eq!(g.remove_entry(&kk), model.remove_entry(&kk));
+                        }
+                    }
+                    i += 1;
+                }
+                if r & 1 << 62 != 0 {
+                    assert_eq!(g.insert(K::mk(k), r), model.insert(K::mk(k), r));
+                } else {
+                    drop(g);
+                }
+            }
+            16 => {
+                // Rebuild: an ascending run with a few out-of-order and
+                // duplicate keys mixed in.
+                let mut v: Vec<(K, u64)> = model.iter().map(|(k, v)| (k.clone(), *v)).collect();
+                if r & 1 != 0 && !v.is_empty() {
+                    let d = v[(r >> 9) as usize % v.len()].clone();
+                    v.push((d.0.clone(), d.1 ^ 7));
+                    model.insert(d.0, d.1 ^ 7);
+                    v.insert(0, (K::mk(k), 1));
+                    // The model: later pairs win.
+                    let mut mm = StdMap::new();
+                    for (kk, vv) in &v {
+                        mm.insert(kk.clone(), *vv);
+                    }
+                    model = mm;
+                }
+                m = BTreeMap::try_from_iter_in(v, a.clone()).unwrap();
+            }
+            _ => apply(&mut m, &mut model, &Op::Insert(keys + (r % 7) as u32, r)),
+        }
+        check(&m);
+        assert_bytes(&st, &m);
+        assert_settled(&m);
+        assert_same(&m, &model);
+    }
+    m.check_stats(&model);
+    drop(m);
+    assert_eq!(st.live.get(), 0);
+    assert_eq!(st.bytes.get(), 0);
+}
+
+#[test]
+fn miri_rr_stress_settled() {
+    let (n, seeds) = if cfg!(miri) { (120, 1) } else { (20_000, 3) };
+    for s in 0..seeds {
+        let seed = 0x9E37_79B9_7F4A_7C15u64 ^ (s * 0x1234_5678_9ABC);
+        rr_stress::<u32, Plain>(60, n, seed);
+        rr_stress::<u32, Counted>(60, n, seed);
+        rr_stress::<Big, Plain>(200, n, seed);
+        rr_stress::<Big, Counted>(200, n, seed);
+        if !cfg!(miri) {
+            rr_stress::<u32, Plain>(3000, n, seed);
+            rr_stress::<u32, Counted>(1500, n, seed);
+        }
+    }
+}
+
+/// Hysteresis, amortized: from any shrink, getting back to the next shrink
+/// (inserts until the root grows, then removals until it would shrink again)
+/// takes at least half the landing tier's capacity in operations, so the
+/// copies of a grow/shrink pair cost O(1) per operation. A tier gap of 4x
+/// or more would allow a 4-operation cycle around a fallback shrink.
+#[test]
+fn rr_grow_shrink_cycle_is_amortized() {
+    fn rows<K, V>() {
+        type P<K, V> = Plan<K, V, Plain>;
+        let shrinks =
+            |cap: usize, len: usize| len < cap / 4 && P::<K, V>::shrink_tier(cap, len).is_some();
+        for &cap in &tiers::<K, V, Plain>() {
+            for len in 1..cap.div_ceil(4) {
+                let Some(s) = P::<K, V>::shrink_tier(cap, len) else {
+                    continue;
+                };
+                let n = P::<K, V>::next_tier(s);
+                let ins = s - len + 1;
+                let mut l = s + 1;
+                while l > 1 && !shrinks(n, l) {
+                    l -= 1;
+                }
+                if !shrinks(n, l) {
+                    continue;
+                }
+                let cycle = ins + (s + 1 - l);
+                assert!(
+                    2 * cycle >= s,
+                    "cap {cap} len {len} -> tier {s}: cycle of {cycle} ops"
+                );
+            }
+        }
+    }
+    macro_rules! all { ($($k:ty, $v:ty);*) => {{ $( rows::<$k, $v>(); )* }} }
+    all!(u8, (); u8, u8; u16, u8; [u8; 3], (); u32, (); [u8; 5], (); [u8; 6], (); [u8; 7], ();
+         u64, (); u32, u16; [u8; 9], (); [u8; 10], (); [u8; 11], (); [u8; 12], (); [u8; 13], ();
+         [u8; 14], (); [u8; 15], (); u128, (); [u8; 17], (); [u8; 20], (); [u8; 24], ();
+         [u8; 28], (); [u8; 32], (); [u8; 40], (); [u8; 48], (); [u8; 64], (); [u8; 100], ();
+         [u8; 250], (); (u64, u64), u64; [u64; 3], u64; [u64; 5], u8; Big, u64);
+}

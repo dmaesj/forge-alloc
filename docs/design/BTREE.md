@@ -358,8 +358,11 @@ allocator refuses, the current leaf is kept and the removal still succeeds.
 only once the tree is consistent and the removed `(K, V)` is held in a local,
 an allocator panic there unwinds with the tree valid (the element is then
 dropped during unwinding, never double-dropped). Hysteresis: after a shrink
-`len < new_cap / 2`, and growth happens only at `len == cap`, so the tiers
-cannot thrash. Removals inside a `ReservedInsert` guard (§6.2) do not shrink,
+`len <= new_cap / 2` (or, in the fallback to the tier just below, `len <
+new_cap`), and growth happens only at `len == cap`. With tier gaps below 4x,
+getting from one shrink back to the next takes at least half the landing
+tier in operations, so the tiers cannot thrash
+(`rr_grow_shrink_cycle_is_amortized`). Removals inside a `ReservedInsert` guard (§6.2) do not shrink,
 so the reservation stays sufficient. Internal nodes and non-root leaves are
 freed on merge as usual and never resized.
 

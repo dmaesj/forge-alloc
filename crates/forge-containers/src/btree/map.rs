@@ -2158,8 +2158,10 @@ impl<'a, K, V, A: Allocator, C: Counting> IntoIterator for &'a mut BTreeMap<K, V
 /// map; [`Self::insert`] cannot fail. Unused nodes are freed on drop.
 ///
 /// **Cost:** the reservation is the worst case for any key: 1 leaf plus
-/// `height + 1` internal nodes (1 leaf for an empty map). They are allocated
-/// up front and mostly freed again on drop. To move one entry to a new key,
+/// `height + 1` internal nodes; for an empty map or a single small root leaf,
+/// one root-leaf block of the first or next capacity tier. They are
+/// allocated up front and mostly freed again on drop. Dropping the guard
+/// also runs the best-effort root-leaf shrink its removals skipped. To move one entry to a new key,
 /// [`BTreeMap::try_replace_key`] allocates only what the new position needs,
 /// usually nothing. Use the guard for arbitrary remove-then-insert sequences.
 ///
