@@ -84,6 +84,29 @@ const fn round_up(n: usize, align: usize) -> usize {
     (n + align - 1) & !(align - 1)
 }
 
+/// Message of every layout-overflow panic (review R-4). These run in const
+/// evaluation, so an oversized `K`/`V` is a compile-time error naming it.
+const OVERFLOW: &str =
+    "forge-containers BTree: node layout overflows usize (key or value type too large)";
+
+const fn ck_add(a: usize, b: usize) -> usize {
+    match a.checked_add(b) {
+        Some(x) => x,
+        None => panic!("{}", OVERFLOW),
+    }
+}
+
+const fn ck_mul(a: usize, b: usize) -> usize {
+    match a.checked_mul(b) {
+        Some(x) => x,
+        None => panic!("{}", OVERFLOW),
+    }
+}
+
+const fn ck_round_up(n: usize, align: usize) -> usize {
+    ck_add(n, align - 1) & !(align - 1)
+}
+
 const fn max(a: usize, b: usize) -> usize {
     if a > b {
         a
@@ -112,14 +135,26 @@ impl<K, V> Slots<K, V> {
         round_up(Self::vals_off(cap) + cap * Self::SV, align_of::<NodePtr>())
     }
 
-    /// Byte size of a leaf of capacity `cap`.
-    pub(crate) const fn leaf_size(cap: usize) -> usize {
-        max(Self::vals_off(cap) + cap * Self::SV, size_of::<Header>())
+    /// End of the value array, overflow-checked (R-4). Every runtime offset
+    /// (`vals_off`, `edges_off`, slot pointers) is below a size computed here
+    /// for a capacity the plan accepted, so those need no checks.
+    const fn vals_end_checked(cap: usize) -> usize {
+        let keys_end = ck_add(Self::KEYS_OFF, ck_mul(cap, Self::SK));
+        ck_add(
+            ck_round_up(keys_end, align_of::<V>()),
+            ck_mul(cap, Self::SV),
+        )
     }
 
-    /// Byte size of an internal node of capacity `cap`.
+    /// Byte size of a leaf of capacity `cap`. Panics on overflow.
+    pub(crate) const fn leaf_size(cap: usize) -> usize {
+        max(Self::vals_end_checked(cap), size_of::<Header>())
+    }
+
+    /// Byte size of an internal node of capacity `cap`. Panics on overflow.
     pub(crate) const fn internal_size(cap: usize) -> usize {
-        Self::edges_off(cap) + (cap + 1) * size_of::<NodePtr>()
+        let edges = ck_round_up(Self::vals_end_checked(cap), align_of::<NodePtr>());
+        ck_add(edges, ck_mul(ck_add(cap, 1), size_of::<NodePtr>()))
     }
 
     // ---- header access (raw place projections, no references) ----
@@ -372,7 +407,7 @@ impl<K, V> Slots<K, V> {
 pub(crate) struct Plan<K, V, C>(PhantomData<(K, V, C)>);
 
 impl<K, V, C: Counting> Plan<K, V, C> {
-    const SLOT: usize = size_of::<K>() + size_of::<V>();
+    const SLOT: usize = ck_add(size_of::<K>(), size_of::<V>());
 
     /// Full leaf capacity.
     pub(crate) const L_CAP: usize = {
@@ -413,7 +448,9 @@ impl<K, V, C: Counting> Plan<K, V, C> {
         Slots::<K, V>::ALIGN,
     ) {
         Ok(l) => l,
-        Err(_) => panic!("forge-containers BTree: leaf layout overflows"),
+        Err(_) => panic!(
+            "forge-containers BTree: leaf layout exceeds isize::MAX (key or value type too large)"
+        ),
     };
 
     /// Layout of an internal node.
@@ -422,7 +459,7 @@ impl<K, V, C: Counting> Plan<K, V, C> {
         Slots::<K, V>::ALIGN,
     ) {
         Ok(l) => l,
-        Err(_) => panic!("forge-containers BTree: internal layout overflows"),
+        Err(_) => panic!("forge-containers BTree: internal node layout exceeds isize::MAX (key or value type too large)"),
     };
 
     /// Layout of a leaf of capacity `cap` (only `L_CAP` until the small-leaf

@@ -1,16 +1,20 @@
-//! `BTreeMap`: search, transactional insert, removal, drop (design §6).
+//! [`BTreeMap`] and its iterator, entry and guard types.
 
 use core::borrow::Borrow;
 use core::cmp::Ordering;
 use core::fmt;
 use core::marker::PhantomData;
 use core::mem;
+use core::ops::{Bound, RangeBounds};
 use core::ptr;
 
-use forge_alloc_core::{AllocError, Allocator, MoveStable};
+use forge_alloc_core::{AllocError, Allocator, MoveStable, NonZeroLayout};
 
-use super::entry::{Entry, OccupiedEntry, VacantEntry};
+pub use super::entry::{Entry, OccupiedEntry, VacantEntry};
+pub use super::iter::{DrainRange, IntoIter, Iter, IterMut, Keys, Range, Values, ValuesMut};
+
 use super::node::{NodePtr, Plan, Slots};
+use super::raw::{next_edge, next_kv, prev_edge, DyingRange, Edge, Kv, RawRange};
 use super::{Counting, Global, InsertError, Plain};
 
 /// An ordered map whose nodes come from the allocator `A`.
@@ -223,10 +227,11 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
         let root = self.root.take();
         let height = mem::replace(&mut self.height, 0);
         let len = mem::replace(&mut self.len, 0);
-        if let Some(root) = root {
-            // SAFETY: the tree was detached above, so its nodes are dropped
-            // and freed exactly once, through the allocator that issued them.
-            unsafe { drop_tree::<K, V, A, C>(root, height, len, &self.alloc) };
+        // SAFETY: the tree was detached above, so its nodes are dropped and
+        // freed exactly once, through the allocator that issued them.
+        unsafe {
+            let mut dying = DyingRange::<K, V, C>::new(root, height, len);
+            dying.drop_all(&self.alloc);
         }
     }
 
@@ -364,13 +369,28 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
             Some(Search::GoDown(leaf, i)) => Some((leaf, i)),
             None => None,
         };
+        // SAFETY: `at` came from the search above with no mutation since.
+        unsafe { self.insert_vacant(at, key, value) }.map(|_| None)
+    }
+
+    /// Insert at a vacant position found by a search: reserve, then insert.
+    /// Returns the slot the element ended up in.
+    ///
+    /// # Safety
+    /// `at` is the result of a search for `key` on the current tree.
+    pub(crate) unsafe fn insert_vacant(
+        &mut self,
+        at: Option<(NodePtr, usize)>,
+        key: K,
+        value: V,
+    ) -> Result<(NodePtr, usize), InsertError<(K, V)>> {
         match self.reserve_for(at) {
             Ok(mut res) => {
-                // SAFETY: `at` came from the search above with no mutation
-                // since; `res` holds exactly the nodes this insert needs.
-                unsafe { self.insert_reserved(at, key, value, &mut res) };
+                // SAFETY: caller; `res` holds exactly the nodes this insert
+                // needs.
+                let pos = unsafe { self.insert_reserved(at, key, value, &mut res) };
                 res.release::<K, V, C, A>(&self.alloc);
-                Ok(None)
+                Ok(pos)
             }
             Err(AllocError) => Err(InsertError::new((key, value))),
         }
@@ -399,16 +419,21 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     where
         K: Ord,
     {
-        if let Some(Search::Found(n, _, i)) = self.search(&key) {
-            // SAFETY: the slot is initialized; the old pair is returned.
-            return Ok(Some(unsafe {
-                (
-                    ptr::replace(S::<K, V>::key(n, i), key),
-                    ptr::replace(S::<K, V>::val(n, i), value),
-                )
-            }));
-        }
-        self.insert(key, value).map(|_| None)
+        let at = match self.search(&key) {
+            Some(Search::Found(n, _, i)) => {
+                // SAFETY: the slot is initialized; the old pair is returned.
+                return Ok(Some(unsafe {
+                    (
+                        ptr::replace(S::<K, V>::key(n, i), key),
+                        ptr::replace(S::<K, V>::val(n, i), value),
+                    )
+                }));
+            }
+            Some(Search::GoDown(leaf, i)) => Some((leaf, i)),
+            None => None,
+        };
+        // SAFETY: `at` came from the single search above (review R-2).
+        unsafe { self.insert_vacant(at, key, value) }.map(|_| None)
     }
 
     /// Allocate exactly the nodes an insertion at leaf edge `at` needs
@@ -581,10 +606,34 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     /// # Safety
     /// The slot exists in the current tree and `height` is `node`'s level.
     pub(crate) unsafe fn remove_at(&mut self, node: NodePtr, height: usize, idx: usize) -> (K, V) {
+        // SAFETY: caller.
+        unsafe { self.remove_impl(node, height, idx, false).0 }
+    }
+
+    /// Remove element `kv` and return the leaf edge where the elements after
+    /// it now start (std's `remove_kv_tracking`); `None` if the tree became
+    /// empty.
+    ///
+    /// # Safety
+    /// `kv` is an element of the current tree.
+    pub(crate) unsafe fn remove_kv_tracking(&mut self, kv: Kv) -> ((K, V), Option<Edge>) {
+        // SAFETY: caller.
+        unsafe { self.remove_impl(kv.node, kv.height, kv.idx, true) }
+    }
+
+    /// # Safety
+    /// As [`Self::remove_at`].
+    unsafe fn remove_impl(
+        &mut self,
+        node: NodePtr,
+        height: usize,
+        idx: usize,
+        track: bool,
+    ) -> ((K, V), Option<Edge>) {
         // SAFETY: (whole body) every node touched is live; indices follow I3/I4.
         unsafe {
-            let (kv, leaf) = if height == 0 {
-                (S::<K, V>::remove_kv(node, idx), node)
+            let (kv, leaf, pos) = if height == 0 {
+                (S::<K, V>::remove_kv(node, idx), node, Edge { node, idx })
             } else {
                 // Swap in the in-order predecessor: the last element of the
                 // rightmost leaf under edge `idx` (non-empty by I6).
@@ -595,18 +644,31 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
                 let (pk, pv) = S::<K, V>::remove_kv(n, S::<K, V>::len(n) - 1);
                 let k = ptr::replace(S::<K, V>::key(node, idx), pk);
                 let v = ptr::replace(S::<K, V>::val(node, idx), pv);
-                ((k, v), n)
+                // The successor gap: before the first element right of the
+                // predecessor's new slot.
+                let pos = if track {
+                    next_edge::<K, V>(Kv { node, height, idx })
+                } else {
+                    Edge { node: n, idx: 0 }
+                };
+                ((k, v), n, pos)
             };
             self.len -= 1;
-            self.fix_underflow(leaf);
-            kv
+            let mut pos = Some(pos);
+            self.fix_underflow(leaf, &mut pos);
+            (kv, if track { pos } else { None })
         }
     }
 
-    /// Restore I6 upward from `node` (a leaf) after a removal: merge or steal
-    /// with a sibling, collapse an empty root. Only moves data between
-    /// existing nodes and frees nodes; works for any `len < MIN`, including 0.
-    unsafe fn fix_underflow(&mut self, leaf: NodePtr) {
+    /// Restore I6 upward from `leaf` after a removal: merge or steal with a
+    /// sibling, collapse an empty root. Only moves data between existing
+    /// nodes and frees nodes; works for any `len < MIN`, including 0.
+    ///
+    /// `pos` is a leaf edge kept pointing at the same gap of the in-order
+    /// sequence: only the leaf-level step moves elements between leaves
+    /// (higher levels move whole subtrees, which leaves leaf edges intact),
+    /// so it is remapped there; it becomes `None` if the tree empties.
+    unsafe fn fix_underflow(&mut self, leaf: NodePtr, pos: &mut Option<Edge>) {
         let mut node = leaf;
         let mut h = 0usize;
         // SAFETY: (whole body) `node` is live at level `h`; parents and
@@ -619,6 +681,7 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
                             self.free_leaf(node);
                             self.root = None;
                             self.height = 0;
+                            *pos = None;
                         } else {
                             let child = S::<K, V>::edge(node, 0);
                             S::<K, V>::set_parent(child, None, 0);
@@ -638,14 +701,17 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
                     return;
                 }
                 let pidx = S::<K, V>::parent_idx(node);
-                let merged = if pidx > 0 {
-                    let left = S::<K, V>::edge(p, pidx - 1);
-                    self.rebalance(p, pidx - 1, left, node, h, true)
+                let (sep, left, right, right_underfull) = if pidx > 0 {
+                    (pidx - 1, S::<K, V>::edge(p, pidx - 1), node, true)
                 } else {
-                    let right = S::<K, V>::edge(p, 1);
-                    self.rebalance(p, 0, node, right, h, false)
+                    (0, node, S::<K, V>::edge(p, 1), false)
                 };
-                if !merged {
+                if h == 0 {
+                    if let Some(e) = pos.as_mut() {
+                        remap_leaf_edge::<K, V>(e, left, right, right_underfull);
+                    }
+                }
+                if !self.rebalance(p, sep, left, right, h, right_underfull) {
                     return;
                 }
                 node = p;
@@ -754,18 +820,547 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
         };
     }
 
-    /// In-order walk over `(&K, &V)` (the public iterators arrive in B-3).
-    pub(crate) fn walk(&self) -> Walk<'_, K, V> {
-        Walk {
-            front: self.first_leaf().map(|n| (n, 0)),
-            remaining: self.len,
-            _m: PhantomData,
+    // ------------------------------------------------------------- iteration
+
+    /// The whole tree as a raw range (`None` when empty).
+    fn full_range(&self) -> Option<RawRange> {
+        // SAFETY: `root` is the root of this valid tree of height `height`.
+        self.root
+            .map(|r| unsafe { RawRange::full::<K, V>(r, self.height) })
+    }
+
+    /// Iterator over `(&K, &V)` in key order. Double-ended, exact-size.
+    pub fn iter(&self) -> Iter<'_, K, V> {
+        Iter::new(self.full_range(), self.len)
+    }
+
+    /// Iterator over `(&K, &mut V)` in key order.
+    pub fn iter_mut(&mut self) -> IterMut<'_, K, V> {
+        IterMut::new(self.full_range(), self.len)
+    }
+
+    /// Iterator over the keys in order.
+    pub fn keys(&self) -> Keys<'_, K, V> {
+        Keys::new(self.iter())
+    }
+
+    /// Iterator over the values in key order.
+    pub fn values(&self) -> Values<'_, K, V> {
+        Values::new(self.iter())
+    }
+
+    /// Iterator over mutable values in key order.
+    pub fn values_mut(&mut self) -> ValuesMut<'_, K, V> {
+        ValuesMut::new(self.iter_mut())
+    }
+
+    /// Iterator over the elements whose keys lie in `range`, in order.
+    ///
+    /// Every bound combination is accepted, including
+    /// `(Bound<&Q>, Bound<&Q>)`. Unlike `std` this never panics: reversed
+    /// bounds, or `(Excluded(x), Excluded(x))`, give an empty iterator.
+    pub fn range<T, R>(&self, range: R) -> Range<'_, K, V>
+    where
+        T: ?Sized + Ord,
+        K: Borrow<T>,
+        R: RangeBounds<T>,
+    {
+        Range::new(self.find_range(range.start_bound(), range.end_bound()))
+    }
+
+    /// Locate both ends of a key range by simultaneous descent (design
+    /// §6.5). The result satisfies `front <= back` by tree position, whatever
+    /// `Ord` returns, so the walk between the two always terminates. `None`
+    /// for an empty tree or an empty range.
+    pub(crate) fn find_range<T>(&self, lo: Bound<&T>, hi: Bound<&T>) -> Option<RawRange>
+    where
+        T: ?Sized + Ord,
+        K: Borrow<T>,
+    {
+        let mut node = self.root?;
+        let mut h = self.height;
+        // SAFETY: (whole body) every node visited is live at level `h`;
+        // indices returned by `locate` are within `[0, len]`.
+        unsafe {
+            loop {
+                let l = locate::<K, V, T>(node, lo, true);
+                let u = locate::<K, V, T>(node, hi, false);
+                if l.coord() > u.coord() {
+                    return None;
+                }
+                if h > 0 {
+                    if let (Loc::Edge(a), Loc::Edge(b)) = (l, u) {
+                        if a == b {
+                            node = S::<K, V>::edge(node, a);
+                            h -= 1;
+                            continue;
+                        }
+                    }
+                }
+                return Some(RawRange {
+                    front: resolve::<K, V, T>(node, h, l, lo, true),
+                    back: resolve::<K, V, T>(node, h, u, hi, false),
+                });
+            }
+        }
+    }
+
+    // --------------------------------------------------------- bulk removal
+
+    /// Keep only the elements for which `f` returns `true`; the rest are
+    /// removed and dropped, in key order. Never allocates.
+    ///
+    /// If `f` panics, the elements it rejected so far are removed, the rest
+    /// kept; the map stays valid.
+    pub fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, mut f: F) {
+        let Some(range) = self.full_range() else {
+            return;
+        };
+        let mut e = range.front;
+        loop {
+            // SAFETY: `e` is a leaf edge of the current tree: it is either the
+            // first edge or was returned by `next_edge`/tracked removal with
+            // no change to the tree since.
+            let Some(kv) = (unsafe { next_kv::<K, V>(e) }) else {
+                return;
+            };
+            // SAFETY: single-slot references, dead before the next mutation.
+            let keep = unsafe { f(kv.key::<K, V>(), kv.val_mut::<K, V>()) };
+            if keep {
+                // SAFETY: `kv` is an element of the unchanged tree.
+                e = unsafe { next_edge::<K, V>(kv) };
+            } else {
+                // SAFETY: `kv` is an element of the current tree.
+                let (pair, next) = unsafe { self.remove_kv_tracking(kv) };
+                drop(pair);
+                match next {
+                    Some(n) => e = n,
+                    None => return,
+                }
+            }
+        }
+    }
+
+    /// Remove the elements whose keys lie in `range`, yielding them by value
+    /// in order. Dropping the iterator early removes (and drops) the rest of
+    /// the range. Never allocates; never panics on reversed bounds (the range
+    /// is then empty).
+    ///
+    /// The map is valid between calls to `next`, and after `mem::forget` of
+    /// the iterator (the forgotten part stays in the map).
+    pub fn drain_range<T, R>(&mut self, range: R) -> DrainRange<'_, K, V, A, C>
+    where
+        T: ?Sized + Ord,
+        K: Borrow<T>,
+        R: RangeBounds<T>,
+    {
+        let found = self.find_range(range.start_bound(), range.end_bound());
+        let (front, count) = match found {
+            None => (None, 0),
+            Some(mut r) => {
+                let front = r.front;
+                let mut count = 0;
+                // SAFETY: the range was just located on this tree.
+                while unsafe { r.next::<K, V>() }.is_some() {
+                    count += 1;
+                }
+                (Some(front), count)
+            }
+        };
+        DrainRange::new(self, front, count)
+    }
+
+    // ------------------------------------------------------ bulk insertion
+
+    /// A copy of the map in a new tree of the same shape, on a clone of the
+    /// allocator. Calls no `Ord`.
+    ///
+    /// # Errors
+    ///
+    /// `AllocError` if a node allocation fails; the partial copy is dropped
+    /// and freed, `self` is untouched. A panicking `Clone` is handled the
+    /// same way.
+    pub fn try_clone(&self) -> Result<Self, AllocError>
+    where
+        K: Clone,
+        V: Clone,
+        A: Clone + MoveStable,
+    {
+        let mut out = Self::new_in(self.alloc.clone());
+        if let Some(root) = self.root {
+            // SAFETY: `root` is this valid tree's root at level `height`.
+            let (r, n) = unsafe { clone_subtree::<K, V, A, C>(root, self.height, &out.alloc)? };
+            debug_assert_eq!(n, self.len);
+            out.root = Some(r);
+            out.height = self.height;
+            out.len = n;
+        }
+        Ok(out)
+    }
+
+    /// Insert every pair of `iter`, in order; an existing key keeps its
+    /// stored key and gets the new value, as with [`Self::insert`].
+    ///
+    /// # Errors
+    ///
+    /// **Prefix semantics** (design D3): on an allocation failure the pairs
+    /// before the failing one stay inserted, the failing pair comes back in
+    /// the error and the rest of the iterator is dropped.
+    pub fn try_extend<I: IntoIterator<Item = (K, V)>>(
+        &mut self,
+        iter: I,
+    ) -> Result<(), InsertError<(K, V)>>
+    where
+        K: Ord,
+    {
+        for (k, v) in iter {
+            self.insert(k, v)?;
+        }
+        Ok(())
+    }
+
+    /// Reserve every node one insertion could need, so that removals and a
+    /// final insertion can be done with the insertion **guaranteed** (no
+    /// allocation failure after this point). Use for "remove, then re-insert
+    /// under a new key" without cloning the value.
+    ///
+    /// ```
+    /// use forge_containers::BTreeMap;
+    ///
+    /// let mut m = BTreeMap::new();
+    /// m.insert((1, "a"), "payload")?;
+    /// let mut r = m.try_reserve_insert()?;
+    /// let v = r.remove(&(1, "a")).unwrap();
+    /// assert_eq!(r.insert((2, "a"), v), None); // cannot fail
+    /// assert_eq!(m.get(&(2, "a")), Some(&"payload"));
+    /// # Ok::<(), forge_containers::btree::AllocError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// `AllocError` if the reservation fails; the map is unchanged.
+    pub fn try_reserve_insert(&mut self) -> Result<ReservedInsert<'_, K, V, A, C>, AllocError> {
+        let mut guard = ReserveGuard::<K, V, A, C>::new(&self.alloc);
+        guard.add_leaf()?;
+        if self.root.is_some() {
+            for _ in 0..=self.height {
+                guard.add_internal()?;
+            }
+        }
+        let reserve = guard.into_inner();
+        Ok(ReservedInsert::new(self, reserve))
+    }
+
+    // ---------------------------------------------------- memory accounting
+
+    /// Exact heap footprint: the sum of `class(layout)` over every live node
+    /// block, where `layout` is the layout the node was allocated with. With
+    /// the size-class function of the tree's allocator (for `SpanHeap`,
+    /// `SpanHeap::class_size`) this is exactly the bytes the tree holds in
+    /// that allocator. The map owns no other block. O(number of nodes).
+    pub fn heap_bytes(&self, class: impl Fn(NonZeroLayout) -> usize) -> usize {
+        let u = self.node_usage();
+        let mut total = u.internals * class(u.internal_layout);
+        if let Some(l) = u.leaf_layout {
+            total += u.leaves * class(l);
+        }
+        total
+    }
+
+    /// Node counts and layouts of the tree (see [`NodeUsage`]).
+    /// O(number of internal nodes).
+    pub fn node_usage(&self) -> NodeUsage {
+        let mut u = NodeUsage {
+            leaves: 0,
+            internals: 0,
+            root_leaf_cap: None,
+            leaf_layout: None,
+            internal_layout: Plan::<K, V, C>::INTERNAL_LAYOUT,
+        };
+        let Some(root) = self.root else { return u };
+        if self.height == 0 {
+            // SAFETY: live root leaf.
+            let cap = unsafe { S::<K, V>::cap(root) };
+            u.leaves = 1;
+            u.root_leaf_cap = Some(cap);
+            u.leaf_layout = Some(Plan::<K, V, C>::leaf_layout(cap));
+            return u;
+        }
+        u.leaf_layout = Some(Plan::<K, V, C>::LEAF_LAYOUT);
+        // Visit internal nodes depth-first; leaves are counted from the
+        // bottom internal level's edges.
+        let mut n = root;
+        let mut h = self.height;
+        let mut idx = 0usize;
+        // SAFETY: (whole loop) parent-pointer traversal of live internal
+        // nodes; `idx <= len` throughout.
+        unsafe {
+            loop {
+                if idx == 0 {
+                    u.internals += 1;
+                    if h == 1 {
+                        u.leaves += S::<K, V>::len(n) + 1;
+                    }
+                }
+                if h > 1 && idx <= S::<K, V>::len(n) {
+                    n = S::<K, V>::edge(n, idx);
+                    h -= 1;
+                    idx = 0;
+                    continue;
+                }
+                // Done with `n`: go up.
+                match S::<K, V>::parent(n) {
+                    None => return u,
+                    Some(p) => {
+                        idx = S::<K, V>::parent_idx(n) + 1;
+                        n = p;
+                        h += 1;
+                    }
+                }
+            }
         }
     }
 
     #[cfg(test)]
     pub(crate) fn raw_parts(&self) -> (Option<NodePtr>, usize) {
         (self.root, self.height)
+    }
+}
+
+/// Node counts and layouts of a tree, from [`BTreeMap::node_usage`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeUsage {
+    /// Number of leaf nodes.
+    pub leaves: usize,
+    /// Number of internal nodes.
+    pub internals: usize,
+    /// The capacity of the root when it is a leaf.
+    pub root_leaf_cap: Option<usize>,
+    /// The layout every leaf was allocated with (`None` for an empty tree).
+    pub leaf_layout: Option<NonZeroLayout>,
+    /// The layout of an internal node.
+    pub internal_layout: NonZeroLayout,
+}
+
+/// Where a range bound falls inside one node.
+#[derive(Clone, Copy)]
+enum Loc {
+    /// Not decided at this level: inside the subtree under edge `e` (at a
+    /// leaf, exactly gap `e`).
+    Edge(usize),
+    /// Right before element `i` (the bound key equals it).
+    Before(usize),
+    /// Right after element `i`.
+    After(usize),
+}
+
+impl Loc {
+    /// Order of positions within one node: subtree `e` spans
+    /// `[4e, 4e + 2]`, element `i` sits at `4i + 3`.
+    fn coord(self) -> usize {
+        match self {
+            Loc::Edge(e) => 4 * e + 1,
+            Loc::Before(i) => 4 * i + 2,
+            Loc::After(i) => 4 * i + 4,
+        }
+    }
+}
+
+/// Locate bound `b` in node `n` (`lower` selects lower- or upper-bound
+/// meaning). Runs `Ord`; the result's indices are within `[0, len]`.
+///
+/// # Safety
+/// `n` is a live node.
+unsafe fn locate<K, V, T>(n: NodePtr, b: Bound<&T>, lower: bool) -> Loc
+where
+    T: ?Sized + Ord,
+    K: Borrow<T>,
+{
+    let (key, included) = match b {
+        Bound::Included(k) => (k, true),
+        Bound::Excluded(k) => (k, false),
+        // SAFETY: live node.
+        Bound::Unbounded => {
+            return Loc::Edge(if lower {
+                0
+            } else {
+                unsafe { S::<K, V>::len(n) }
+            })
+        }
+    };
+    // SAFETY: caller.
+    match unsafe { search_node::<K, V, T>(n, key) } {
+        (false, e) => Loc::Edge(e),
+        (true, i) => {
+            if lower == included {
+                Loc::Before(i)
+            } else {
+                Loc::After(i)
+            }
+        }
+    }
+}
+
+/// Turn a located bound into a leaf edge, descending alone if needed.
+///
+/// # Safety
+/// `n` is a live node at level `h`; `l` came from `locate(n, b, lower)`.
+unsafe fn resolve<K, V, T>(
+    mut n: NodePtr,
+    mut h: usize,
+    mut l: Loc,
+    b: Bound<&T>,
+    lower: bool,
+) -> Edge
+where
+    T: ?Sized + Ord,
+    K: Borrow<T>,
+{
+    // SAFETY: (whole body) descent through live nodes; indices from
+    // `locate` are within `[0, len]`.
+    unsafe {
+        loop {
+            match l {
+                Loc::Before(i) => {
+                    return prev_edge::<K, V>(Kv {
+                        node: n,
+                        height: h,
+                        idx: i,
+                    })
+                }
+                Loc::After(i) => {
+                    return next_edge::<K, V>(Kv {
+                        node: n,
+                        height: h,
+                        idx: i,
+                    })
+                }
+                Loc::Edge(e) if h == 0 => return Edge { node: n, idx: e },
+                Loc::Edge(e) => {
+                    n = S::<K, V>::edge(n, e);
+                    h -= 1;
+                    l = locate::<K, V, T>(n, b, lower);
+                }
+            }
+        }
+    }
+}
+
+/// Clone the subtree under `src` (level `h`) into fresh nodes from `alloc`.
+/// Returns the new root (parent unset) and its element count. On failure or
+/// panic everything built so far is dropped and freed.
+///
+/// # Safety
+/// `src` is a live node at level `h` of a valid tree.
+unsafe fn clone_subtree<K: Clone, V: Clone, A: Allocator, C: Counting>(
+    src: NodePtr,
+    h: usize,
+    alloc: &A,
+) -> Result<(NodePtr, usize), AllocError> {
+    /// Owns a partially built subtree: `len` and edges are kept consistent,
+    /// so the dying traversal can take it apart.
+    struct Partial<'a, K, V, A: Allocator, C: Counting> {
+        root: NodePtr,
+        h: usize,
+        count: usize,
+        alloc: &'a A,
+        _m: PhantomData<(K, V, C)>,
+    }
+    impl<K, V, A: Allocator, C: Counting> Drop for Partial<'_, K, V, A, C> {
+        fn drop(&mut self) {
+            // SAFETY: the partial subtree is detached and consistent.
+            unsafe {
+                DyingRange::<K, V, C>::new(Some(self.root), self.h, self.count)
+                    .drop_all(self.alloc);
+            }
+        }
+    }
+
+    // SAFETY: (whole body) `src` is live; new blocks are initialized before
+    // use; every slot written is within capacity; `len` is raised only after
+    // the slot (and its right edge) is written.
+    unsafe {
+        let len = S::<K, V>::len(src);
+        if h == 0 {
+            let cap = S::<K, V>::cap(src);
+            let n: NodePtr = alloc.allocate(Plan::<K, V, C>::leaf_layout(cap))?.cast();
+            S::<K, V>::init(n, cap);
+            let mut g = Partial::<K, V, A, C> {
+                root: n,
+                h: 0,
+                count: 0,
+                alloc,
+                _m: PhantomData,
+            };
+            for i in 0..len {
+                let k = (*S::<K, V>::key(src, i)).clone();
+                let v = (*S::<K, V>::val(src, i)).clone();
+                ptr::write(S::<K, V>::key(n, i), k);
+                ptr::write(S::<K, V>::val(n, i), v);
+                S::<K, V>::set_len(n, i + 1);
+                g.count += 1;
+            }
+            let count = g.count;
+            mem::forget(g);
+            return Ok((n, count));
+        }
+        let (c0, n0) = clone_subtree::<K, V, A, C>(S::<K, V>::edge(src, 0), h - 1, alloc)?;
+        let first = Partial::<K, V, A, C> {
+            root: c0,
+            h: h - 1,
+            count: n0,
+            alloc,
+            _m: PhantomData,
+        };
+        let n: NodePtr = alloc.allocate(Plan::<K, V, C>::INTERNAL_LAYOUT)?.cast();
+        S::<K, V>::init(n, Plan::<K, V, C>::I_CAP);
+        ptr::write(S::<K, V>::edge_ptr(n, 0), c0);
+        S::<K, V>::set_parent(c0, Some(n), 0);
+        mem::forget(first);
+        let mut g = Partial::<K, V, A, C> {
+            root: n,
+            h,
+            count: n0,
+            alloc,
+            _m: PhantomData,
+        };
+        for i in 0..len {
+            let k = (*S::<K, V>::key(src, i)).clone();
+            let v = (*S::<K, V>::val(src, i)).clone();
+            let (c, cn) = clone_subtree::<K, V, A, C>(S::<K, V>::edge(src, i + 1), h - 1, alloc)?;
+            ptr::write(S::<K, V>::key(n, i), k);
+            ptr::write(S::<K, V>::val(n, i), v);
+            ptr::write(S::<K, V>::edge_ptr(n, i + 1), c);
+            S::<K, V>::set_parent(c, Some(n), i + 1);
+            S::<K, V>::set_len(n, i + 1);
+            g.count += 1 + cn;
+        }
+        let count = g.count;
+        mem::forget(g);
+        Ok((n, count))
+    }
+}
+
+impl<K, V, A: Allocator + MoveStable, C: Counting> BTreeMap<K, V, A, C> {
+    /// Build a map from `iter` on `alloc`. On duplicate keys the last pair
+    /// wins (key and value), as in `std`.
+    ///
+    /// # Errors
+    ///
+    /// **All-or-nothing**: if a node allocation fails, everything built so
+    /// far is dropped and freed and `AllocError` is returned.
+    pub fn try_from_iter_in<I: IntoIterator<Item = (K, V)>>(
+        iter: I,
+        alloc: A,
+    ) -> Result<Self, AllocError>
+    where
+        K: Ord,
+    {
+        let mut m = Self::new_in(alloc);
+        for (k, v) in iter {
+            m.replace_entry(k, v)?;
+        }
+        Ok(m)
     }
 }
 
@@ -793,6 +1388,58 @@ where
         }
     }
     (false, lo)
+}
+
+/// Remap leaf edge `e` across the leaf-level step of
+/// [`BTreeMap::rebalance`] on adjacent leaves `left`/`right`, so it keeps
+/// naming the same gap of the in-order sequence. Must be called before the
+/// step, and must decide merge vs. steal exactly as `rebalance` does.
+///
+/// # Safety
+/// `left` and `right` are adjacent live leaves.
+unsafe fn remap_leaf_edge<K, V>(
+    e: &mut Edge,
+    left: NodePtr,
+    right: NodePtr,
+    right_underfull: bool,
+) {
+    // SAFETY: live leaves.
+    let (ll, rl, cap) = unsafe {
+        (
+            S::<K, V>::len(left),
+            S::<K, V>::len(right),
+            S::<K, V>::cap(left),
+        )
+    };
+    if ll + 1 + rl <= cap {
+        // Merge: separator to `left[ll]`, `right[i]` to `left[ll + 1 + i]`.
+        if e.node == right {
+            *e = Edge {
+                node: left,
+                idx: ll + 1 + e.idx,
+            };
+        }
+    } else if right_underfull {
+        // Rotate right: `left[ll - 1]` up, separator to `right[0]`.
+        if e.node == right {
+            e.idx += 1;
+        } else if e.node == left && e.idx == ll {
+            *e = Edge {
+                node: right,
+                idx: 0,
+            };
+        }
+    } else if e.node == right {
+        // Rotate left: separator to `left[ll]`, `right[0]` up.
+        if e.idx == 0 {
+            *e = Edge {
+                node: left,
+                idx: ll + 1,
+            };
+        } else {
+            e.idx -= 1;
+        }
+    }
 }
 
 /// Split the full leaf `left` while inserting `(k, v)` at `idx`: `left`
@@ -882,171 +1529,6 @@ unsafe fn split_internal<K, V>(
     }
 }
 
-// -------------------------------------------------------------------- walk
-
-/// Forward in-order walk from a leaf edge. Crate-private until the public
-/// iterators (B-3).
-pub(crate) struct Walk<'a, K, V> {
-    /// Current leaf edge `(leaf, idx)`.
-    front: Option<(NodePtr, usize)>,
-    remaining: usize,
-    _m: PhantomData<&'a (K, V)>,
-}
-
-impl<'a, K, V> Iterator for Walk<'a, K, V> {
-    type Item = (&'a K, &'a V);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 {
-            return None;
-        }
-        let (mut node, mut idx) = self.front?;
-        let mut h = 0usize;
-        // SAFETY: `remaining > 0`, so an element follows the front edge; the
-        // ascent stops below the root (I4/I5); slots read are initialized.
-        unsafe {
-            while idx >= S::<K, V>::len(node) {
-                idx = S::<K, V>::parent_idx(node);
-                node = S::<K, V>::parent(node)?;
-                h += 1;
-            }
-            let kv = (&*S::<K, V>::key(node, idx), &*S::<K, V>::val(node, idx));
-            if h == 0 {
-                self.front = Some((node, idx + 1));
-            } else {
-                let mut n = S::<K, V>::edge(node, idx + 1);
-                for _ in 1..h {
-                    n = S::<K, V>::edge(n, 0);
-                }
-                self.front = Some((n, 0));
-            }
-            self.remaining -= 1;
-            Some(kv)
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
-    }
-}
-
-// -------------------------------------------------------------------- drop
-
-/// Drop every element of a detached tree and free every node, in order.
-/// Continues after a panicking element `Drop` (a second panic aborts).
-///
-/// # Safety
-/// `(root, height, len)` describe a whole tree allocated by `alloc` that
-/// nothing else references.
-unsafe fn drop_tree<K, V, A: Allocator, C: Counting>(
-    root: NodePtr,
-    height: usize,
-    len: usize,
-    alloc: &A,
-) {
-    struct Dying<'a, K, V, A: Allocator, C: Counting> {
-        front: NodePtr,
-        idx: usize,
-        remaining: usize,
-        alloc: &'a A,
-        _m: PhantomData<(K, V, C)>,
-    }
-
-    impl<K, V, A: Allocator, C: Counting> Dying<'_, K, V, A, C> {
-        unsafe fn free(&self, n: NodePtr, h: usize) {
-            // SAFETY: caller: `n` is a node of the dying tree at level `h`
-            // whose elements are all moved out.
-            unsafe {
-                let layout = if h == 0 {
-                    Plan::<K, V, C>::leaf_layout(S::<K, V>::cap(n))
-                } else {
-                    Plan::<K, V, C>::INTERNAL_LAYOUT
-                };
-                self.alloc.deallocate(n.cast(), layout);
-            }
-        }
-
-        /// Read out the next element, freeing every node the front leaves.
-        fn next(&mut self) -> Option<(K, V)> {
-            if self.remaining == 0 {
-                return None;
-            }
-            let (mut node, mut idx, mut h) = (self.front, self.idx, 0usize);
-            // SAFETY: `remaining > 0`, so an element follows; a node is freed
-            // only once the front has consumed all of its elements, and its
-            // parent link is read before the free.
-            unsafe {
-                while idx >= S::<K, V>::len(node) {
-                    let parent = S::<K, V>::parent(node)?;
-                    idx = S::<K, V>::parent_idx(node);
-                    self.free(node, h);
-                    node = parent;
-                    h += 1;
-                }
-                let k = ptr::read(S::<K, V>::key(node, idx));
-                let v = ptr::read(S::<K, V>::val(node, idx));
-                if h == 0 {
-                    self.idx = idx + 1;
-                    self.front = node;
-                } else {
-                    let mut n = S::<K, V>::edge(node, idx + 1);
-                    for _ in 1..h {
-                        n = S::<K, V>::edge(n, 0);
-                    }
-                    self.front = n;
-                    self.idx = 0;
-                }
-                self.remaining -= 1;
-                Some((k, v))
-            }
-        }
-
-        /// Free the front leaf and its ancestors (all that is left once
-        /// every element was read).
-        fn finish(&mut self) {
-            let mut node = Some(self.front);
-            let mut h = 0usize;
-            while let Some(n) = node {
-                // SAFETY: after the last element the remaining nodes are
-                // exactly the front leaf's ancestor chain; each freed once.
-                unsafe {
-                    node = S::<K, V>::parent(n);
-                    self.free(n, h);
-                }
-                h += 1;
-            }
-        }
-    }
-
-    impl<K, V, A: Allocator, C: Counting> Drop for Dying<'_, K, V, A, C> {
-        fn drop(&mut self) {
-            // Reached normally or while unwinding from a panicking element
-            // `Drop`: drop the rest, then free what is left.
-            while let Some(kv) = self.next() {
-                drop(kv);
-            }
-            self.finish();
-        }
-    }
-
-    let mut leaf = root;
-    for _ in 0..height {
-        // SAFETY: caller: live internal nodes; edge 0 exists.
-        leaf = unsafe { S::<K, V>::edge(leaf, 0) };
-    }
-    let mut dying = Dying::<K, V, A, C> {
-        front: leaf,
-        idx: 0,
-        remaining: len,
-        alloc,
-        _m: PhantomData,
-    };
-    while let Some(kv) = dying.next() {
-        drop(kv);
-    }
-    // `dying` drops here: `finish` frees the remaining spine.
-}
-
 impl<K, V, A: Allocator, C: Counting> Drop for BTreeMap<K, V, A, C> {
     fn drop(&mut self) {
         // Every element is dropped (and every node freed) here, before the
@@ -1057,14 +1539,182 @@ impl<K, V, A: Allocator, C: Counting> Drop for BTreeMap<K, V, A, C> {
 
 impl<K: fmt::Debug, V: fmt::Debug, A: Allocator, C: Counting> fmt::Debug for BTreeMap<K, V, A, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_map().entries(self.walk()).finish()
+        f.debug_map().entries(self.iter()).finish()
     }
 }
 
 impl<K: PartialEq, V: PartialEq, A: Allocator, C: Counting> PartialEq for BTreeMap<K, V, A, C> {
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && self.walk().zip(other.walk()).all(|(a, b)| a == b)
+        self.len == other.len && self.iter().zip(other.iter()).all(|(a, b)| a == b)
     }
 }
 
 impl<K: Eq, V: Eq, A: Allocator, C: Counting> Eq for BTreeMap<K, V, A, C> {}
+
+// ------------------------------------------------------------ IntoIterator
+
+impl<K, V, A: Allocator, C: Counting> IntoIterator for BTreeMap<K, V, A, C> {
+    type Item = (K, V);
+    type IntoIter = IntoIter<K, V, A, C>;
+
+    /// Consume the map, yielding its pairs in key order. Nodes are freed as
+    /// the iteration leaves them.
+    fn into_iter(self) -> IntoIter<K, V, A, C> {
+        let mut me = mem::ManuallyDrop::new(self);
+        let root = me.root.take();
+        let dying = {
+            // SAFETY: the tree is detached from `me`, which is never dropped;
+            // the iterator becomes its only owner.
+            unsafe { DyingRange::<K, V, C>::new(root, me.height, me.len) }
+        };
+        // SAFETY: `me` is never used or dropped again; its allocator moves
+        // into the iterator exactly once.
+        let alloc = unsafe { ptr::read(&me.alloc) };
+        IntoIter::new(dying, alloc)
+    }
+}
+
+impl<'a, K, V, A: Allocator, C: Counting> IntoIterator for &'a BTreeMap<K, V, A, C> {
+    type Item = (&'a K, &'a V);
+    type IntoIter = Iter<'a, K, V>;
+
+    fn into_iter(self) -> Iter<'a, K, V> {
+        self.iter()
+    }
+}
+
+impl<'a, K, V, A: Allocator, C: Counting> IntoIterator for &'a mut BTreeMap<K, V, A, C> {
+    type Item = (&'a K, &'a mut V);
+    type IntoIter = IterMut<'a, K, V>;
+
+    fn into_iter(self) -> IterMut<'a, K, V> {
+        self.iter_mut()
+    }
+}
+
+// ---------------------------------------------------------- ReservedInsert
+
+/// A map borrowed together with every node one insertion can need, from
+/// [`BTreeMap::try_reserve_insert`]. Lookups and removals work as on the
+/// map; [`Self::insert`] cannot fail. Unused nodes are freed on drop.
+pub struct ReservedInsert<'a, K, V, A: Allocator = Global, C: Counting = Plain> {
+    map: &'a mut BTreeMap<K, V, A, C>,
+    reserve: Reserve,
+}
+
+// SAFETY: like `&mut BTreeMap`; the reserved blocks are owned exclusively
+// and are freed through the map's allocator.
+unsafe impl<K: Send, V: Send, A: Allocator + Send, C: Counting> Send
+    for ReservedInsert<'_, K, V, A, C>
+{
+}
+// SAFETY: `&ReservedInsert` exposes only shared map access.
+unsafe impl<K: Sync, V: Sync, A: Allocator + Sync, C: Counting> Sync
+    for ReservedInsert<'_, K, V, A, C>
+{
+}
+
+impl<'a, K, V, A: Allocator, C: Counting> ReservedInsert<'a, K, V, A, C> {
+    fn new(map: &'a mut BTreeMap<K, V, A, C>, reserve: Reserve) -> Self {
+        Self { map, reserve }
+    }
+
+    /// The map, for reading.
+    pub fn map(&self) -> &BTreeMap<K, V, A, C> {
+        self.map
+    }
+
+    /// See [`BTreeMap::get`].
+    pub fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: ?Sized + Ord,
+    {
+        self.map.get(key)
+    }
+
+    /// See [`BTreeMap::get_mut`].
+    pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+        Q: ?Sized + Ord,
+    {
+        self.map.get_mut(key)
+    }
+
+    /// See [`BTreeMap::contains_key`].
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: ?Sized + Ord,
+    {
+        self.map.contains_key(key)
+    }
+
+    /// See [`BTreeMap::remove`]. Removal only lowers the tree, so the
+    /// reservation stays sufficient.
+    pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: ?Sized + Ord,
+    {
+        self.map.remove(key)
+    }
+
+    /// See [`BTreeMap::remove_entry`].
+    pub fn remove_entry<Q>(&mut self, key: &Q) -> Option<(K, V)>
+    where
+        K: Borrow<Q>,
+        Q: ?Sized + Ord,
+    {
+        self.map.remove_entry(key)
+    }
+
+    /// See [`BTreeMap::pop_first`].
+    pub fn pop_first(&mut self) -> Option<(K, V)> {
+        self.map.pop_first()
+    }
+
+    /// See [`BTreeMap::pop_last`].
+    pub fn pop_last(&mut self) -> Option<(K, V)> {
+        self.map.pop_last()
+    }
+
+    /// Insert `value` under `key`, using the reserved nodes; **cannot
+    /// fail**. Returns the previous value (the stored key is kept, as in
+    /// [`BTreeMap::insert`]). Consumes the guard; leftover nodes are freed.
+    pub fn insert(mut self, key: K, value: V) -> Option<V>
+    where
+        K: Ord,
+    {
+        let at = match self.map.search(&key) {
+            Some(Search::Found(n, _, i)) => {
+                // SAFETY: the slot is initialized.
+                return Some(unsafe { ptr::replace(S::<K, V>::val(n, i), value) });
+            }
+            Some(Search::GoDown(leaf, i)) => Some((leaf, i)),
+            None => None,
+        };
+        // SAFETY: `at` comes from the search above. The reservation holds a
+        // leaf and `h + 1` internal nodes for the height at reservation time;
+        // removals since then only lowered the tree (design §6.2).
+        unsafe { self.map.insert_reserved(at, key, value, &mut self.reserve) };
+        None
+    }
+}
+
+impl<K, V, A: Allocator, C: Counting> Drop for ReservedInsert<'_, K, V, A, C> {
+    fn drop(&mut self) {
+        self.reserve.release::<K, V, C, A>(&self.map.alloc);
+    }
+}
+
+impl<K: fmt::Debug, V: fmt::Debug, A: Allocator, C: Counting> fmt::Debug
+    for ReservedInsert<'_, K, V, A, C>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReservedInsert")
+            .field("map", &self.map)
+            .finish_non_exhaustive()
+    }
+}

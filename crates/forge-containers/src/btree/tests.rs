@@ -12,6 +12,7 @@ use core::alloc::Layout;
 use core::cell::{Cell, RefCell};
 use core::cmp::Ordering;
 use core::fmt::Debug;
+use core::ops::Bound;
 use core::ptr::NonNull;
 use std::collections::BTreeMap as StdMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -225,7 +226,7 @@ fn assert_same<K: MakeKey, V: Debug + PartialEq, A: Allocator, C: Counting>(
     model: &StdMap<K, V>,
 ) {
     assert_eq!(m.len(), model.len());
-    assert!(m.walk().eq(model.iter()), "contents differ from the model");
+    assert!(m.iter().eq(model.iter()), "contents differ from the model");
     assert_eq!(m.first_key_value(), model.first_key_value());
     assert_eq!(m.last_key_value(), model.last_key_value());
 }
@@ -594,14 +595,14 @@ fn over_aligned<K: MakeKey, V: Debug + PartialEq>(mkv: impl Fn(u32) -> V, keys: 
         k as *const K as usize % core::mem::align_of::<K>() == 0
             && v as *const V as usize % core::mem::align_of::<V>() == 0
     };
-    assert!(m.walk().all(|(k, v)| aligned(k, v)));
+    assert!(m.iter().all(|(k, v)| aligned(k, v)));
     for i in (0..n).step_by(2) {
         assert_eq!(m.remove(&K::mk(i)), Some(mkv(i)));
         model.remove(&K::mk(i));
     }
     check(&m);
-    assert!(m.walk().map(|(k, _)| k).eq(model.keys()));
-    assert!(m.walk().all(|(k, v)| aligned(k, v)));
+    assert!(m.iter().map(|(k, _)| k).eq(model.keys()));
+    assert!(m.iter().all(|(k, v)| aligned(k, v)));
     drop(m);
     assert_eq!(st.live.get(), 0);
 }
@@ -639,6 +640,86 @@ enum Op {
     OrInsertWith(u32, u64),
     EntryRemove(u32),
     Clear,
+    // B-3
+    Range(Bnd, Bnd, u8),
+    Retain(u64),
+    Drain(Bnd, Bnd, usize),
+    Move(u32, u32),
+    IterMix(u8),
+}
+
+/// A range bound over test keys.
+#[derive(Clone, Copy, Debug)]
+enum Bnd {
+    Inc(u32),
+    Exc(u32),
+    Unb,
+}
+
+impl Bnd {
+    fn mk<K: MakeKey>(self) -> Bound<K> {
+        match self {
+            Bnd::Inc(k) => Bound::Included(K::mk(k)),
+            Bnd::Exc(k) => Bound::Excluded(K::mk(k)),
+            Bnd::Unb => Bound::Unbounded,
+        }
+    }
+}
+
+fn as_ref_bound<K>(b: &Bound<K>) -> Bound<&K> {
+    match b {
+        Bound::Included(k) => Bound::Included(k),
+        Bound::Excluded(k) => Bound::Excluded(k),
+        Bound::Unbounded => Bound::Unbounded,
+    }
+}
+
+/// Whether `k` lies within `(lo, hi)` (never panics, unlike `std` ranges).
+fn in_bounds<K: Ord>(k: &K, lo: &Bound<K>, hi: &Bound<K>) -> bool {
+    let above = match lo {
+        Bound::Included(x) => k >= x,
+        Bound::Excluded(x) => k > x,
+        Bound::Unbounded => true,
+    };
+    let below = match hi {
+        Bound::Included(x) => k <= x,
+        Bound::Excluded(x) => k < x,
+        Bound::Unbounded => true,
+    };
+    above && below
+}
+
+/// Walk `it` taking from the front or back as the bits of `pattern` say,
+/// and check against `expect` (in order).
+fn check_mixed<T: PartialEq + Debug>(
+    mut it: impl DoubleEndedIterator<Item = T>,
+    expect: &[T],
+    pattern: u64,
+) {
+    let (mut lo, mut hi) = (0, expect.len());
+    let mut bit = 0;
+    loop {
+        let back = (pattern >> (bit % 64)) & 1 == 1;
+        bit += 1;
+        let got = if back { it.next_back() } else { it.next() };
+        match got {
+            None => {
+                assert_eq!(lo, hi, "iterator ended early");
+                assert!(it.next().is_none() && it.next_back().is_none(), "not fused");
+                return;
+            }
+            Some(x) => {
+                assert!(lo < hi, "iterator yielded too much");
+                if back {
+                    hi -= 1;
+                    assert_eq!(x, expect[hi]);
+                } else {
+                    assert_eq!(x, expect[lo]);
+                    lo += 1;
+                }
+            }
+        }
+    }
 }
 
 fn apply<K: MakeKey, A: Allocator>(
@@ -682,6 +763,68 @@ fn apply<K: MakeKey, A: Allocator>(
             m.clear();
             model.clear();
         }
+        Op::Range(lo, hi, pat) => {
+            let (lo, hi) = (lo.mk::<K>(), hi.mk::<K>());
+            let expect: Vec<_> = model
+                .iter()
+                .filter(|(k, _)| in_bounds(*k, &lo, &hi))
+                .collect();
+            let r = m.range::<K, _>((as_ref_bound(&lo), as_ref_bound(&hi)));
+            check_mixed(r, &expect, u64::from(pat) * 0x0101_0101_0101_0101);
+        }
+        Op::Retain(seed) => {
+            let keep = |v: &u64| (v ^ seed) % 3 != 0;
+            m.retain(|_, v| {
+                *v = v.wrapping_add(1);
+                keep(v)
+            });
+            model.retain(|_, v| {
+                *v = v.wrapping_add(1);
+                keep(v)
+            });
+        }
+        Op::Drain(lo, hi, take) => {
+            let (lo, hi) = (lo.mk::<K>(), hi.mk::<K>());
+            let expect: Vec<_> = model
+                .iter()
+                .filter(|(k, _)| in_bounds(*k, &lo, &hi))
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            let mut d = m.drain_range::<K, _>((as_ref_bound(&lo), as_ref_bound(&hi)));
+            assert_eq!(d.len(), expect.len());
+            let got: Vec<_> = d.by_ref().take(take).collect();
+            assert_eq!(got[..], expect[..take.min(expect.len())]);
+            drop(d);
+            for (k, _) in &expect {
+                model.remove(k);
+            }
+        }
+        Op::Move(from, to) => {
+            let mut r = m.try_reserve_insert().unwrap();
+            if let Some(v) = r.remove(&K::mk(from)) {
+                let old = r.insert(K::mk(to), v);
+                let mv = model.remove(&K::mk(from)).unwrap();
+                assert_eq!(old, model.insert(K::mk(to), mv));
+            } else {
+                assert!(!model.contains_key(&K::mk(from)));
+            }
+        }
+        Op::IterMix(pat) => {
+            let expect: Vec<_> = model.iter().collect();
+            let pat = u64::from(pat) * 0x0101_0101_0101_0101;
+            check_mixed(m.iter(), &expect, pat);
+            assert_eq!(m.iter().len(), expect.len());
+            let keys: Vec<_> = model.keys().collect();
+            check_mixed(m.keys(), &keys, !pat);
+            let vals: Vec<_> = model.values().collect();
+            check_mixed(m.values(), &vals, pat.rotate_left(3));
+            for (_, v) in m.iter_mut().rev().step_by(2) {
+                *v ^= 1;
+            }
+            for (_, v) in model.iter_mut().rev().step_by(2) {
+                *v ^= 1;
+            }
+        }
     }
 }
 
@@ -717,6 +860,19 @@ mod model {
             40 => (0..keys, any::<u64>()).prop_map(|(k, v)| Op::OrInsertWith(k, v)),
             40 => (0..keys).prop_map(Op::EntryRemove),
             1 => Just(Op::Clear),
+            20 => (bnd(keys), bnd(keys), any::<u8>()).prop_map(|(a, b, p)| Op::Range(a, b, p)),
+            2 => any::<u64>().prop_map(Op::Retain),
+            6 => (bnd(keys), bnd(keys), 0..40usize).prop_map(|(a, b, t)| Op::Drain(a, b, t)),
+            30 => (0..keys, 0..keys).prop_map(|(a, b)| Op::Move(a, b)),
+            5 => any::<u8>().prop_map(Op::IterMix),
+        ]
+    }
+
+    fn bnd(keys: u32) -> impl Strategy<Value = Bnd> {
+        prop_oneof![
+            (0..keys + 1).prop_map(Bnd::Inc),
+            (0..keys + 1).prop_map(Bnd::Exc),
+            Just(Bnd::Unb),
         ]
     }
 
@@ -764,7 +920,7 @@ fn xorshift_ops(seed: u64, n: usize, keys: u32) -> Vec<Op> {
         .map(|_| {
             let r = next();
             let k = (r >> 8) as u32 % keys;
-            match r % 20 {
+            match r % 21 {
                 0..=7 => Op::Insert(k, r),
                 8..=12 => Op::Remove(k),
                 13 => Op::Get(k),
@@ -773,6 +929,14 @@ fn xorshift_ops(seed: u64, n: usize, keys: u32) -> Vec<Op> {
                 16 => Op::PopLast,
                 17 => Op::OrInsert(k, r),
                 18 => Op::OrInsertWith(k, r),
+                19 => match (r >> 40) % 8 {
+                    0 => Op::Range(Bnd::Inc(k), Bnd::Exc((r >> 48) as u32 % keys), r as u8),
+                    1 => Op::Range(Bnd::Exc(k), Bnd::Inc((r >> 48) as u32 % keys), r as u8),
+                    2 => Op::Drain(Bnd::Inc(k), Bnd::Inc(k + 8), (r >> 50) as usize % 6),
+                    3 => Op::Retain(r),
+                    4 => Op::IterMix(r as u8),
+                    _ => Op::Move(k, (r >> 48) as u32 % keys),
+                },
                 _ => Op::EntryRemove(k),
             }
         })
@@ -1184,4 +1348,916 @@ fn layouts_match_allocations() {
     }
     drop(m);
     assert!(blocks.borrow().is_empty());
+}
+
+// ============================================================ B-3
+
+/// A `Big`-keyed map with keys `0, 2, 4, ..` (`n` of them) on a test
+/// allocator, plus the std model.
+fn even_map(n: u32) -> (Rc<State>, BTreeMap<Big, u64, TestAlloc>, StdMap<Big, u64>) {
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<_, _, _>::new_in(a);
+    let mut model = StdMap::new();
+    for i in 0..n {
+        m.insert(Big::mk(2 * i), u64::from(i)).unwrap();
+        model.insert(Big::mk(2 * i), u64::from(i));
+    }
+    (st, m, model)
+}
+
+// ------------------------------------------------------------ iterators
+
+#[test]
+fn miri_iterators() {
+    let n = if cfg!(miri) { 40 } else { 700 };
+    let (st, mut m, mut model) = even_map(n);
+    assert!(m.raw_parts().1 >= 2, "want a tree of height >= 2");
+    let expect: Vec<_> = model.iter().collect();
+    for pat in [
+        0,
+        u64::MAX,
+        0xaaaa_aaaa_aaaa_aaaa,
+        0x0f0f_0f0f_0f0f_0f0f,
+        0x1234_5678_9abc_def1,
+    ] {
+        check_mixed(m.iter(), &expect, pat);
+        check_mixed((&m).into_iter(), &expect, pat);
+    }
+    let mut it = m.iter();
+    assert_eq!(it.len(), n as usize);
+    it.next();
+    it.next_back();
+    assert_eq!(it.len(), n as usize - 2);
+    assert_eq!(it.clone().count(), n as usize - 2);
+    assert_eq!(it.size_hint(), (n as usize - 2, Some(n as usize - 2)));
+    assert_eq!(m.iter().last(), model.iter().last());
+    assert!(m.keys().eq(model.keys()));
+    assert!(m.keys().rev().eq(model.keys().rev()));
+    assert!(m.values().eq(model.values()));
+    assert!(m.values().rev().eq(model.values().rev()));
+    for (k, v) in &mut m {
+        *v += u64::from(k.0);
+    }
+    for v in m.values_mut().rev() {
+        *v *= 3;
+    }
+    for (k, v) in m.iter_mut().skip(1).step_by(3) {
+        *v ^= u64::from(k.0);
+    }
+    for (k, v) in &mut model {
+        *v += u64::from(k.0);
+    }
+    for v in model.values_mut().rev() {
+        *v *= 3;
+    }
+    for (k, v) in model.iter_mut().skip(1).step_by(3) {
+        *v ^= u64::from(k.0);
+    }
+    assert_same(&m, &model);
+    // Mixed-direction mutable iteration hands out each slot once.
+    let mut im = m.iter_mut();
+    let (a, b) = (im.next().unwrap(), im.next_back().unwrap());
+    *a.1 += 1;
+    *b.1 += 1;
+    assert_eq!(im.len(), n as usize - 2);
+    let mut vm = m.values_mut();
+    assert_eq!(vm.len(), n as usize);
+    *vm.next_back().unwrap() += 1;
+    check(&m);
+    let empty = BTreeMap::<u32, u32>::new();
+    assert_eq!(empty.iter().next(), None);
+    assert_eq!(empty.iter().next_back(), None);
+    assert_eq!(empty.range(3..).next(), None);
+    drop(m);
+    assert_eq!(st.live.get(), 0);
+}
+
+#[test]
+fn miri_into_iter() {
+    let n = if cfg!(miri) { 40 } else { 600 };
+    // Full consumption in mixed order: every pair once, every node freed.
+    for pat in [0u64, u64::MAX, 0x5555_5555_5555_5555, 0x00ff_00ff_00ff_00ff] {
+        let (st, m, model) = even_map(n);
+        let expect: Vec<_> = model.into_iter().collect();
+        let it = m.into_iter();
+        assert_eq!(it.len(), n as usize);
+        check_mixed(it, &expect, pat);
+        assert_eq!(st.live.get(), 0);
+        assert_eq!(st.handle_drops.get(), 1);
+    }
+    // Partial consumption, then drop.
+    for (front, back) in [(0, 0), (1, 0), (0, 1), (7, 9), (n as usize - 1, 0)] {
+        let (st, m, log, ok) = tracked_map(n, None);
+        let mut it = m.into_iter();
+        for i in 0..front {
+            assert_eq!(it.next().unwrap().0, i as u32);
+        }
+        for i in 0..back {
+            assert_eq!(it.next_back().unwrap().0, n - 1 - i as u32);
+        }
+        drop(it);
+        assert_each_dropped_once(&log, n);
+        assert!(ok.get(), "an element was dropped after the allocator");
+        assert_eq!(st.live.get(), 0);
+    }
+    // A panicking element `Drop` while the iterator drops the rest.
+    let (st, m, log, _) = tracked_map(n, Some(n / 2));
+    let mut it = m.into_iter();
+    drop(it.next());
+    assert!(catch_unwind(AssertUnwindSafe(move || drop(it))).is_err());
+    assert_each_dropped_once(&log, n);
+    assert_eq!(st.live.get(), 0);
+    // A panic while the caller drops a yielded pair leaves the iterator
+    // usable and droppable.
+    let (st, m, log, _) = tracked_map(n, Some(2));
+    let mut it = m.into_iter();
+    let mut seen = 0;
+    for kv in it.by_ref() {
+        seen += 1;
+        if catch_unwind(AssertUnwindSafe(move || drop(kv))).is_err() {
+            break;
+        }
+    }
+    assert_eq!(seen, 3);
+    drop(it);
+    assert_each_dropped_once(&log, n);
+    assert_eq!(st.live.get(), 0);
+    // Sets.
+    let (st, a) = test_alloc();
+    let mut s = BTreeSet::<_, _>::new_in(a);
+    for i in 0..n {
+        s.insert(Big::mk(i)).unwrap();
+    }
+    assert!(s.iter().rev().map(|k| k.0).eq((0..n).rev()));
+    assert!((&s).into_iter().map(|k| k.0).eq(0..n));
+    let mut it = s.into_iter();
+    assert_eq!(it.next_back().map(|k| k.0), Some(n - 1));
+    assert_eq!(it.len(), n as usize - 1);
+    assert!(it.map(|k| k.0).eq(0..n - 1));
+    assert_eq!(st.live.get(), 0);
+}
+
+// ------------------------------------------------------------ range
+
+/// Every bound combination around keys `0, 2, .., 2n-2`, against a filter of
+/// the model, in mixed directions. Never panics (unlike `std`).
+fn range_all_bounds(n: u32) {
+    let (_st, m, model) = even_map(n);
+    let probe = |x: u32| -> [Bnd; 3] { [Bnd::Inc(x), Bnd::Exc(x), Bnd::Unb] };
+    let top = 2 * n + 1;
+    let step = if cfg!(miri) { 7 } else { 1 };
+    for x in (0..=top).step_by(step) {
+        for y in (0..=top).step_by(step) {
+            for lo in probe(x) {
+                for hi in probe(y) {
+                    let (lo, hi) = (lo.mk::<Big>(), hi.mk::<Big>());
+                    let expect: Vec<_> = model
+                        .iter()
+                        .filter(|(k, _)| in_bounds(*k, &lo, &hi))
+                        .collect();
+                    let r = m.range::<Big, _>((as_ref_bound(&lo), as_ref_bound(&hi)));
+                    check_mixed(r, &expect, u64::from(x * 31 + y));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn miri_range_all_bounds() {
+    range_all_bounds(if cfg!(miri) { 30 } else { 90 });
+}
+
+#[test]
+fn range_bound_forms() {
+    let (_st, a) = test_alloc();
+    let mut m = BTreeMap::<Vec<u8>, u32, _>::new_in(a);
+    for i in 0..300u32 {
+        m.insert(format!("k{i:03}").into_bytes(), i).unwrap();
+    }
+    let k = |s: &str| s.as_bytes().to_vec();
+    // RangeBounds<[u8]> through `Borrow`, every std range form.
+    let lo: &[u8] = b"k010";
+    let hi: &[u8] = b"k020";
+    assert!(m
+        .range::<[u8], _>((Bound::Included(lo), Bound::Excluded(hi)))
+        .map(|(_, v)| *v)
+        .eq(10..20));
+    assert!(m
+        .range::<[u8], _>((Bound::Excluded(lo), Bound::Included(hi)))
+        .map(|(_, v)| *v)
+        .eq(11..21));
+    assert!(m.range(k("k010")..k("k020")).map(|(_, v)| *v).eq(10..20));
+    assert!(m.range(k("k010")..=k("k020")).map(|(_, v)| *v).eq(10..21));
+    assert!(m.range(..k("k003")).map(|(_, v)| *v).eq(0..3));
+    assert!(m.range(..=k("k003")).map(|(_, v)| *v).eq(0..4));
+    assert!(m.range(k("k297")..).map(|(_, v)| *v).eq(297..300));
+    assert_eq!(m.range::<Vec<u8>, _>(..).count(), 300);
+    // Where `std` panics: empty instead.
+    assert_eq!(m.range(k("k020")..k("k010")).count(), 0);
+    assert_eq!(m.range(k("k020")..=k("k010")).count(), 0);
+    assert_eq!(
+        m.range::<[u8], _>((Bound::Excluded(lo), Bound::Excluded(lo)))
+            .count(),
+        0
+    );
+    assert_eq!(
+        m.range::<[u8], _>((Bound::Excluded(lo), Bound::Included(lo)))
+            .count(),
+        0
+    );
+    assert_eq!(
+        m.range::<[u8], _>((Bound::Included(lo), Bound::Excluded(lo)))
+            .count(),
+        0
+    );
+    assert_eq!(
+        m.range::<[u8], _>((Bound::Included(lo), Bound::Included(lo)))
+            .count(),
+        1
+    );
+    let hole: &[u8] = b"k0105";
+    assert_eq!(
+        m.range::<[u8], _>((Bound::Excluded(hole), Bound::Excluded(hole)))
+            .count(),
+        0
+    );
+    assert_eq!(
+        m.range::<[u8], _>((Bound::Included(hole), Bound::Included(lo)))
+            .count(),
+        0
+    );
+    // Set ranges.
+    let (_st, a) = test_alloc();
+    let mut s = BTreeSet::<_, _>::new_in(a);
+    for i in 0..200u32 {
+        s.insert(i * 3).unwrap();
+    }
+    assert!(s.range(10..=30).copied().eq((12..=30).step_by(3)));
+    assert!(s.range(10..=30).rev().copied().eq((12..=30)
+        .step_by(3)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()));
+    #[allow(clippy::reversed_empty_ranges)] // the point: no panic
+    let reversed = 30..10;
+    assert_eq!(s.range(reversed).count(), 0);
+}
+
+std::thread_local! {
+    static LIE: Cell<u64> = const { Cell::new(1) };
+}
+
+/// A key whose `Ord` answers at random: ranges and removals must stay
+/// memory-safe and terminate.
+#[derive(Clone, Debug)]
+struct Liar(u32);
+
+impl PartialEq for Liar {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o) == Ordering::Equal
+    }
+}
+impl Eq for Liar {}
+impl PartialOrd for Liar {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Liar {
+    fn cmp(&self, o: &Self) -> Ordering {
+        LIE.with(|c| {
+            if c.get() == 0 {
+                return self.0.cmp(&o.0);
+            }
+            let mut x = c.get();
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            c.set(x);
+            match x % 3 {
+                0 => Ordering::Less,
+                1 => Ordering::Equal,
+                _ => Ordering::Greater,
+            }
+        })
+    }
+}
+
+#[test]
+fn miri_lying_ord_range_and_drain() {
+    let n = if cfg!(miri) { 40 } else { 500 };
+    let rounds = if cfg!(miri) { 12 } else { 400 };
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<_, _, _>::new_in(a);
+    LIE.with(|c| c.set(0));
+    for i in 0..n {
+        m.insert(Liar(i), i).unwrap();
+    }
+    for seed in 1..=rounds {
+        LIE.with(|c| c.set(seed * 0x9e37_79b9));
+        let (x, y) = (Liar(seed as u32 % n), Liar((seed as u32 * 7) % n));
+        let bounds = [
+            (Bound::Included(&x), Bound::Included(&y)),
+            (Bound::Excluded(&x), Bound::Excluded(&y)),
+            (Bound::Included(&x), Bound::Excluded(&x)),
+            (Bound::Unbounded, Bound::Excluded(&y)),
+        ];
+        for b in bounds {
+            let r = m.range::<Liar, _>(b);
+            let fwd = r.clone().count();
+            let back = r.rev().count();
+            assert_eq!(fwd, back);
+            assert!(fwd <= m.len());
+        }
+        if seed % 3 == 0 {
+            let before = m.len();
+            let d = m.drain_range::<Liar, _>((Bound::Included(&x), Bound::Included(&y)));
+            let k = d.len();
+            drop(d);
+            assert_eq!(m.len(), before - k);
+        }
+        LIE.with(|c| c.set(0));
+        // Shape invariants hold even though order may now be scrambled.
+        assert_eq!(m.iter().count(), m.len());
+        assert_eq!(m.iter().rev().count(), m.len());
+    }
+    drop(m);
+    assert_eq!(st.live.get(), 0);
+}
+
+// ------------------------------------------------------------ retain / drain_range
+
+#[test]
+fn miri_retain() {
+    let n = if cfg!(miri) { 60 } else { 900 };
+    for modulus in [1u32, 2, 3, 7, n + 1] {
+        let (st, mut m, mut model) = even_map(n);
+        m.retain(|k, v| {
+            *v += 1;
+            k.0 % (2 * modulus) != 0
+        });
+        model.retain(|k, v| {
+            *v += 1;
+            k.0 % (2 * modulus) != 0
+        });
+        check(&m);
+        assert_same(&m, &model);
+        m.retain(|_, _| false);
+        assert!(m.is_empty());
+        assert_eq!(st.live.get(), 0, "retain(false) frees every node");
+    }
+    // Predicate panics: rejected-so-far removed, the rest kept, valid.
+    let (_st, mut m, mut model) = even_map(n);
+    let mut calls = 0;
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        m.retain(|k, _| {
+            calls += 1;
+            if calls == n / 2 {
+                panic!("predicate");
+            }
+            k.0 % 4 != 0
+        })
+    }));
+    assert!(r.is_err());
+    let mut seen = 0;
+    model.retain(|k, _| {
+        seen += 1;
+        seen >= n / 2 || k.0 % 4 != 0
+    });
+    check(&m);
+    assert_same(&m, &model);
+    // An element `Drop` panics inside retain: the map stays valid; every
+    // element is dropped exactly once in the end.
+    let (st, mut m, log, _) = tracked_map(n, Some(n / 3));
+    assert!(catch_unwind(AssertUnwindSafe(|| m.retain(|k, _| k % 2 == 1))).is_err());
+    check(&m);
+    assert!(m.keys().all(|k| k % 2 == 1 || *k > n / 3));
+    drop(m);
+    assert_each_dropped_once(&log, n);
+    assert_eq!(st.live.get(), 0);
+    // Sets.
+    let (_st, a) = test_alloc();
+    let mut s = BTreeSet::<_, _>::new_in(a);
+    for i in 0..n {
+        s.insert(Big::mk(i)).unwrap();
+    }
+    s.retain(|k| k.0 % 5 == 0);
+    check(s.as_map());
+    assert!(s.iter().map(|k| k.0).eq((0..n).step_by(5)));
+}
+
+#[test]
+fn miri_drain_range() {
+    let n = if cfg!(miri) { 60 } else { 900 };
+    let cuts = [
+        (0, 0),
+        (0, 2 * n),
+        (1, 9),
+        (10, 2 * n - 10),
+        (n, n + 1),
+        (2 * n - 3, 4 * n),
+    ];
+    for (lo, hi) in cuts {
+        for take in [0usize, 1, 5, usize::MAX] {
+            let (st, mut m, mut model) = even_map(n);
+            let want: Vec<_> = model
+                .range(Big::mk(lo)..Big::mk(hi))
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            let mut d = m.drain_range(Big::mk(lo)..Big::mk(hi));
+            assert_eq!(d.len(), want.len());
+            let got: Vec<_> = d.by_ref().take(take).collect();
+            assert_eq!(got[..], want[..take.min(want.len())]);
+            drop(d);
+            for (k, _) in &want {
+                model.remove(k);
+            }
+            check(&m);
+            assert_same(&m, &model);
+            if m.is_empty() {
+                assert_eq!(st.live.get(), 0);
+            }
+        }
+    }
+    // Reversed bounds: empty, no panic.
+    let (_st, mut m, model) = even_map(n);
+    assert_eq!(m.drain_range(Big::mk(9)..Big::mk(3)).count(), 0);
+    assert_same(&m, &model);
+    // `mem::forget` leaves a valid map holding the rest of the range.
+    let (_st, mut m, mut model) = even_map(n);
+    let mut d = m.drain_range(Big::mk(4)..Big::mk(40));
+    let first = d.next().unwrap();
+    core::mem::forget(d);
+    model.remove(&first.0);
+    check(&m);
+    assert_same(&m, &model);
+    // A panicking element `Drop` while the iterator drops the rest: the rest
+    // is still removed; every element dropped exactly once.
+    let (st, mut m, log, _) = tracked_map(n, Some(n / 2));
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let mut d = m.drain_range(n / 4..3 * n / 4);
+        drop(d.next());
+        drop(d);
+    }));
+    assert!(r.is_err());
+    check(&m);
+    assert!(m.keys().copied().eq((0..n / 4).chain(3 * n / 4..n)));
+    drop(m);
+    assert_each_dropped_once(&log, n);
+    assert_eq!(st.live.get(), 0);
+    // Sets.
+    let (_st, a) = test_alloc();
+    let mut s = BTreeSet::<_, _>::new_in(a);
+    for i in 0..n {
+        s.insert(i).unwrap();
+    }
+    let mut d = s.drain_range(10..20);
+    assert_eq!(d.next(), Some(10));
+    drop(d);
+    assert!(s.iter().copied().eq((0..10).chain(20..n)));
+}
+
+// ------------------------------------------------------------ try_clone
+
+/// Node shape (level, len, cap of every node in pre-order) and contents.
+fn shape<K: Clone, V: Clone, A: Allocator, C: Counting>(
+    m: &BTreeMap<K, V, A, C>,
+) -> (Vec<[usize; 3]>, Vec<(K, V)>) {
+    let fp = fingerprint(m);
+    (
+        fp.nodes.iter().map(|n| [n[1], n[2], n[3]]).collect(),
+        fp.kvs,
+    )
+}
+
+std::thread_local! {
+    static CLONE_FUSE: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+/// A value whose `Clone` panics when the fuse runs out.
+#[derive(Debug, PartialEq)]
+struct Fuse(u64);
+
+impl Clone for Fuse {
+    fn clone(&self) -> Self {
+        CLONE_FUSE.with(|f| {
+            let left = f.get();
+            if left == 0 {
+                panic!("Clone fuse");
+            }
+            f.set(left - 1);
+        });
+        Fuse(self.0)
+    }
+}
+
+#[test]
+fn miri_try_clone() {
+    let n = if cfg!(miri) { 40 } else { 500 };
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<_, _, _>::new_in(a);
+    for i in 0..n {
+        m.insert(Big::mk(i * 7 % n), Fuse(u64::from(i))).unwrap();
+    }
+    for i in (0..n).step_by(3) {
+        m.remove(&Big::mk(i));
+    }
+    let before = fingerprint(&m);
+    let live = st.live.get();
+    let c = m.try_clone().unwrap();
+    check(&c);
+    assert_eq!(shape(&c), shape(&m), "same shape and contents");
+    assert_eq!(st.live.get(), 2 * live);
+    drop(c);
+    // Allocation failure at every point: source untouched, nothing leaked.
+    let mut fails = 0;
+    for budget in 0.. {
+        st.budget.set(Some(budget));
+        let r = m.try_clone();
+        st.budget.set(None);
+        match r {
+            Err(AllocError) => {
+                fails += 1;
+                assert_eq!(st.live.get(), live, "partial clone freed");
+            }
+            Ok(c) => {
+                assert_eq!(budget, live, "a clone allocates one block per node");
+                assert_eq!(shape(&c), shape(&m));
+                break;
+            }
+        }
+    }
+    assert_eq!(fails, live);
+    // `Clone` panics at every point: same.
+    let step = if cfg!(miri) { 7 } else { 1 };
+    for fuse in (0..2 * n as usize).step_by(step) {
+        CLONE_FUSE.with(|f| f.set(fuse));
+        let r = catch_unwind(AssertUnwindSafe(|| m.try_clone()));
+        CLONE_FUSE.with(|f| f.set(usize::MAX));
+        if r.is_err() {
+            assert_eq!(st.live.get(), live);
+        }
+    }
+    assert_eq!(fingerprint(&m), before);
+    // Empty map and set.
+    let (st2, a2) = test_alloc();
+    let e = BTreeMap::<u32, u32, _>::new_in(a2);
+    let c = e.try_clone().unwrap();
+    assert!(c.is_empty());
+    assert_eq!(st2.live.get(), 0);
+    let (_st3, a3) = test_alloc();
+    let mut s = BTreeSet::<_, _>::new_in(a3);
+    for i in 0..n {
+        s.insert(i).unwrap();
+    }
+    assert!(s.try_clone().unwrap() == s);
+}
+
+// ------------------------------------------------------------ from_iter / extend
+
+/// Key compared by `.0` only; `.1` tells duplicates apart.
+#[derive(Clone, Debug)]
+struct Tagged(u32, u32);
+impl PartialEq for Tagged {
+    fn eq(&self, o: &Self) -> bool {
+        self.0 == o.0
+    }
+}
+impl Eq for Tagged {}
+impl PartialOrd for Tagged {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Tagged {
+    fn cmp(&self, o: &Self) -> Ordering {
+        self.0.cmp(&o.0)
+    }
+}
+
+#[test]
+fn miri_try_from_iter_in_and_try_extend() {
+    let n = if cfg!(miri) { 40 } else { 400 };
+    // Last pair wins, key and value.
+    let (st, a) = test_alloc();
+    let items = (0..3 * n).map(|i| (Tagged(i % n, i), i));
+    let m = BTreeMap::<_, _, _>::try_from_iter_in(items, a).unwrap();
+    check(&m);
+    assert_eq!(m.len(), n as usize);
+    for (k, v) in &m {
+        assert_eq!(k.1, k.0 + 2 * n, "last key kept");
+        assert_eq!(*v, k.0 + 2 * n, "last value kept");
+    }
+    drop(m);
+    assert_eq!(st.live.get(), 0);
+    // All-or-nothing under allocation failure.
+    let (st, a) = test_alloc();
+    st.budget.set(Some(3));
+    let r = BTreeMap::<_, _, _>::try_from_iter_in((0..n).map(|i| (Big::mk(i), i)), a);
+    assert!(r.is_err());
+    assert_eq!(st.live.get(), 0, "partial tree freed");
+    assert_eq!(st.handle_drops.get(), 1);
+    // Sets: last element wins.
+    let (_st, a) = test_alloc();
+    let s = BTreeSet::<_, _>::try_from_iter_in((0..2 * n).map(|i| Tagged(i % n, i)), a).unwrap();
+    assert!(s.iter().all(|k| k.1 == k.0 + n));
+    // try_extend: prefix semantics.
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<_, _, _>::new_in(a);
+    m.try_extend((0..n).map(|i| (Big::mk(i), i))).unwrap();
+    let live = st.live.get();
+    st.budget.set(Some(1));
+    let err = m
+        .try_extend((n..10 * n).map(|i| (Big::mk(i), i)))
+        .unwrap_err();
+    st.budget.set(None);
+    let (k, v) = err.into_inner();
+    check(&m);
+    assert!(m.len() > n as usize, "prefix kept");
+    assert_eq!(
+        k.0,
+        n + (m.len() as u32 - n),
+        "the first rejected item comes back"
+    );
+    assert_eq!(v, k.0);
+    assert!(st.live.get() > live);
+    let mut s = BTreeSet::new();
+    s.try_extend([3, 1, 2, 3]).unwrap();
+    assert!(s.iter().copied().eq(1..=3));
+}
+
+// ------------------------------------------------------------ try_reserve_insert
+
+#[test]
+fn miri_try_reserve_insert() {
+    let n = if cfg!(miri) { 60 } else { 700 };
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<_, _, _>::new_in(a);
+    let mut model = StdMap::new();
+    // Grow the tree one key at a time; at each size, every insert position
+    // must succeed with zero further allocations after the reservation.
+    let probes_per_size = if cfg!(miri) { 3 } else { 12 };
+    for i in 0..n {
+        let key = (i * 37) % n * 2;
+        for p in 0..probes_per_size {
+            let probe = ((key + 1 + p * 2 * (n / probes_per_size)) % (2 * n)) | 1;
+            let live = st.live.get();
+            let r = m.try_reserve_insert().unwrap();
+            st.budget.set(Some(0));
+            assert_eq!(r.insert(Big::mk(probe), 0), None);
+            st.budget.set(None);
+            check(&m);
+            assert!(st.live.get() >= live);
+            assert_eq!(m.remove(&Big::mk(probe)), Some(0));
+        }
+        m.insert(Big::mk(key), u64::from(i)).unwrap();
+        model.insert(Big::mk(key), u64::from(i));
+    }
+    let usage = m.node_usage();
+    assert_eq!(st.live.get(), usage.leaves + usage.internals);
+    // Remove, then re-insert under another key, with no allocation possible.
+    for i in 0..n {
+        let (from, to) = (i * 2, 4 * n + i);
+        let mut r = m.try_reserve_insert().unwrap();
+        st.budget.set(Some(0));
+        let v = r.remove(&Big::mk(from)).unwrap();
+        assert!(r.contains_key(&Big::mk(from + 2)) || from + 2 >= 2 * n);
+        assert_eq!(r.get(&Big::mk(to)), None);
+        assert_eq!(r.insert(Big::mk(to), v), None);
+        st.budget.set(None);
+        let mv = model.remove(&Big::mk(from)).unwrap();
+        model.insert(Big::mk(to), mv);
+        check(&m);
+    }
+    assert_same(&m, &model);
+    let usage = m.node_usage();
+    assert_eq!(
+        st.live.get(),
+        usage.leaves + usage.internals,
+        "unused reservation freed"
+    );
+    // Emptying the tree inside the guard: the reserved leaf becomes the root.
+    let mut r = m.try_reserve_insert().unwrap();
+    while r.pop_first().is_some() {}
+    st.budget.set(Some(0));
+    assert_eq!(r.insert(Big::mk(1), 1), None);
+    st.budget.set(None);
+    assert_eq!(m.len(), 1);
+    assert_eq!(st.live.get(), 1);
+    // Existing key: value replaced, stored key kept.
+    let r = m.try_reserve_insert().unwrap();
+    assert_eq!(r.insert(Big::mk(1), 2), Some(1));
+    // Reservation failure leaves the map unchanged and leaks nothing.
+    for i in 0..n {
+        m.insert(Big::mk(i), 0).unwrap();
+    }
+    let before = fingerprint(&m);
+    let live = st.live.get();
+    for budget in 0..=m.raw_parts().1 {
+        st.budget.set(Some(budget));
+        assert!(m.try_reserve_insert().is_err());
+        st.budget.set(None);
+        assert_eq!(st.live.get(), live);
+        assert_eq!(fingerprint(&m), before);
+    }
+    // Dropping an unused guard frees the reservation.
+    drop(m.try_reserve_insert().unwrap());
+    assert_eq!(st.live.get(), live);
+    // Sets.
+    let (st, a) = test_alloc();
+    let mut s = BTreeSet::<_, _>::new_in(a);
+    for i in 0..n {
+        s.insert(i).unwrap();
+    }
+    let mut r = s.try_reserve_insert().unwrap();
+    st.budget.set(Some(0));
+    assert_eq!(r.take(&5), Some(5));
+    assert!(!r.contains(&5));
+    assert!(r.remove(&6));
+    assert_eq!(r.get(&7), Some(&7));
+    assert_eq!(r.pop_first(), Some(0));
+    assert_eq!(r.pop_last(), Some(n - 1));
+    assert!(r.insert(5000));
+    st.budget.set(None);
+    check(s.as_map());
+    assert!(s.contains(&5000) && !s.contains(&5));
+}
+
+// ------------------------------------------------------------ heap_bytes
+
+#[test]
+fn miri_node_usage_counts_live_blocks() {
+    let n = if cfg!(miri) { 60 } else { 2000 };
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<_, _, _>::new_in(a);
+    let class = |l: NonZeroLayout| l.size().get();
+    assert_eq!(m.heap_bytes(class), 0);
+    assert_eq!(m.node_usage().leaf_layout, None);
+    for i in 0..n {
+        m.insert(Big::mk(i * 13 % n), i).unwrap();
+        if i % 7 == 0 {
+            let u = m.node_usage();
+            assert_eq!(u.leaves + u.internals, st.live.get());
+        }
+    }
+    for i in 0..n {
+        if i % 3 != 0 {
+            m.remove(&Big::mk(i));
+        }
+        if i % 11 == 0 {
+            let u = m.node_usage();
+            assert_eq!(u.leaves + u.internals, st.live.get());
+            assert_eq!(
+                m.heap_bytes(class),
+                u.leaves * Plan::<Big, u32, Plain>::LEAF_LAYOUT.size().get()
+                    + u.internals * Plan::<Big, u32, Plain>::INTERNAL_LAYOUT.size().get()
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn heap_bytes_matches_span_heap_in_use() {
+    use forge_alloc::{HeapPages, SpanHeap};
+    let hp = HeapPages::new();
+    let heap = SpanHeap::new(&hp);
+    let class =
+        |l: NonZeroLayout| SpanHeap::<&HeapPages>::class_size(l).expect("node fits a size class");
+    fn churn<K: MakeKey, V: Clone, P: forge_alloc_core::PageSource>(
+        heap: &SpanHeap<P>,
+        keys: u32,
+        v: V,
+        class: &dyn Fn(NonZeroLayout) -> usize,
+    ) {
+        let base = heap.stats().in_use;
+        let mut m = BTreeMap::<K, V, _>::new_in(heap.clone());
+        for i in 0..6000u32 {
+            let k = (i.wrapping_mul(0x9e37_79b9) >> 18) % keys;
+            m.insert(K::mk(k), v.clone()).unwrap();
+            if i % 97 == 0 {
+                assert_eq!(m.heap_bytes(class), heap.stats().in_use - base);
+            }
+        }
+        for i in 0..6000u32 {
+            let k = (i.wrapping_mul(0x9e37_79b9) >> 18) % keys;
+            if i % 4 != 0 {
+                m.remove(&K::mk(k));
+            }
+            if i % 89 == 0 {
+                assert_eq!(m.heap_bytes(class), heap.stats().in_use - base);
+            }
+        }
+        let c = m.try_clone().unwrap();
+        assert_eq!(
+            c.heap_bytes(class) + m.heap_bytes(class),
+            heap.stats().in_use - base
+        );
+        drop(c);
+        m.retain(|_, _| false);
+        assert_eq!(heap.stats().in_use, base);
+    }
+    churn::<u32, u64, _>(&heap, 1 << 14, 0, &class);
+    churn::<Big, [u8; 24], _>(&heap, 1 << 14, [0; 24], &class);
+    churn::<u8, (), _>(&heap, 256, (), &class);
+    let mut s = BTreeSet::<u64, _>::new_in(heap.clone());
+    for i in 0..3000 {
+        s.insert(i).unwrap();
+    }
+    assert_eq!(s.heap_bytes(class), heap.stats().in_use);
+}
+
+// ------------------------------------------------------------ auto traits / variance
+
+#[test]
+fn auto_traits_match_std() {
+    use super::map::{
+        DrainRange, IntoIter, Iter, IterMut, Keys, Range, ReservedInsert, Values, ValuesMut,
+    };
+    use super::{OccupiedEntry, VacantEntry};
+    fn send<T: Send>() {}
+    fn sync<T: Sync>() {}
+    type G = super::Global;
+    send::<BTreeMap<u32, String, G>>();
+    sync::<BTreeMap<u32, String, G>>();
+    send::<Iter<'_, u32, String>>();
+    sync::<Iter<'_, u32, String>>();
+    send::<IterMut<'_, u32, String>>();
+    sync::<IterMut<'_, u32, String>>();
+    send::<Keys<'_, u32, String>>();
+    send::<Values<'_, u32, String>>();
+    send::<ValuesMut<'_, u32, String>>();
+    send::<Range<'_, u32, String>>();
+    sync::<Range<'_, u32, String>>();
+    send::<IntoIter<u32, String, G>>();
+    sync::<IntoIter<u32, String, G>>();
+    send::<DrainRange<'_, u32, String, G>>();
+    sync::<DrainRange<'_, u32, String, G>>();
+    send::<ReservedInsert<'_, u32, String, G>>();
+    sync::<ReservedInsert<'_, u32, String, G>>();
+    send::<Entry<'_, u32, String, G, Plain>>();
+    sync::<Entry<'_, u32, String, G, Plain>>();
+    send::<VacantEntry<'_, u32, String, G, Plain>>();
+    send::<OccupiedEntry<'_, u32, String, G, Plain>>();
+    send::<super::set::Iter<'_, u32>>();
+    send::<super::set::IntoIter<u32, G>>();
+    send::<super::set::Range<'_, u32>>();
+    send::<super::set::DrainRange<'_, u32, G>>();
+    send::<super::set::ReservedInsert<'_, u32, G>>();
+    // `IterMut` is `Send` for `Send` (not `Sync`) values, like std.
+    send::<IterMut<'_, u32, Cell<u32>>>();
+    send::<IntoIter<u32, Cell<u32>, G>>();
+}
+
+#[test]
+fn variance() {
+    use super::map::{IntoIter, Iter, Keys, Range, Values};
+    fn map<'a>(m: BTreeMap<&'static str, &'static str>) -> BTreeMap<&'a str, &'a str> {
+        m
+    }
+    fn set<'a>(s: BTreeSet<&'static str>) -> BTreeSet<&'a str> {
+        s
+    }
+    fn iter<'a, 'b>(i: Iter<'a, &'static str, &'static str>) -> Iter<'a, &'b str, &'b str> {
+        i
+    }
+    fn keys<'a, 'b>(i: Keys<'a, &'static str, ()>) -> Keys<'a, &'b str, ()> {
+        i
+    }
+    fn values<'a, 'b>(i: Values<'a, (), &'static str>) -> Values<'a, (), &'b str> {
+        i
+    }
+    fn range<'a, 'b>(i: Range<'a, &'static str, &'static str>) -> Range<'a, &'b str, &'b str> {
+        i
+    }
+    fn into_iter<'a>(i: IntoIter<&'static str, &'static str>) -> IntoIter<&'a str, &'a str> {
+        i
+    }
+    fn set_iter<'a, 'b>(i: super::set::Iter<'a, &'static str>) -> super::set::Iter<'a, &'b str> {
+        i
+    }
+    let mut m = BTreeMap::new();
+    m.insert("a", "b").unwrap();
+    assert_eq!(iter(m.iter()).count(), 1);
+    assert_eq!(range(m.range::<&str, _>(..)).count(), 1);
+    assert_eq!(map(m).len(), 1);
+    let s = set(BTreeSet::new());
+    assert_eq!(set_iter(s.iter()).count(), 0);
+    let _ = (keys, values, into_iter);
+}
+
+/// Review R-4: layout arithmetic is checked. (A type large enough to
+/// overflow at `MIN_CAP` exists only on 32-bit targets, where the check makes
+/// it a compile-time error; here the helpers are driven directly.)
+#[test]
+#[should_panic(expected = "node layout overflows usize")]
+fn layout_arithmetic_is_checked_leaf() {
+    let _ = S::<u64, u64>::leaf_size(usize::MAX / 16);
+}
+
+#[test]
+#[should_panic(expected = "node layout overflows usize")]
+fn layout_arithmetic_is_checked_internal() {
+    let _ = S::<u8, [u8; 3]>::internal_size(usize::MAX / 4);
 }

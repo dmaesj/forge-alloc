@@ -35,6 +35,29 @@ pub struct OccupiedEntry<'a, K, V, A: Allocator, C: Counting> {
     idx: usize,
 }
 
+// SAFETY (review R-1): an entry is a `&mut BTreeMap` plus a position inside
+// that same tree (and, if vacant, an owned key), so it is `Send`/`Sync`
+// exactly when `&mut BTreeMap` is. `Entry` follows from its variants.
+unsafe impl<K: Send, V: Send, A: Allocator + Send, C: Counting> Send
+    for VacantEntry<'_, K, V, A, C>
+{
+}
+// SAFETY: as above.
+unsafe impl<K: Sync, V: Sync, A: Allocator + Sync, C: Counting> Sync
+    for VacantEntry<'_, K, V, A, C>
+{
+}
+// SAFETY: as above.
+unsafe impl<K: Send, V: Send, A: Allocator + Send, C: Counting> Send
+    for OccupiedEntry<'_, K, V, A, C>
+{
+}
+// SAFETY: as above.
+unsafe impl<K: Sync, V: Sync, A: Allocator + Sync, C: Counting> Sync
+    for OccupiedEntry<'_, K, V, A, C>
+{
+}
+
 impl<'a, K: Ord, V, A: Allocator, C: Counting> Entry<'a, K, V, A, C> {
     /// The entry's key.
     pub fn key(&self) -> &K {
@@ -128,16 +151,9 @@ impl<'a, K: Ord, V, A: Allocator, C: Counting> VacantEntry<'a, K, V, A, C> {
     /// If a node allocation fails, the map is unchanged and the key and
     /// `value` come back in the error.
     pub fn insert(self, value: V) -> Result<&'a mut V, InsertError<(K, V)>> {
-        let mut res = match self.map.reserve_for(self.at) {
-            Ok(r) => r,
-            Err(_) => return Err(InsertError::new((self.key, value))),
-        };
-        let map = self.map;
-        // SAFETY: `at` came from the search in `entry`, the map has not been
-        // mutated since (it is borrowed by this entry), and `res` was
-        // reserved for exactly this position.
-        let (n, i) = unsafe { map.insert_reserved(self.at, self.key, value, &mut res) };
-        res.release::<K, V, C, A>(map.allocator());
+        // SAFETY: `at` came from the search in `entry` and the map has not
+        // been mutated since (it is borrowed by this entry).
+        let (n, i) = unsafe { self.map.insert_vacant(self.at, self.key, value)? };
         // SAFETY: the slot was just initialized; the `&'a mut` borrow of the
         // map is consumed, so the reference is unique for `'a`.
         Ok(unsafe { &mut *Slots::<K, V>::val(n, i) })

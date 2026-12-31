@@ -885,6 +885,98 @@ drop; frees use the exact allocation layout; `[u8]` and `dyn Trait` queries;
 the plan-capacity rows of §4.5. Tests named `miri_*` (and the small unit
 tests) are sized for Miri and were run one at a time.
 
+### 13.2 B-3 implementation notes (2026-12-30)
+
+New files: `raw.rs` (leaf-edge navigation and the dying traversal),
+`iter.rs` (map iterators and `DrainRange`), `compile_tests.rs` (doctests,
+`cfg(doctest)` only). `btree::map` and `btree::set` are now public modules
+holding the iterator and guard types (as in `std::collections::btree_map` /
+`btree_set`); `BTreeMap`, `BTreeSet`, `NodeUsage` and the entry types are
+also re-exported from `btree`. As designed, with these specifics:
+
+- **Positions** are leaf edges `(leaf, idx)`. Each gap of the in-order
+  sequence has exactly one, so `front == back` ends a walk without `Ord`.
+  The handles descend eagerly: `iter()` is O(height), not O(1) as §7.1 says.
+  This does not change asymptotics and keeps the handle types plain `Copy`.
+- **`range`** descends with both bounds at once (§6.5). Within one node a
+  bound is located as "inside edge e", "just before element i" or "just
+  after element i"; these have a total order, so reversed bounds are found
+  at the first node where the bounds diverge and give an empty range. Below
+  that node each bound descends alone, and subtree order keeps
+  `front <= back` even if `Ord` lies. Never panics. Tested on every
+  bound-kind combination around every key, and with an `Ord` that answers at
+  random (Miri).
+- **Tracked removal** (`remove_kv_tracking`, used by `retain` and
+  `drain_range`): only the leaf-level rebalance step moves elements between
+  leaves. Higher levels move whole subtrees, which leaves leaf edges intact.
+  So the tracked edge is remapped once (`remap_leaf_edge`, mirroring
+  `rebalance`'s merge, rotate-left and rotate-right choices), and it becomes
+  `None` when the tree empties.
+- `drain_range` counts the range once up front (pure navigation, no `Ord`),
+  then removes `count` elements from the tracked front. So `DrainRange` is
+  `ExactSizeIterator`. It is forward-only, as §6.6 specifies.
+- `try_clone` clones bottom-up: each subtree is built in isolation under a
+  guard that owns the partial subtree (with `len` and edges kept consistent)
+  and takes it apart with the dying traversal on error or panic. Nothing is
+  attached to a parent until it is complete. It needs `A: Clone + MoveStable`
+  (`MoveStable` because it builds a new tree, D1).
+- `try_from_iter_in` uses `replace_entry` per item (last pair wins, key and
+  value). The O(1) append fast path of §6.3 is left to B-5 with the append
+  split.
+- `try_reserve_insert` reserves 1 leaf, plus `height + 1` internal nodes if
+  the tree is non-empty. `ReservedInsert` offers `map`, `get`, `get_mut`,
+  `contains_key`, `remove`, `remove_entry`, `pop_first`, `pop_last` and
+  `insert(self, ..) -> Option<V>`. The set variant offers `contains`, `get`,
+  `remove`, `take`, `pop_first`, `pop_last` and `insert(self, k) -> bool`.
+- `heap_bytes(class)` and `node_usage()` share one walk over internal nodes;
+  leaves are counted from the bottom internal level's edges.
+- `IntoIter`, `clear` and `Drop` share one dying traversal (`DyingRange`),
+  which replaces B-2's `drop_tree`. It is double-ended and frees a node when
+  either end leaves it.
+- Review fixes: **R-1** `Entry` / `VacantEntry` / `OccupiedEntry` are
+  `Send`/`Sync` exactly when `&mut BTreeMap` is. New iterators mirror std:
+  `Iter` / `Range` / `Keys` / `Values` need `Sync` elements; `IterMut` /
+  `ValuesMut` / `IntoIter` need `Send` elements for `Send`. `DrainRange` and
+  `ReservedInsert` follow `&mut BTreeMap`. **R-2** `replace_entry` (and
+  `insert`, `VacantEntry::insert`) share `insert_vacant`, which reuses the
+  one search position. **R-4** node sizes are computed with checked
+  arithmetic (`ck_add` / `ck_mul` / `ck_round_up`, message "node layout
+  overflows usize"). It runs in const evaluation, so an oversized `K`/`V`
+  becomes a compile-time error. This is reachable only on 32-bit targets,
+  because rustc limits type sizes on 64-bit. The runtime slot offsets stay
+  unchecked: each one is below a size validated this way. **R-3** (debug
+  node-kind marker) is not done. It would change the header, and so the
+  capacity tables, between debug and release builds.
+- Variance as §7.2. `IterMut` is invariant in `K` too (as std, because of
+  `PhantomData<&'a mut (K, V)>`).
+
+Tests added: the model proptests gained `Range` (mixed front/back against a
+filter of the model), `Retain`, `Drain` (partial take, then drop), `Move`
+(`try_reserve_insert` remove + insert) and `IterMix`. There are also
+dedicated tests:
+
+- iterators in mixed directions, `ExactSize`, `iter_mut` / `values_mut`;
+- `into_iter` full, partial and panicking (every element dropped once,
+  elements before the allocator, every node freed);
+- all range bound combinations, including `(Bound<&[u8]>, Bound<&[u8]>)`;
+- a lying `Ord`;
+- `retain` with a panicking predicate and a panicking `Drop`;
+- `drain_range` partial, forgotten, reversed and with a panicking `Drop`;
+- `try_clone` with every allocation refused and every `Clone` panicking;
+- `try_from_iter_in` duplicates and all-or-nothing;
+- `try_extend` prefix;
+- `try_reserve_insert` at every size, with insertion under a zero
+  allocation budget, emptying inside the guard, and every reservation
+  failure;
+- `node_usage` against live blocks, and `heap_bytes` equal to the
+  `SpanHeap` `in_use` delta (with `SpanHeap::class_size`) through churn,
+  clone and retain;
+- auto-trait assertions, and variance (positive tests plus compile-fail
+  doctests, including dropck).
+
+Deferred: `range_mut` (non-goal); the `Iter` lazy descent; the
+`try_from_iter_in` append fast path (B-5); R-3.
+
 ## 14. Reconciliation with `BTREE_API_SUBSET_DETERM.md`
 
 | Old subset doc (2026-12-29) | This design | Winner |

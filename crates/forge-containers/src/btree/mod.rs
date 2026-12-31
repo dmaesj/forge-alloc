@@ -13,7 +13,13 @@
 //!   [`AllocError`] with `?`.
 //! - The `entry` call itself never allocates; `or_insert*` / `or_default` /
 //!   `VacantEntry::insert` do, fallibly.
-//! - No `Clone`, `FromIterator` or `Extend` impls.
+//! - No `Clone`, `FromIterator` or `Extend` impls: `try_clone`,
+//!   `try_from_iter_in` and `try_extend` instead.
+//! - `range` and `drain_range` never panic: reversed bounds give an empty
+//!   range.
+//! - `drain_range` removes a key range; `try_reserve_insert` reserves the
+//!   nodes of one insertion up front so a remove-then-insert cannot fail
+//!   halfway.
 //! - Constructors require the allocator to be
 //!   [`MoveStable`](forge_alloc_core::MoveStable): the tree owns its allocator
 //!   by value and is moved freely.
@@ -45,15 +51,19 @@ use core::fmt;
 pub use forge_alloc_core::AllocError;
 
 mod entry;
-mod map;
+mod iter;
+pub mod map;
 mod node;
-mod set;
+mod raw;
+pub mod set;
 
+#[cfg(doctest)]
+mod compile_tests;
 #[cfg(test)]
 mod tests;
 
 pub use entry::{Entry, OccupiedEntry, VacantEntry};
-pub use map::BTreeMap;
+pub use map::{BTreeMap, NodeUsage};
 pub use set::BTreeSet;
 
 /// The default allocator: the global heap through the `allocator_api2`

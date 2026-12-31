@@ -20,6 +20,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `clear`, `Debug` / `PartialEq` / `Eq` / `Default`. Empty trees own no node;
   elements drop before the allocator. Iterators, ranges, `try_clone`,
   counted trees and small-leaf tiers follow in B-3..B-5.
+- B-tree milestone B-3:
+  - Iterators: `iter`, `iter_mut`, `keys`, `values`, `values_mut` and
+    `IntoIterator` (by value, `&`, `&mut`). They are double-ended and
+    exact-size. By-value iteration frees nodes as it goes and is panic-safe.
+  - `range`: every bound form, including `(Bound<&Q>, Bound<&Q>)`. It never
+    panics; reversed bounds give an empty range.
+  - `retain`.
+  - `drain_range`: dropping the iterator early removes the rest.
+  - `try_clone`.
+  - `try_from_iter_in`: all-or-nothing; the last duplicate wins.
+  - `try_extend`: keeps the prefix on failure.
+  - `try_reserve_insert` / `ReservedInsert`: remove, then a guaranteed
+    insert.
+  - `heap_bytes(class_fn)` (exact) and `node_usage`.
+  - Set equivalents.
+  - `btree::map` and `btree::set` modules for the iterator and guard types.
+  - Entries are now `Send`/`Sync` like `&mut BTreeMap`.
+  - Node-layout arithmetic is overflow-checked.
 
 ## [0.1.0]
 

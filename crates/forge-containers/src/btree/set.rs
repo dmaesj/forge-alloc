@@ -1,11 +1,14 @@
-//! `BTreeSet`: a thin wrapper over `BTreeMap<K, (), A, C>`.
+//! [`BTreeSet`] (a thin wrapper over `BTreeMap<K, (), A, C>`) and its
+//! iterator and guard types.
 
 use core::borrow::Borrow;
 use core::fmt;
+use core::iter::FusedIterator;
+use core::ops::RangeBounds;
 
-use forge_alloc_core::{Allocator, MoveStable};
+use forge_alloc_core::{AllocError, Allocator, MoveStable, NonZeroLayout};
 
-use super::map::BTreeMap;
+use super::map::{self, BTreeMap, NodeUsage};
 use super::{Counting, Global, InsertError, Plain};
 
 /// An ordered set whose nodes come from the allocator `A`.
@@ -153,6 +156,98 @@ impl<K, A: Allocator, C: Counting> BTreeSet<K, A, C> {
         self.map.pop_last().map(|(k, ())| k)
     }
 
+    /// Iterator over the elements in order. Double-ended, exact-size.
+    pub fn iter(&self) -> Iter<'_, K> {
+        Iter {
+            inner: self.map.keys(),
+        }
+    }
+
+    /// Iterator over the elements in `range`, in order. Never panics:
+    /// reversed bounds give an empty iterator. See [`BTreeMap::range`].
+    pub fn range<T, R>(&self, range: R) -> Range<'_, K>
+    where
+        T: ?Sized + Ord,
+        K: Borrow<T>,
+        R: RangeBounds<T>,
+    {
+        Range {
+            inner: self.map.range(range),
+        }
+    }
+
+    /// Keep only the elements for which `f` returns `true`. Never allocates.
+    pub fn retain<F: FnMut(&K) -> bool>(&mut self, mut f: F) {
+        self.map.retain(|k, ()| f(k));
+    }
+
+    /// Remove the elements in `range`, yielding them in order; dropping the
+    /// iterator early removes the rest. See [`BTreeMap::drain_range`].
+    pub fn drain_range<T, R>(&mut self, range: R) -> DrainRange<'_, K, A, C>
+    where
+        T: ?Sized + Ord,
+        K: Borrow<T>,
+        R: RangeBounds<T>,
+    {
+        DrainRange {
+            inner: self.map.drain_range(range),
+        }
+    }
+
+    /// A copy of the set, same shape, on a clone of the allocator.
+    ///
+    /// # Errors
+    ///
+    /// As [`BTreeMap::try_clone`].
+    pub fn try_clone(&self) -> Result<Self, AllocError>
+    where
+        K: Clone,
+        A: Clone + MoveStable,
+    {
+        Ok(Self {
+            map: self.map.try_clone()?,
+        })
+    }
+
+    /// Insert every element of `iter`; present elements are kept.
+    ///
+    /// # Errors
+    ///
+    /// Prefix semantics, as [`BTreeMap::try_extend`]: the failing element
+    /// comes back, those before it stay inserted.
+    pub fn try_extend<I: IntoIterator<Item = K>>(&mut self, iter: I) -> Result<(), InsertError<K>>
+    where
+        K: Ord,
+    {
+        for k in iter {
+            self.insert(k)?;
+        }
+        Ok(())
+    }
+
+    /// Reserve the nodes of one insertion so a later
+    /// [`ReservedInsert::insert`] cannot fail. See
+    /// [`BTreeMap::try_reserve_insert`].
+    ///
+    /// # Errors
+    ///
+    /// `AllocError` if the reservation fails; the set is unchanged.
+    pub fn try_reserve_insert(&mut self) -> Result<ReservedInsert<'_, K, A, C>, AllocError> {
+        Ok(ReservedInsert {
+            inner: self.map.try_reserve_insert()?,
+        })
+    }
+
+    /// Exact heap footprint; see [`BTreeMap::heap_bytes`].
+    pub fn heap_bytes(&self, class: impl Fn(NonZeroLayout) -> usize) -> usize {
+        self.map.heap_bytes(class)
+    }
+
+    /// Node counts and layouts; see [`BTreeMap::node_usage`].
+    pub fn node_usage(&self) -> NodeUsage {
+        self.map.node_usage()
+    }
+
     #[cfg(test)]
     pub(crate) fn as_map(&self) -> &BTreeMap<K, (), A, C> {
         &self.map
@@ -162,7 +257,7 @@ impl<K, A: Allocator, C: Counting> BTreeSet<K, A, C> {
 impl<K: fmt::Debug, A: Allocator, C: Counting> fmt::Debug for BTreeSet<K, A, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_set()
-            .entries(self.map.walk().map(|(k, ())| k))
+            .entries(self.map.iter().map(|(k, ())| k))
             .finish()
     }
 }
@@ -174,3 +269,219 @@ impl<K: PartialEq, A: Allocator, C: Counting> PartialEq for BTreeSet<K, A, C> {
 }
 
 impl<K: Eq, A: Allocator, C: Counting> Eq for BTreeSet<K, A, C> {}
+
+impl<K, A: Allocator + MoveStable, C: Counting> BTreeSet<K, A, C> {
+    /// Build a set from `iter` on `alloc`; of equal elements the last one is
+    /// kept.
+    ///
+    /// # Errors
+    ///
+    /// All-or-nothing, as [`BTreeMap::try_from_iter_in`].
+    pub fn try_from_iter_in<I: IntoIterator<Item = K>>(
+        iter: I,
+        alloc: A,
+    ) -> Result<Self, AllocError>
+    where
+        K: Ord,
+    {
+        Ok(Self {
+            map: BTreeMap::try_from_iter_in(iter.into_iter().map(|k| (k, ())), alloc)?,
+        })
+    }
+}
+
+impl<K, A: Allocator, C: Counting> IntoIterator for BTreeSet<K, A, C> {
+    type Item = K;
+    type IntoIter = IntoIter<K, A, C>;
+
+    /// Consume the set, yielding its elements in order.
+    fn into_iter(self) -> IntoIter<K, A, C> {
+        IntoIter {
+            inner: self.map.into_iter(),
+        }
+    }
+}
+
+impl<'a, K, A: Allocator, C: Counting> IntoIterator for &'a BTreeSet<K, A, C> {
+    type Item = &'a K;
+    type IntoIter = Iter<'a, K>;
+
+    fn into_iter(self) -> Iter<'a, K> {
+        self.iter()
+    }
+}
+
+/// Iterator over a set's elements in order, from [`BTreeSet::iter`].
+pub struct Iter<'a, K> {
+    inner: map::Keys<'a, K, ()>,
+}
+
+/// Iterator over a set's elements in a range, from [`BTreeSet::range`].
+pub struct Range<'a, K> {
+    inner: map::Range<'a, K, ()>,
+}
+
+/// Owning iterator over a set's elements, from `BTreeSet::into_iter`.
+pub struct IntoIter<K, A: Allocator = Global, C: Counting = Plain> {
+    inner: map::IntoIter<K, (), A, C>,
+}
+
+/// Removing iterator from [`BTreeSet::drain_range`]; dropping it removes the
+/// rest of the range.
+pub struct DrainRange<'a, K, A: Allocator = Global, C: Counting = Plain> {
+    inner: map::DrainRange<'a, K, (), A, C>,
+}
+
+macro_rules! set_iter {
+    ($name:ident<$($p:tt),*> where [$($b:tt)*], $item:ty, |$x:ident| $proj:expr) => {
+        impl<$($b)*> Iterator for $name<$($p),*> {
+            type Item = $item;
+
+            fn next(&mut self) -> Option<$item> {
+                self.inner.next().map(|$x| $proj)
+            }
+
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                self.inner.size_hint()
+            }
+        }
+
+        impl<$($b)*> FusedIterator for $name<$($p),*> {}
+    };
+}
+
+set_iter!(Iter<'a, K> where ['a, K], &'a K, |k| k);
+set_iter!(Range<'a, K> where ['a, K], &'a K, |kv| kv.0);
+set_iter!(IntoIter<K, A, C> where [K, A: Allocator, C: Counting], K, |kv| kv.0);
+set_iter!(DrainRange<'a, K, A, C> where ['a, K, A: Allocator, C: Counting], K, |kv| kv.0);
+
+impl<K> DoubleEndedIterator for Iter<'_, K> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.inner.next_back()
+    }
+}
+
+impl<K> DoubleEndedIterator for Range<'_, K> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.inner.next_back().map(|kv| kv.0)
+    }
+}
+
+impl<K, A: Allocator, C: Counting> DoubleEndedIterator for IntoIter<K, A, C> {
+    fn next_back(&mut self) -> Option<K> {
+        self.inner.next_back().map(|kv| kv.0)
+    }
+}
+
+impl<K> ExactSizeIterator for Iter<'_, K> {}
+impl<K, A: Allocator, C: Counting> ExactSizeIterator for IntoIter<K, A, C> {}
+impl<K, A: Allocator, C: Counting> ExactSizeIterator for DrainRange<'_, K, A, C> {}
+
+impl<K> Clone for Iter<'_, K> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<K> Clone for Range<'_, K> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<K: fmt::Debug> fmt::Debug for Iter<'_, K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+impl<K: fmt::Debug> fmt::Debug for Range<'_, K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+impl<K, A: Allocator, C: Counting> fmt::Debug for IntoIter<K, A, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+
+impl<K, A: Allocator, C: Counting> fmt::Debug for DrainRange<'_, K, A, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+
+/// A set borrowed together with the nodes of one insertion, from
+/// [`BTreeSet::try_reserve_insert`]; [`Self::insert`] cannot fail.
+pub struct ReservedInsert<'a, K, A: Allocator = Global, C: Counting = Plain> {
+    inner: map::ReservedInsert<'a, K, (), A, C>,
+}
+
+impl<K, A: Allocator, C: Counting> ReservedInsert<'_, K, A, C> {
+    /// `true` if an element equal to `value` is present.
+    pub fn contains<Q>(&self, value: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: ?Sized + Ord,
+    {
+        self.inner.contains_key(value)
+    }
+
+    /// The stored element equal to `value`.
+    pub fn get<Q>(&self, value: &Q) -> Option<&K>
+    where
+        K: Borrow<Q>,
+        Q: ?Sized + Ord,
+    {
+        self.inner.map().get_key_value(value).map(|(k, ())| k)
+    }
+
+    /// Remove the element equal to `value`; `true` if it was present.
+    pub fn remove<Q>(&mut self, value: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: ?Sized + Ord,
+    {
+        self.inner.remove_entry(value).is_some()
+    }
+
+    /// Remove and return the stored element equal to `value`.
+    pub fn take<Q>(&mut self, value: &Q) -> Option<K>
+    where
+        K: Borrow<Q>,
+        Q: ?Sized + Ord,
+    {
+        self.inner.remove_entry(value).map(|(k, ())| k)
+    }
+
+    /// Remove and return the smallest element.
+    pub fn pop_first(&mut self) -> Option<K> {
+        self.inner.pop_first().map(|(k, ())| k)
+    }
+
+    /// Remove and return the largest element.
+    pub fn pop_last(&mut self) -> Option<K> {
+        self.inner.pop_last().map(|(k, ())| k)
+    }
+
+    /// Add `value` using the reserved nodes; **cannot fail**. Returns `true`
+    /// if it was not present (a present equal element is kept).
+    pub fn insert(self, value: K) -> bool
+    where
+        K: Ord,
+    {
+        self.inner.insert(value, ()).is_none()
+    }
+}
+
+impl<K: fmt::Debug, A: Allocator, C: Counting> fmt::Debug for ReservedInsert<'_, K, A, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReservedInsert").finish_non_exhaustive()
+    }
+}
