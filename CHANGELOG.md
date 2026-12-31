@@ -72,8 +72,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   mixed 16..=1024 B LIFO / random-order / churn, transient objects,
   512 MiB fills in fresh and retained memory, a 1400 MiB flush) and
   checked against process RSS (`tests/span_heap_rss.rs`: after `trim`,
-  RSS is back to the baseline within one header page per heap, for one
-  heap and for 17); results in the design's §11. Usage docs on
+  `committed` is exactly one header page per heap and RSS is back to the
+  baseline within that plus 4 MiB of slack, for one heap and for 17;
+  measured 0.02-0.16 MiB above it); results in the design's §11.1. Usage docs on
   `SpanHeap` (what stays committed after plain frees, a guard and `trim`)
   and in the README.
 

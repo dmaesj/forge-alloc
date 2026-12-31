@@ -130,7 +130,8 @@ does not.
 
 **Pitfalls**: `!Send`, one heap per thread. After frees, up to
 `keep_committed_spans` spans (4 MiB by default) stay committed for
-reuse, half that after a bulk-free guard; call `trim()` when RSS
+reuse, also after a bulk-free guard (half that if the teardown went
+over the budget); call `trim()` when RSS
 matters. Only empty runs go back: freeing a scattered 90% of objects
 leaves most runs partly used and committed. Composes with `Faulty`
 for OOM tests; `deallocate_unowned` bypasses any wrapper that keeps

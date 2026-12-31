@@ -180,14 +180,15 @@ pub struct SpanHeapStats {
 /// | after | free memory still committed |
 /// |---|---|
 /// | plain frees | up to `keep_committed_spans` spans (default 4 MiB) |
-/// | the last [`bulk_free`](Self::bulk_free) guard ends | up to `keep_committed_spans / 2` spans (default 2 MiB) |
+/// | the last [`bulk_free`](Self::bulk_free) guard ends | up to `keep_committed_spans / 2` spans (default 2 MiB) if more than `keep_committed_spans` were held; otherwise all of them, up to `keep_committed_spans` |
 /// | [`trim`](Self::trim) | none: only the header page of up to `keep_empty_segments` empty segments (default one 4 KiB page) |
 ///
 /// (plus one header page for each segment still holding a kept span). So
 /// call `trim` after dropping a large structure when RSS matters: a server
-/// with one heap per database keeps up to 2 MiB per heap after a flushing
-/// guard ends (34 MiB for 17 heaps), and one page per heap after `trim`.
-/// `tests/span_heap_rss.rs` measures this against process RSS (design §11).
+/// with one heap per database keeps 2 MiB per heap after a guard that
+/// flushed more than the budget ends (34 MiB for 17 heaps; up to 4 MiB
+/// per heap after a smaller flush), and one page per heap after `trim`.
+/// `tests/span_heap_rss.rs` measures this against process RSS (design §11.1).
 ///
 /// ```
 /// use forge_alloc::{Allocator, Deallocator, HeapPages, NonZeroLayout, SpanHeap};

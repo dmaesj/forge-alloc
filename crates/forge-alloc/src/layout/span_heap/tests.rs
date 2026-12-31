@@ -1503,7 +1503,7 @@ fn two_runs_tail_cached(
 }
 
 /// A run that empties as the tail of its class's non-full list stays there
-/// as the cached run (design §4.2, note 28): the runs ahead of it are
+/// as the cached run (design §4.2, §10 note 30): the runs ahead of it are
 /// allocated from first, it is reached and revived only once they are
 /// full, and it restarts at object 0, exactly as a cached run reused by
 /// `new_run` does. An object allocated and freed alone in its class then

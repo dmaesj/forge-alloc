@@ -14,7 +14,7 @@
 //!   the class's cached run and reuses it), for 64 B and 64 KiB, on an
 //!   otherwise empty allocator and on one
 //!   pre-filled with `PREFILL` 1 KiB blocks (1 GiB, 256 full segments: the
-//!   run search walks every segment). `64k_pair` allocates two 64 KiB
+//!   run search reads the segment index, not a scan). `64k_pair` allocates two 64 KiB
 //!   blocks and frees both: the second needs a new run every cycle, so
 //!   it measures the segment search itself.
 //! - `fill`: allocate `FILL` 1 KiB blocks (512 MiB, 128 segments), then
@@ -335,7 +335,12 @@ fn bench_fill(c: &mut Criterion) {
     g.bench_function("fresh/span_heap", |b| {
         b.iter_batched(
             || SpanHeap::new(OsPages::new()),
-            |heap| fill(&heap, &mut ptrs),
+            // Return the heap so criterion drops it (releasing its segments)
+            // outside the timed routine; `System` pays no such teardown.
+            |heap| {
+                fill(&heap, &mut ptrs);
+                heap
+            },
             BatchSize::PerIteration,
         )
     });

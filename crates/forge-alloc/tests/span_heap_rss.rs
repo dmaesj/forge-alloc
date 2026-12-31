@@ -199,7 +199,14 @@ fn span_heap_scenario(n: usize, live: &mut Live) {
         s_trim.decommit_calls,
         s_trim.release_calls,
     );
-    assert_eq!(s_full.in_use - s_trim.in_use, s_full.in_use);
+    // The fill happened and the RSS reading saw it, so the check after
+    // `trim` below cannot pass on a meter that never moves.
+    assert!(s_full.in_use >= FILL);
+    assert!(
+        full >= mib(FILL / 2),
+        "RSS rose only {full:.1} MiB during a {:.0} MiB fill",
+        mib(FILL)
+    );
     assert_eq!(s_trim.in_use, 0);
     // Only the header page of each kept empty segment stays committed.
     assert_eq!(s_trim.segments, n);
