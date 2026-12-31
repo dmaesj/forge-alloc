@@ -646,6 +646,7 @@ enum Op {
     Drain(Bnd, Bnd, usize),
     Move(u32, u32),
     IterMix(u8),
+    Rekey(u32, u32),
 }
 
 /// A range bound over test keys.
@@ -809,6 +810,14 @@ fn apply<K: MakeKey, A: Allocator>(
                 assert!(!model.contains_key(&K::mk(from)));
             }
         }
+        Op::Rekey(from, to) => {
+            let probe = K::mk(to);
+            let r = m.try_replace_key(&K::mk(from), |k| probe.cmp(k), |_, v| (K::mk(to), v));
+            match model.remove(&K::mk(from)) {
+                None => assert_eq!(r, Ok(None)),
+                Some(v) => assert_eq!(r, Ok(Some(model.insert(K::mk(to), v)))),
+            }
+        }
         Op::IterMix(pat) => {
             let expect: Vec<_> = model.iter().collect();
             let pat = u64::from(pat) * 0x0101_0101_0101_0101;
@@ -864,6 +873,7 @@ mod model {
             2 => any::<u64>().prop_map(Op::Retain),
             6 => (bnd(keys), bnd(keys), 0..40usize).prop_map(|(a, b, t)| Op::Drain(a, b, t)),
             30 => (0..keys, 0..keys).prop_map(|(a, b)| Op::Move(a, b)),
+            30 => (0..keys, 0..keys).prop_map(|(a, b)| Op::Rekey(a, b)),
             5 => any::<u8>().prop_map(Op::IterMix),
         ]
     }
@@ -935,6 +945,7 @@ fn xorshift_ops(seed: u64, n: usize, keys: u32) -> Vec<Op> {
                     2 => Op::Drain(Bnd::Inc(k), Bnd::Inc(k + 8), (r >> 50) as usize % 6),
                     3 => Op::Retain(r),
                     4 => Op::IterMix(r as u8),
+                    5 => Op::Rekey(k, (r >> 48) as u32 % keys),
                     _ => Op::Move(k, (r >> 48) as u32 % keys),
                 },
                 _ => Op::EntryRemove(k),
@@ -2459,4 +2470,305 @@ fn miri_sorted_iter_min_max_last() {
     let mut it = s.iter();
     it.next_back();
     assert_eq!(it.max().map(|k| k.0), Some(n - 2));
+}
+
+// ============================================================ try_replace_key
+
+/// Re-score `(score, id)` keys: move `from` to `to`, via `try_replace_key`.
+/// The comparator describes the new key without building it.
+#[allow(clippy::result_large_err)] // test helper; `Big` is 128 B on purpose
+fn rescore<A: Allocator>(
+    m: &mut BTreeMap<Big, u64, A>,
+    from: u32,
+    to: u32,
+    called: &Cell<bool>,
+) -> super::map::ReplaceKeyResult<Big, u64> {
+    let probe = Big::mk(to);
+    m.try_replace_key(
+        &Big::mk(from),
+        |k| probe.cmp(k),
+        |_, v| {
+            called.set(true);
+            (Big::mk(to), v)
+        },
+    )
+}
+
+/// `true` if inserting `to` after removing `from` cannot need a node: `from`
+/// is in a leaf and `to`'s pre-move leaf is that leaf or not full.
+fn no_split_needed(m: &BTreeMap<Big, u64, TestAlloc>, from: u32, to: u32) -> bool {
+    use super::map::Search;
+    let Some(Search::Found(fnode, 0, _)) = m.search(&Big::mk(from)) else {
+        return false;
+    };
+    match m.search(&Big::mk(to)) {
+        // SAFETY: test-only header reads of a live leaf.
+        Some(Search::GoDown(leaf, _)) => {
+            leaf == fnode || unsafe { S::<Big, u64>::len(leaf) < S::<Big, u64>::cap(leaf) }
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn miri_try_replace_key_allocates_nothing_without_split() {
+    // Small map: one root leaf with room; re-scoring allocates nothing.
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<_, _, _>::new_in(a);
+    for i in 0..3 {
+        m.insert(Big::mk(i * 10), u64::from(i)).unwrap();
+    }
+    let allocs = st.allocs.get();
+    let called = Cell::new(false);
+    assert_eq!(rescore(&mut m, 10, 25, &called), Ok(Some(None)));
+    assert_eq!(rescore(&mut m, 0, 5, &called), Ok(Some(None)));
+    assert_eq!(
+        rescore(&mut m, 99, 5, &called),
+        Ok(None),
+        "absent: f not run"
+    );
+    assert_eq!(st.allocs.get(), allocs, "no allocation");
+    assert!(m.keys().map(|k| k.0).eq([5, 20, 25]));
+    // A ZINCRBY workload on a bigger zset: every move whose target leaf has
+    // room makes zero allocations, and the rest exactly what they keep.
+    let n: u32 = if cfg!(miri) { 60 } else { 1000 };
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<_, _, _>::new_in(a);
+    let mut model = StdMap::new();
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    let mut rnd = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    for i in 0..n {
+        let k = (rnd() % (8 * u64::from(n))) as u32;
+        m.insert(Big::mk(k), u64::from(i)).unwrap();
+        model.insert(Big::mk(k), u64::from(i));
+    }
+    let (mut zero, mut ops) = (0, 0);
+    for _ in 0..(if cfg!(miri) { 40 } else { 4000 }) {
+        let keys: Vec<u32> = model.keys().map(|k| k.0).collect();
+        let from = keys[(rnd() % keys.len() as u64) as usize];
+        let to = from.wrapping_add((rnd() % 64) as u32 + 1);
+        if model.contains_key(&Big::mk(to)) {
+            continue;
+        }
+        let expect_zero = no_split_needed(&m, from, to);
+        let allocs = st.allocs.get();
+        let called = Cell::new(false);
+        assert_eq!(rescore(&mut m, from, to, &called), Ok(Some(None)));
+        let v = model.remove(&Big::mk(from)).unwrap();
+        model.insert(Big::mk(to), v);
+        let used = st.allocs.get() - allocs;
+        if expect_zero {
+            assert_eq!(used, 0, "a move with room in the target leaf allocated");
+            zero += 1;
+        }
+        ops += 1;
+    }
+    check(&m);
+    assert_same(&m, &model);
+    assert!(zero * 2 > ops, "most moves need no node ({zero} of {ops})");
+    let u = m.node_usage();
+    assert_eq!(st.live.get(), u.leaves + u.internals);
+}
+
+#[test]
+fn miri_fault_try_replace_key_every_allocation() {
+    // Ascending inserts leave full leaves, so many moves need splits.
+    let n: u32 = if cfg!(miri) { 40 } else { 400 };
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<_, _, _>::new_in(a);
+    let mut model = StdMap::new();
+    for i in 0..n {
+        m.insert(Big::mk(4 * i), u64::from(i)).unwrap();
+        model.insert(Big::mk(4 * i), u64::from(i));
+    }
+    let mut saw_split = 0;
+    let step = if cfg!(miri) { 5 } else { 1 };
+    for i in (0..n).step_by(step) {
+        let (from, to) = (4 * ((i * 7) % n), 4 * ((i * 13 + 5) % n) + 1 + (i % 3));
+        if model.contains_key(&Big::mk(to)) || !model.contains_key(&Big::mk(from)) {
+            continue;
+        }
+        let before = fingerprint(&m);
+        let live = st.live.get();
+        for budget in 0.. {
+            let called = Cell::new(false);
+            let allocs = st.allocs.get();
+            st.budget.set(Some(budget));
+            let r = rescore(&mut m, from, to, &called);
+            st.budget.set(None);
+            match r {
+                Err(e) => {
+                    assert!(e.into_inner().is_none());
+                    assert!(!called.get(), "f ran before the reservation");
+                    assert_eq!(fingerprint(&m), before, "map changed on failure");
+                    assert_eq!(st.live.get(), live, "leak on failure");
+                }
+                Ok(r) => {
+                    assert_eq!(r, Some(None));
+                    assert_eq!(
+                        st.allocs.get() - allocs,
+                        budget,
+                        "exact reservation: the first budget that succeeds is all it allocates"
+                    );
+                    if budget > 0 {
+                        saw_split += 1;
+                    }
+                    let v = model.remove(&Big::mk(from)).unwrap();
+                    model.insert(Big::mk(to), v);
+                    check(&m);
+                    let u = m.node_usage();
+                    assert_eq!(
+                        st.live.get(),
+                        u.leaves + u.internals,
+                        "unused reservation freed"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_split > 0, "no move needed a split");
+    assert_same(&m, &model);
+}
+
+#[test]
+fn miri_try_replace_key_edge_cases() {
+    let n = if cfg!(miri) { 40 } else { 300 };
+    let (st, mut m, mut model) = even_map(n);
+    let called = Cell::new(false);
+    // Onto an existing key: that entry keeps its key, takes the moved value.
+    assert_eq!(rescore(&mut m, 2, 4, &called), Ok(Some(Some(2))));
+    model.remove(&Big::mk(2));
+    model.insert(Big::mk(4), 1);
+    check(&m);
+    assert_same(&m, &model);
+    // Same key: a no-op move.
+    assert_eq!(rescore(&mut m, 6, 6, &called), Ok(Some(None)));
+    assert_same(&m, &model);
+    // Internal-node keys (predecessor path), every key once.
+    for k in (8..2 * n).step_by(2) {
+        if model.contains_key(&Big::mk(k)) {
+            assert_eq!(rescore(&mut m, k, k + 1, &called), Ok(Some(None)));
+            let v = model.remove(&Big::mk(k)).unwrap();
+            model.insert(Big::mk(k + 1), v);
+        }
+    }
+    check(&m);
+    assert_same(&m, &model);
+    // A comparator that disagrees with `Ord` still lands the key correctly.
+    let r = m.try_replace_key(&Big::mk(9), |_| Ordering::Less, |_, v| (Big::mk(10_000), v));
+    assert_eq!(r, Ok(Some(None)));
+    let v = model.remove(&Big::mk(9)).unwrap();
+    model.insert(Big::mk(10_000), v);
+    check(&m);
+    assert_same(&m, &model);
+    // ...and with no allocation possible: an error only if its real position
+    // needs a node; then the new pair comes back.
+    st.budget.set(Some(0));
+    for k in [11, 13, 15] {
+        let r = m.try_replace_key(
+            &Big::mk(k),
+            |_| Ordering::Less,
+            |_, v| (Big::mk(20_000 + k), v),
+        );
+        let v = model.remove(&Big::mk(k)).unwrap();
+        match r {
+            Ok(r) => {
+                assert_eq!(r, Some(None));
+                model.insert(Big::mk(20_000 + k), v);
+            }
+            Err(e) => assert_eq!(e.into_inner(), Some((Big::mk(20_000 + k), v))),
+        }
+        check(&m);
+        assert_same(&m, &model);
+    }
+    st.budget.set(None);
+    // Panic in the comparator: map unchanged.
+    let before = fingerprint(&m);
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let _ = m.try_replace_key(&Big::mk(17), |_| panic!("cmp"), |k, v| (k, v));
+    }));
+    assert!(r.is_err());
+    assert_eq!(fingerprint(&m), before);
+    // Panic in `f`: the old entry is gone, the map valid, nothing leaked.
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let _ = m.try_replace_key(&Big::mk(19), |k| Big::mk(20).cmp(k), |_, _| panic!("f"));
+    }));
+    assert!(r.is_err());
+    model.remove(&Big::mk(19));
+    check(&m);
+    assert_same(&m, &model);
+    let u = m.node_usage();
+    assert_eq!(st.live.get(), u.leaves + u.internals);
+    // The last element: the root leaf empties and refills.
+    let (st, a) = test_alloc();
+    let mut one = BTreeMap::<_, _, _>::new_in(a);
+    one.insert(Big::mk(1), 1).unwrap();
+    assert_eq!(rescore(&mut one, 1, 2, &called), Ok(Some(None)));
+    assert!(one.keys().map(|k| k.0).eq([2]));
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let _ = one.try_replace_key(&Big::mk(2), |k| Big::mk(3).cmp(k), |_, _| panic!("f"));
+    }));
+    assert!(r.is_err());
+    assert!(one.is_empty());
+    assert_eq!(st.live.get(), 0, "emptied root freed");
+    // Sets.
+    let (_st, a) = test_alloc();
+    let mut s = BTreeSet::<_, _>::new_in(a);
+    for i in 0..n {
+        s.insert(i * 2).unwrap();
+    }
+    assert_eq!(s.try_replace(&4, |k| 5.cmp(k), |_| 5), Ok(Some(true)));
+    assert_eq!(s.try_replace(&6, |k| 8.cmp(k), |_| 8), Ok(Some(false)));
+    assert_eq!(s.try_replace(&7, |k| 9.cmp(k), |_| 9), Ok(None));
+    check(s.as_map());
+    assert!(s.contains(&5) && !s.contains(&4) && !s.contains(&6) && s.contains(&8));
+}
+
+#[test]
+fn miri_reserved_guard_accounting() {
+    let n = if cfg!(miri) { 40 } else { 400 };
+    let (st, mut m, _) = even_map(n);
+    let live = st.live.get();
+    let class = |l: NonZeroLayout| l.size().get();
+    let tree = m.heap_bytes(class);
+    let r = m.try_reserve_insert().unwrap();
+    let reserved = st.live.get() - live;
+    assert_eq!(
+        reserved,
+        r.map().raw_parts().1 + 2,
+        "1 leaf + height + 1 internals"
+    );
+    let bytes = r.reserved_bytes(class);
+    assert_eq!(
+        bytes,
+        Plan::<Big, u64, Plain>::LEAF_LAYOUT.size().get()
+            + (reserved - 1) * Plan::<Big, u64, Plain>::INTERNAL_LAYOUT.size().get()
+    );
+    assert_eq!(
+        r.map().heap_bytes(class),
+        tree,
+        "heap_bytes excludes the reserve"
+    );
+    drop(r);
+    assert_eq!(st.live.get(), live);
+    // Set guard: read access and Debug.
+    let (_st, a) = test_alloc();
+    let mut s = BTreeSet::<_, _>::new_in(a);
+    for i in 0..5u32 {
+        s.insert(i).unwrap();
+    }
+    let r = s.try_reserve_insert().unwrap();
+    assert_eq!(r.set().len(), 5);
+    assert!(r.set().iter().copied().eq(0..5));
+    assert!(r.reserved_bytes(class) > 0);
+    assert_eq!(
+        format!("{r:?}"),
+        "ReservedInsert { set: {0, 1, 2, 3, 4}, .. }"
+    );
 }

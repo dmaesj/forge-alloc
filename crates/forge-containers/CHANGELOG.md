@@ -38,6 +38,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `btree::map` and `btree::set` modules for the iterator and guard types.
   - Entries are now `Send`/`Sync` like `&mut BTreeMap`.
   - Node-layout arithmetic is overflow-checked.
+- B-3 review fixes:
+  - `BTreeMap::try_replace_key` / `BTreeSet::try_replace` move an entry to a
+    new key without cloning it. They allocate only what the new position
+    needs, which is zero unless its leaf is full. If an allocation is
+    refused, the map is unchanged.
+  - `ReservedInsert::reserved_bytes`. The set guard gains `set()` and a
+    useful `Debug`. The guard's cost and its `mem::forget` behaviour are
+    documented.
+  - `InsertError: PartialEq + Eq`.
 
 ## [0.1.0]
 

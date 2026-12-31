@@ -101,6 +101,21 @@ impl Reserve {
         n
     }
 
+    /// Number of reserved `(leaves, internal nodes)`.
+    fn counts(&self) -> (usize, usize) {
+        let count = |mut c: Option<NodePtr>| {
+            let mut n = 0;
+            while let Some(p) = c {
+                n += 1;
+                // SAFETY: chain nodes are live blocks whose first word was
+                // written by `push`.
+                c = unsafe { *p.as_ptr().cast::<Option<NodePtr>>() };
+            }
+            n
+        };
+        (count(self.leaves), count(self.internals))
+    }
+
     /// Free every node still reserved.
     pub(crate) fn release<K, V, C: Counting, A: Allocator>(&mut self, alloc: &A) {
         while self.leaves.is_some() {
@@ -202,6 +217,10 @@ impl<K, V, A: Allocator + MoveStable + Default, C: Counting> Default for BTreeMa
 
 type S<K, V> = Slots<K, V>;
 
+/// Result of [`BTreeMap::try_replace_key`]: `Ok(None)` if the old key is
+/// absent, `Ok(Some(displaced))` once moved; see the method.
+pub type ReplaceKeyResult<K, V> = Result<Option<Option<V>>, InsertError<Option<(K, V)>>>;
+
 /// Result of [`BTreeMap::replace_entry`]: the previous pair, or the input back.
 pub(crate) type ReplaceResult<K, V> = Result<Option<(K, V)>, InsertError<(K, V)>>;
 
@@ -244,11 +263,17 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
         K: Borrow<Q>,
         Q: ?Sized + Ord,
     {
+        self.search_by(|k: &K| key.cmp(k.borrow()))
+    }
+
+    /// Search with a comparator: `cmp(stored)` says how the sought key
+    /// compares to `stored`.
+    pub(crate) fn search_by(&self, mut cmp: impl FnMut(&K) -> Ordering) -> Option<Search> {
         let mut node = self.root?;
         let mut height = self.height;
         loop {
             // SAFETY: `node` is live; slots `[0, len)` are initialized (I3).
-            let (found, idx) = unsafe { search_node::<K, V, Q>(node, key) };
+            let (found, idx) = unsafe { search_node::<K, V>(node, &mut cmp) };
             if found {
                 return Some(Search::Found(node, height, idx));
             }
@@ -1000,6 +1025,8 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
 
     /// Insert every pair of `iter`, in order; an existing key keeps its
     /// stored key and gets the new value, as with [`Self::insert`].
+    /// (Unlike [`Self::try_from_iter_in`], where the last pair wins for both
+    /// key and value.)
     ///
     /// # Errors
     ///
@@ -1023,6 +1050,11 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     /// final insertion can be done with the insertion **guaranteed** (no
     /// allocation failure after this point). Use for "remove, then re-insert
     /// under a new key" without cloning the value.
+    ///
+    /// **Cost:** the worst case for any key is allocated up front: 1 leaf
+    /// plus `height + 1` internal nodes, mostly freed on drop. To move one
+    /// entry, prefer [`Self::try_replace_key`], which allocates only what the
+    /// new position needs (usually nothing).
     ///
     /// ```
     /// use forge_containers::BTreeMap;
@@ -1051,6 +1083,124 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
         Ok(ReservedInsert::new(self, reserve))
     }
 
+    /// Move the entry stored under `old` to a new key made from it, without
+    /// cloning either. This is the re-score operation of a sorted set
+    /// (ZADD on an existing member, ZINCRBY).
+    ///
+    /// `new_cmp(stored)` must say how the **new** key compares to `stored`.
+    /// That lets the map find and reserve the new position before `f` runs.
+    /// `f` takes the old key and value and returns the new pair.
+    ///
+    /// **Cost:** a lookup, plus only the node allocations the new position
+    /// needs. That is **zero** unless the target leaf is full. The old entry
+    /// is read out without rebalancing, so the tree keeps its shape until the
+    /// new pair is in. Then any underflow is repaired, which never allocates.
+    ///
+    /// ```
+    /// use forge_containers::BTreeMap;
+    ///
+    /// let mut zset = BTreeMap::new();
+    /// zset.insert((10, String::from("alice")), ())?;
+    /// // Re-score "alice" from 10 to 25: compare against (25, "alice").
+    /// let moved = zset.try_replace_key(
+    ///     &(10, String::from("alice")),
+    ///     |k| (25, "alice").cmp(&(k.0, k.1.as_str())),
+    ///     |(_, name), v| ((25, name), v),
+    /// );
+    /// assert_eq!(moved, Ok(Some(None)));
+    /// assert!(zset.contains_key(&(25, String::from("alice"))));
+    /// # Ok::<(), forge_containers::btree::AllocError>(())
+    /// ```
+    ///
+    /// Returns:
+    /// - `Ok(None)`: `old` is absent and `f` did not run.
+    /// - `Ok(Some(None))`: moved.
+    /// - `Ok(Some(Some(v)))`: the new key equals another stored key. That
+    ///   entry keeps its key and takes the moved value; its old value `v` is
+    ///   returned, as with [`Self::insert`].
+    ///
+    /// # Errors
+    ///
+    /// - `InsertError` holding `None`: a node allocation was refused. The map
+    ///   is **unchanged**, the old entry is in place and `f` did not run.
+    /// - `InsertError` holding `Some((k, v))`: this happens only if the key
+    ///   returned by `f` does not compare as `new_cmp` said, and the
+    ///   allocation for its real position was refused. The old entry is then
+    ///   gone and the new pair comes back.
+    ///
+    /// If `new_cmp`, `Ord` or `f` panics, the map stays valid. Before `f`
+    /// runs, the old entry is restored; after, it is gone.
+    pub fn try_replace_key<Q, F>(
+        &mut self,
+        old: &Q,
+        new_cmp: impl FnMut(&K) -> Ordering,
+        f: F,
+    ) -> ReplaceKeyResult<K, V>
+    where
+        K: Borrow<Q> + Ord,
+        Q: ?Sized + Ord,
+        F: FnOnce(K, V) -> (K, V),
+    {
+        let Some(Search::Found(node, height, idx)) = self.search(old) else {
+            return Ok(None);
+        };
+        // SAFETY: the position comes from the search above.
+        let mut soft = unsafe { SoftRemoval::new(self, node, height, idx) };
+        // The new position in the soft-removed tree, whose shape is unchanged.
+        let at = match soft.map.search_by(new_cmp) {
+            Some(Search::Found(..)) => None,
+            Some(Search::GoDown(leaf, i)) => Some(Some((leaf, i))),
+            None => Some(None),
+        };
+        soft.res = match at {
+            None => Reserve::new(),
+            Some(at) => match soft.map.reserve_for(at) {
+                Ok(r) => r,
+                // `soft` drops here and puts the old entry back.
+                Err(AllocError) => return Err(InsertError::new(None)),
+            },
+        };
+        // From here on the old pair is consumed: `soft` repairs underflow on
+        // drop instead of restoring, and frees unused reserved nodes on every
+        // exit path (including a panic in `f` or `Ord`).
+        let (k, v) = soft.take();
+        let (k, v) = f(k, v);
+        let out = match soft.map.search::<K>(&k) {
+            Some(Search::Found(n, _, i)) => {
+                // SAFETY: the slot is initialized.
+                Ok(Some(Some(unsafe { ptr::replace(S::<K, V>::val(n, i), v) })))
+            }
+            found => {
+                let at2 = match found {
+                    Some(Search::GoDown(leaf, i)) => Some((leaf, i)),
+                    _ => None,
+                };
+                let same = matches!((at, at2), (Some(Some((a, _))), Some((b, _))) if a == b)
+                    || matches!((at, at2), (Some(None), None));
+                if same {
+                    // SAFETY: `at2` comes from the search just above, and the
+                    // reservation was computed for the same leaf of the same
+                    // tree.
+                    {
+                        let mut res = core::mem::replace(&mut soft.res, Reserve::new());
+                        unsafe { soft.map.insert_reserved(at2, k, v, &mut res) };
+                        soft.res = res;
+                    }
+                    Ok(Some(None))
+                } else {
+                    // `new_cmp` disagreed with `Ord`; insert normally.
+                    // SAFETY: `at2` comes from the search just above.
+                    match unsafe { soft.map.insert_vacant(at2, k, v) } {
+                        Ok(_) => Ok(Some(None)),
+                        Err(e) => Err(InsertError::new(Some(e.into_inner()))),
+                    }
+                }
+            }
+        };
+        drop(soft);
+        out
+    }
+
     // ---------------------------------------------------- memory accounting
 
     /// Exact heap footprint: the sum of `class(layout)` over every live node
@@ -1058,6 +1208,9 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     /// the size-class function of the tree's allocator (for `SpanHeap`,
     /// `SpanHeap::class_size`) this is exactly the bytes the tree holds in
     /// that allocator. The map owns no other block. O(number of nodes).
+    ///
+    /// A live [`ReservedInsert`] guard's blocks are not included; add
+    /// [`ReservedInsert::reserved_bytes`].
     pub fn heap_bytes(&self, class: impl Fn(NonZeroLayout) -> usize) -> usize {
         let u = self.node_usage();
         let mut total = u.internals * class(u.internal_layout);
@@ -1189,7 +1342,7 @@ where
         }
     };
     // SAFETY: caller.
-    match unsafe { search_node::<K, V, T>(n, key) } {
+    match unsafe { search_node::<K, V>(n, &mut |k: &K| key.cmp(k.borrow())) } {
         (false, e) => Loc::Edge(e),
         (true, i) => {
             if lower == included {
@@ -1344,6 +1497,8 @@ unsafe fn clone_subtree<K: Clone, V: Clone, A: Allocator, C: Counting>(
 impl<K, V, A: Allocator + MoveStable, C: Counting> BTreeMap<K, V, A, C> {
     /// Build a map from `iter` on `alloc`. On duplicate keys the last pair
     /// wins (key and value), as in `std`.
+    /// ([`Self::try_extend`] instead keeps an existing stored key and
+    /// replaces only its value.)
     ///
     /// # Errors
     ///
@@ -1370,18 +1525,14 @@ impl<K, V, A: Allocator + MoveStable, C: Counting> BTreeMap<K, V, A, C> {
 ///
 /// # Safety
 /// `n` is a live node.
-unsafe fn search_node<K, V, Q>(n: NodePtr, key: &Q) -> (bool, usize)
-where
-    K: Borrow<Q>,
-    Q: ?Sized + Ord,
-{
+unsafe fn search_node<K, V>(n: NodePtr, cmp: &mut impl FnMut(&K) -> Ordering) -> (bool, usize) {
     let (mut lo, mut hi) = (0usize, unsafe { S::<K, V>::len(n) });
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         // SAFETY: `mid < len`, the slot is initialized (I3); a shared
         // reference to one key slot (I13).
         let k = unsafe { &*S::<K, V>::key(n, mid) };
-        match key.cmp(k.borrow()) {
+        match cmp(k) {
             Ordering::Less => hi = mid,
             Ordering::Greater => lo = mid + 1,
             Ordering::Equal => return (true, mid),
@@ -1597,6 +1748,16 @@ impl<'a, K, V, A: Allocator, C: Counting> IntoIterator for &'a mut BTreeMap<K, V
 /// A map borrowed together with every node one insertion can need, from
 /// [`BTreeMap::try_reserve_insert`]. Lookups and removals work as on the
 /// map; [`Self::insert`] cannot fail. Unused nodes are freed on drop.
+///
+/// **Cost:** the reservation is the worst case for any key: 1 leaf plus
+/// `height + 1` internal nodes (1 leaf for an empty map). They are allocated
+/// up front and mostly freed again on drop. To move one entry to a new key,
+/// [`BTreeMap::try_replace_key`] allocates only what the new position needs,
+/// usually nothing. Use the guard for arbitrary remove-then-insert sequences.
+///
+/// The reserved blocks are not part of [`BTreeMap::heap_bytes`]; see
+/// [`Self::reserved_bytes`]. Leaking the guard with `mem::forget` leaks those
+/// blocks. The map itself stays valid.
 pub struct ReservedInsert<'a, K, V, A: Allocator = Global, C: Counting = Plain> {
     map: &'a mut BTreeMap<K, V, A, C>,
     reserve: Reserve,
@@ -1622,6 +1783,14 @@ impl<'a, K, V, A: Allocator, C: Counting> ReservedInsert<'a, K, V, A, C> {
     /// The map, for reading.
     pub fn map(&self) -> &BTreeMap<K, V, A, C> {
         self.map
+    }
+
+    /// Bytes held by the reservation: the sum of `class(layout)` over the
+    /// reserved blocks, as [`BTreeMap::heap_bytes`] counts the tree's own.
+    pub fn reserved_bytes(&self, class: impl Fn(NonZeroLayout) -> usize) -> usize {
+        let (leaves, internals) = self.reserve.counts();
+        leaves * class(Plan::<K, V, C>::LEAF_LAYOUT)
+            + internals * class(Plan::<K, V, C>::INTERNAL_LAYOUT)
     }
 
     /// See [`BTreeMap::get`].
@@ -1716,5 +1885,94 @@ impl<K: fmt::Debug, V: fmt::Debug, A: Allocator, C: Counting> fmt::Debug
         f.debug_struct("ReservedInsert")
             .field("map", &self.map)
             .finish_non_exhaustive()
+    }
+}
+
+// ------------------------------------------------------------ SoftRemoval
+
+/// An element read out of its slot **without rebalancing**, for
+/// [`BTreeMap::try_replace_key`]. The tree keeps its shape, so the read can be
+/// undone exactly with no allocation. One leaf may be left one element short
+/// (at worst empty when it is the root). On drop: if the pair was not taken,
+/// it is put back. Otherwise the deferred underflow repair runs (it never
+/// allocates).
+struct SoftRemoval<'a, K, V, A: Allocator, C: Counting> {
+    map: &'a mut BTreeMap<K, V, A, C>,
+    /// Where the element was: `(node, height, idx)`.
+    node: NodePtr,
+    height: usize,
+    idx: usize,
+    /// The leaf that lost an element (`node` itself, or the predecessor's
+    /// leaf when the element was in an internal node).
+    leaf: NodePtr,
+    kv: Option<(K, V)>,
+    /// Nodes reserved for the insertion; freed on drop if unused.
+    res: Reserve,
+}
+
+impl<'a, K, V, A: Allocator, C: Counting> SoftRemoval<'a, K, V, A, C> {
+    /// # Safety
+    /// `(node, height, idx)` is an element of `map`'s current tree.
+    unsafe fn new(
+        map: &'a mut BTreeMap<K, V, A, C>,
+        node: NodePtr,
+        height: usize,
+        idx: usize,
+    ) -> Self {
+        // SAFETY: (whole body) live nodes; indices follow I3/I4. This is the
+        // first half of `remove_impl`, without `fix_underflow`.
+        unsafe {
+            let (kv, leaf) = if height == 0 {
+                (S::<K, V>::remove_kv(node, idx), node)
+            } else {
+                let mut n = S::<K, V>::edge(node, idx);
+                for _ in 1..height {
+                    n = S::<K, V>::edge(n, S::<K, V>::len(n));
+                }
+                let (pk, pv) = S::<K, V>::remove_kv(n, S::<K, V>::len(n) - 1);
+                let k = ptr::replace(S::<K, V>::key(node, idx), pk);
+                let v = ptr::replace(S::<K, V>::val(node, idx), pv);
+                ((k, v), n)
+            };
+            map.len -= 1;
+            Self {
+                map,
+                node,
+                height,
+                idx,
+                leaf,
+                kv: Some(kv),
+                res: Reserve::new(),
+            }
+        }
+    }
+
+    /// Take the pair; the removal becomes permanent.
+    fn take(&mut self) -> (K, V) {
+        self.kv.take().expect("taken once")
+    }
+}
+
+impl<K, V, A: Allocator, C: Counting> Drop for SoftRemoval<'_, K, V, A, C> {
+    fn drop(&mut self) {
+        // SAFETY: (whole body) nothing but this guard touched the tree's
+        // shape since `new` if the pair is still here, so the slots are as
+        // `new` left them. Otherwise the tree is valid except for underflow
+        // in `leaf` (insertions never free nodes, so `leaf` is live).
+        self.res.release::<K, V, C, A>(&self.map.alloc);
+        unsafe {
+            if let Some((k, v)) = self.kv.take() {
+                if self.height == 0 {
+                    S::<K, V>::insert_kv_fit(self.node, self.idx, k, v);
+                } else {
+                    let pk = ptr::replace(S::<K, V>::key(self.node, self.idx), k);
+                    let pv = ptr::replace(S::<K, V>::val(self.node, self.idx), v);
+                    S::<K, V>::insert_kv_fit(self.leaf, S::<K, V>::len(self.leaf), pk, pv);
+                }
+                self.map.len += 1;
+            } else {
+                self.map.fix_underflow(self.leaf, &mut None);
+            }
+        }
     }
 }

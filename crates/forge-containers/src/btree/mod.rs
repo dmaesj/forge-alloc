@@ -124,6 +124,14 @@ impl<T> From<InsertError<T>> for AllocError {
     }
 }
 
+impl<T: PartialEq> PartialEq for InsertError<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value
+    }
+}
+
+impl<T: Eq> Eq for InsertError<T> {}
+
 impl<T> fmt::Debug for InsertError<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InsertError").finish_non_exhaustive()

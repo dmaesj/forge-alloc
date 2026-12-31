@@ -525,6 +525,11 @@ freed when the guard drops. No per-tree field is needed (the chain lives in
 the guard, 24 B), and nodes cannot cross trees because the guard holds `&mut`
 to its tree. Milestone B-3.
 
+**Superseded for the re-score path (§13.3):** `try_replace_key` /
+`try_replace` move one entry with only the allocations its new position
+needs, usually none. `try_reserve_insert` stays for general sequences, at
+worst-case cost.
+
 ### 6.3 Other allocating operations
 
 - `try_clone`: structural copy, node by node, preserving shapes and the root
@@ -847,8 +852,8 @@ re-review until only low findings).
 | B-2 | `node` module (plan consts, raw layout incl. `cap` header, full-cap leaves only), Plain map/set core: constructors, `len`/`is_empty`/`clear`/`Drop` (elements before allocator), lookups (`dyn` and `[u8]` Q), transactional `insert` with exact reservation, `entry`, `InsertError`, removal (`remove`, `take`, `pop_*`, `first`/`last`) written for any `len < MIN`, `Debug`/`PartialEq`/`Eq`/`Default`, `check_invariants`, model proptest, fault + panic injection, `SpanHeap` `in_use == 0` after clear/drop, Miri. |
 | B-3 | `iter`, `iter_mut`, `keys`, `values`, `values_mut`, `IntoIterator` x3 (dying), `range` (§6.5), `retain`, `drain_range` (drop removes the rest), `try_clone`, `try_from_iter_in` (last pair wins), `try_extend`, `try_reserve_insert` / `ReservedInsert`, `heap_bytes(class_fn)` + `node_usage`; variance/dropck/Send compile tests. |
 | B-4 | `Counted`: count maintenance, `rank` (lower bound), `index_of`, `nth`, `nth_mut`, `range_by_index`, `count_range`, `drain_range_by_index`; model tests vs indices. |
-| B-5 | Small-leaf tiers (growth on insert, best-effort shrink on removal, §4.3), append split, class-landing test (§4.5), search tuning by benchmark. |
-| B-6 | Benchmarks + gates incl. the 1/3/10-member churn report, 1024 B target evaluation for large zsets, fuzz target, rustdoc/README/CHANGELOG, forge-containers 0.2.0 (full CI sequence locally before push, including `cargo doc -D warnings`). |
+| B-5 | Small-leaf tiers (growth on insert, best-effort shrink on removal, §4.3), append split, bulk `drain_range` by tree split (§13.3), class-landing test (§4.5), search tuning by benchmark. |
+| B-6 | Benchmarks + gates incl. the 1/3/10-member churn report, re-score bench (ZINCRBY on 1k members: `try_replace_key` vs remove + insert, §13.3), 1024 B target evaluation for large zsets, fuzz target, rustdoc/README/CHANGELOG, forge-containers 0.2.0 (full CI sequence locally before push, including `cargo doc -D warnings`). |
 
 ### 13.1 B-2 implementation notes (2026-12-30)
 
@@ -976,6 +981,85 @@ dedicated tests:
 
 Deferred: `range_mut` (non-goal); the `Iter` lazy descent; the
 `try_from_iter_in` append fast path (B-5); R-3.
+
+### 13.3 B-3 review fixes (2026-12-30)
+
+Both reviews (ours and Determ's) found the same MEDIUM: `try_reserve_insert`
+always reserves the worst case. That is 1 leaf plus `h + 1` internal nodes,
+mostly freed again, so every re-score costs 2 to 6 allocate/free pairs. Near
+OOM it can also fail where take-then-insert would have succeeded.
+
+**Chosen design: option (a), a combined operation.**
+`BTreeMap::try_replace_key(old, new_cmp, f)` and `BTreeSet::try_replace(old,
+new_cmp, f)`:
+
+1. Search `old`. If it is absent, return `Ok(None)`; `f` does not run.
+2. **Soft-remove** the old entry: read it out of its slot (the predecessor
+   moves up if it was internal) **without rebalancing**. The tree keeps its
+   shape, so this is exactly undoable with no allocation. At most one leaf
+   is one element short, and only the root can be empty.
+3. Find the new position with `new_cmp` (how the new key compares to a
+   stored key) and reserve exactly what an insertion there needs
+   (`reserve_for`). That is **zero** nodes unless the target leaf is full. On
+   `AllocError`, undo step 2: the map is unchanged, the old entry is in
+   place, and `f` has not run.
+4. Run `f(old_k, old_v) -> (new_k, new_v)`, re-search `new_k` with `Ord` and
+   insert it using the reservation. Then repair the deferred underflow, which
+   never allocates. Unused reserved nodes are freed.
+
+The design note warned that merges on the removal path can fill nodes on the
+insert path. That is avoided by construction: nothing is merged until the
+insert is done. Insertion never frees a node, so the short leaf is still
+live when the repair runs. Splits above it leave its ancestors at
+`>= MIN`, so `fix_underflow`'s precondition holds.
+
+Contract on `new_cmp`: it must agree with `Ord` for the key `f` returns. If
+it does not, the key is still inserted at its real position. If that
+position needs a node and the allocation is refused, the error carries the
+new pair back. The old entry is gone at that point, but the result is still
+safe: no leak, no undefined behaviour. A closure is used rather than
+`K: Borrow<R>`, so Determ can describe `(new_score, member)` from the
+command arguments without building a key. If the new key equals another
+stored key, that entry keeps its key and takes the value, and its old value
+is returned, as with `insert`.
+
+Panics: if `new_cmp` or the search panics, the soft removal is undone. If
+`f` or `Ord` panics after `f`, the old entry is gone, the underflow is
+repaired and the reservation freed. A guard (`SoftRemoval`) owns the
+pending state and the reservation.
+
+`ReservedInsert` is kept for arbitrary remove-then-insert sequences, with its
+cost documented. A lazy version cannot guarantee the insert without knowing
+the key. It also gained `reserved_bytes(class)`. `heap_bytes` documents that
+it excludes a live guard's reserve, and `mem::forget` on a guard is
+documented to leak the reserve while the map stays valid. The set guard
+gained `set()` (via `repr(transparent)` on `BTreeSet`), `reserved_bytes` and
+a `Debug` that shows the set. Set `Range` already passes `size_hint` through.
+`try_extend` (stored key kept, value replaced) and `try_from_iter_in` (last
+pair wins for both) now document their duplicate handling against each
+other. `InsertError<T>` gained `PartialEq`/`Eq` (comparing the input).
+
+Tests:
+- Zero allocations when no split is needed: a small map, and a ZINCRBY-style
+  workload in which every move whose target leaf has room is asserted to
+  allocate nothing.
+- Fault injection at every allocation over moves into full leaves (built
+  from ascending inserts). For each refused budget, `f` did not run, the
+  fingerprint is unchanged and nothing leaked. The first budget that
+  succeeds equals the blocks allocated, so the reservation is exact.
+- A `Rekey` op in the model proptests.
+- Edge cases: moving onto an existing key, a no-op move, internal-node
+  (predecessor) keys, a lying `new_cmp` with and without an allocation
+  budget, a panic in `new_cmp` and in `f`, and emptying the root leaf.
+- Accounting for `reserved_bytes` and the set guard.
+
+**B-6 bench (added):** a re-score on a 1k-member zset, comparing ZINCRBY via
+`try_replace_key` against `remove` + `insert` (and against
+`try_reserve_insert`), with allocations per operation reported.
+
+**Deferred to B-5:** review R-2, a bulk `drain_range` that splits the tree
+at the bounds (O(log n + k) instead of k tracked removals). It belongs with
+the append-split work.
 
 ## 14. Reconciliation with `BTREE_API_SUBSET_DETERM.md`
 

@@ -16,6 +16,9 @@ use super::{Counting, Global, InsertError, Plain};
 /// Fallible where it can allocate, infallible where it removes; see the
 /// [module docs](super). Values are stored once; the set keeps no value
 /// array (`()` is zero-sized).
+// `repr(transparent)`: a `&BTreeMap<K, (), A, C>` is reinterpreted as a
+// `&BTreeSet` by `ReservedInsert::set`.
+#[repr(transparent)]
 pub struct BTreeSet<K, A: Allocator = Global, C: Counting = Plain> {
     map: BTreeMap<K, (), A, C>,
 }
@@ -209,7 +212,40 @@ impl<K, A: Allocator, C: Counting> BTreeSet<K, A, C> {
         })
     }
 
+    /// Replace the element equal to `old` with `f(old)` without cloning it,
+    /// allocating only what the new position needs (usually nothing). See
+    /// [`BTreeMap::try_replace_key`]: `new_cmp(stored)` says how the **new**
+    /// element compares to `stored`.
+    ///
+    /// Returns `Ok(None)` if `old` is absent (`f` did not run). Returns
+    /// `Ok(Some(true))` once moved. Returns `Ok(Some(false))` if an equal
+    /// element was already present; it is kept and the new one dropped.
+    ///
+    /// # Errors
+    ///
+    /// `InsertError` holding `None`: allocation refused, set **unchanged**,
+    /// `f` did not run. `Some(k)` happens only if `f`'s result disagrees with
+    /// `new_cmp` and its real position could not be allocated; `old` is gone.
+    pub fn try_replace<Q, F>(
+        &mut self,
+        old: &Q,
+        new_cmp: impl FnMut(&K) -> core::cmp::Ordering,
+        f: F,
+    ) -> Result<Option<bool>, InsertError<Option<K>>>
+    where
+        K: Borrow<Q> + Ord,
+        Q: ?Sized + Ord,
+        F: FnOnce(K) -> K,
+    {
+        match self.map.try_replace_key(old, new_cmp, |k, ()| (f(k), ())) {
+            Ok(r) => Ok(r.map(|displaced| displaced.is_none())),
+            Err(e) => Err(InsertError::new(e.into_inner().map(|(k, ())| k))),
+        }
+    }
+
     /// Insert every element of `iter`; present elements are kept.
+    /// (Unlike [`Self::try_from_iter_in`], where the last equal element
+    /// wins.)
     ///
     /// # Errors
     ///
@@ -442,11 +478,28 @@ impl<K, A: Allocator, C: Counting> fmt::Debug for DrainRange<'_, K, A, C> {
 
 /// A set borrowed together with the nodes of one insertion, from
 /// [`BTreeSet::try_reserve_insert`]; [`Self::insert`] cannot fail.
+///
+/// Same cost and caveats as the map's [`map::ReservedInsert`]. To move one
+/// element, [`BTreeSet::try_replace`] usually allocates nothing.
 pub struct ReservedInsert<'a, K, A: Allocator = Global, C: Counting = Plain> {
     inner: map::ReservedInsert<'a, K, (), A, C>,
 }
 
 impl<K, A: Allocator, C: Counting> ReservedInsert<'_, K, A, C> {
+    /// The set, for reading.
+    pub fn set(&self) -> &BTreeSet<K, A, C> {
+        let m: *const BTreeMap<K, (), A, C> = self.inner.map();
+        // SAFETY: `BTreeSet` is a `repr(transparent)` wrapper of exactly
+        // this map type; the shared borrow keeps `self` borrowed.
+        unsafe { &*m.cast::<BTreeSet<K, A, C>>() }
+    }
+
+    /// Bytes held by the reservation; see
+    /// [`map::ReservedInsert::reserved_bytes`].
+    pub fn reserved_bytes(&self, class: impl Fn(NonZeroLayout) -> usize) -> usize {
+        self.inner.reserved_bytes(class)
+    }
+
     /// `true` if an element equal to `value` is present.
     pub fn contains<Q>(&self, value: &Q) -> bool
     where
@@ -505,6 +558,8 @@ impl<K, A: Allocator, C: Counting> ReservedInsert<'_, K, A, C> {
 
 impl<K: fmt::Debug, A: Allocator, C: Counting> fmt::Debug for ReservedInsert<'_, K, A, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ReservedInsert").finish_non_exhaustive()
+        f.debug_struct("ReservedInsert")
+            .field("set", self.set())
+            .finish_non_exhaustive()
     }
 }
