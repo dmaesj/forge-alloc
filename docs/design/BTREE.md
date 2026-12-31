@@ -1,8 +1,8 @@
 # Design: fallible, allocator-parametric `BTreeMap` / `BTreeSet` (forge-containers 0.2.0)
 
-Status: **r0 (B-1, design only), 2026-12-30. For review by Determ before any
-implementation.** Consumer: Determ / determ-kv (zset, expiry, WATCH, streams),
-determ-cache.
+Status: **r1, 2026-12-30: reviewed by Determ; D1-D3 accepted, Q3-Q15
+answered (§15, binding); B-2 (plain map/set core) in progress.** Consumer:
+Determ / determ-kv (zset, expiry, WATCH, streams), determ-cache.
 Supersedes: `docs/design/BTREE_API_SUBSET_DETERM.md` (2026-12-29). Where the
 two disagree, **this document wins**; §14 lists every difference.
 
@@ -11,7 +11,7 @@ tree whose root is a leaf has `h = 0`; a tree has `h + 1` levels). Sizes are
 for 64-bit targets. "Class" = a `SpanHeap` size class
 (`crates/forge-alloc/src/layout/span_heap/class.rs`). Every point where this
 design departs from the agreed spec is tagged **[D#]**; every point Determ
-must decide is tagged **[Q#]** and collected in §15.
+decided is cited as "Determ Q#"; the answers are collected in §15.
 
 ---
 
@@ -21,7 +21,7 @@ must decide is tagged **[Q#]** and collected in §15.
 |---|---|---|
 | C1 | Nodes allocated through `A: forge_alloc_core::Allocator`, stored per tree; ZST allocator costs 0 B; `Api2Compat` allocators work; require nothing else | §3 (**[D1]**: `MoveStable` on constructors) |
 | C2 | Every allocating mutation is fallible and leaves the tree **unchanged** on failure; exact reservation count | §6.2, §6.3, §9 (**[D2]** error type, **[D3]** `try_extend`) |
-| C3 | `remove`/`take`/`pop_*` infallible, by value, no `Clone`; proof removal never allocates | §6.4 |
+| C3 | `remove`/`take`/`pop_*` infallible, by value, no `Clone`; proof removal never requires an allocation | §6.4 |
 | C4 | No `Clone`/`FromIterator`/`Extend` impls; `try_clone`, `try_from_iter_in`, `try_extend`; `Debug`, `PartialEq`, `Eq`, `Default` (A: Default) | §2, §6.8 |
 | C5 | `len`, `is_empty`, `clear`; `new`/`new_in`/empty trees allocate nothing | §2, §5 (I1) |
 | C6 | Lookups generic over `Q: ?Sized + Ord`, `K: Borrow<Q>`; works for `dyn Trait` and `[u8]` | §2.3 |
@@ -29,7 +29,7 @@ must decide is tagged **[Q#]** and collected in §15.
 | C8 | `range` over every `RangeBounds<Q>` incl. `(Bound<&Q>, Bound<&Q>)`; double-ended; **never panics** (lo > hi, `(Excluded(x), Excluded(x))` -> empty) | §6.5 |
 | C9 | `first`/`last`, `first_key_value`/`last_key_value`, `pop_first`/`pop_last`, `retain`, range drain | §2, §6.6 |
 | C10 | Opt-in counted variant (type parameter, default `Plain`): `rank`, `nth`, index-range iteration in O(log n); plain pays nothing | §4.4, §6.7 |
-| C11 | Small trees: one small leaf; reduced-capacity root leaf grows fallibly to full; node sizes land in a class | §4.3, §4.5 |
+| C11 | Small trees: one small leaf; reduced-capacity root leaf grows fallibly to full and shrinks best-effort (Q13); node sizes land in a class | §4.3, §4.5 |
 | C12 | `no_std` + `alloc` | §2 |
 
 Non-goals (not requested, not built): `range_mut`, `split_off`, `append`,
@@ -43,22 +43,22 @@ Sizes measured from Determ's source (`E:\Determ\crates\determ-kv`,
 
 | Container | K | V | K B | V B | Notes |
 |---|---|---|---|---|---|
-| zset `by_score` | `ZKey { score: Score(f64), member: Bytes }` | - | 40 | 0 | lookups via `Q = dyn ZKeyView + 'a`; **Counted** |
+| zset `by_score` | `ZKey { score: Score(f64), member: KBytes }` | - | 32 | 0 | lookups via `Q = dyn ZKeyView + 'a`; **Counted** |
 | expiry `slots` | `(u64, u64)` | - | 16 | 0 | Copy; mostly ascending inserts, `pop_first` |
-| WATCH registry | `Bytes` | `Watched { refs: u32, version: u64 }` | 32 | **16** | spec said 12 B: it is 16 B (u64 alignment) — **[Q3]**; `is_empty` per write |
-| stream `entries` | `StreamEntryId { ms, seq }` | `Box<[Bytes]>` | 16 | 16 | append-only ascending ids |
-| stream `groups` | `Bytes` | `Group` | 32 | >100 | few per stream |
-| stream `pel` | `StreamEntryId` | `Pending { consumer: Bytes, delivery_ms, count }` | 16 | 48 | |
-| stream `consumers` | `Bytes` | `Consumer { seen_ms, active_ms: Option<u64>, pending: BTreeSet<Id> }` | 32 | 56 | V = 24 + tree header (32 B with an 8 B allocator handle) |
+| WATCH registry | `KBytes` | `Watched { refs: u32, version: u64 }` | 24 | 16 | `is_empty` per write |
+| stream `entries` | `StreamEntryId { ms, seq }` | `Box<[KBytes]>`-like | 16 | 16 | append-only ascending ids |
+| stream `groups` | `KBytes` | `Group` | 24 | >100 | few per stream |
+| stream `pel` | `StreamEntryId` | `Pending { consumer: KBytes, delivery_ms, count }` | 16 | 40 | |
+| stream `consumers` | `KBytes` | `Consumer { seen_ms, active_ms: Option<u64>, pending: BTreeSet<Id> }` | 24 | 56 | V = 24 + tree header (32 B with an 8 B allocator handle) |
 | consumer `pending` | `StreamEntryId` | - | 16 | 0 | |
 | determ-cache | `u64` | `CacheEntry<u64>` | 8 | 56 | |
-| pub/sub | `Bytes` | `BTreeSet<Bytes>` | 32 | 32 | V = tree header with `KvHeap` |
+| pub/sub | `KBytes` | `BTreeSet<KBytes>` | 24 | 32 | V = tree header with `KvHeap` |
 
-`Bytes` is `bytes::Bytes` today (32 B: ptr, len, data, vtable). The old subset
-doc says keys will move to determ-kv's own byte type (`KBytes`, task 428ae6
-K2a); its size is not in the tree yet, so **32 B is assumed** and the §4.5
-table must be re-run if it differs **[Q3]**. Nothing in the design depends on
-the exact size; only the capacity table does.
+Every stored byte string becomes determ-kv's `KBytes` (Determ answer to Q3):
+**24 B**, inline up to 22 bytes, `!Send`/`!Sync`, its `Drop` frees through a
+static call. A 16 B / 14-byte-inline variant is being measured; §4.5 gives
+both tables. Nothing in the design depends on the exact size; only the
+capacity table does.
 
 Determ's allocator: `KvHeap = OsSpanHeap` (an `Rc` handle, 8 B, `Clone`,
 `!Send`, implements both the forge `Allocator` and `MoveStable`), tests use
@@ -87,8 +87,8 @@ pub struct BTreeMap<K, V, A: Allocator = Global, C: Counting = Plain> {
     alloc: A,
     _m: PhantomData<(K, V, C)>,
 }
-pub struct BTreeSet<T, A: Allocator = Global, C: Counting = Plain> {
-    map: BTreeMap<T, (), A, C>,
+pub struct BTreeSet<K, A: Allocator = Global, C: Counting = Plain> {
+    map: BTreeMap<K, (), A, C>,
 }
 
 /// An insertion failed for lack of memory. Carries back what was passed in.
@@ -100,8 +100,8 @@ impl<T> Debug, Display ("memory allocation failed"), core::error::Error
 
 `size_of::<BTreeMap<K, V, Global, C>>() == 24` for every `K`, `V`, `C`
 (asserted in tests); with `KvHeap` it is 32. Parameter order is
-`<K, V, A, C>`: Determ always names `A`, so `C` last keeps the plain case short
-**[Q12]**.
+`<K, V, A, C>` for the map and `<K, A, C>` for the set (Determ Q12): Determ always
+names `A`, so `C` last keeps the plain case short.
 
 `A` carries only `A: Allocator` at the type level (needed by `Drop`). `Clone`
 is required only by `try_clone` — a relaxation of C1, not a deviation.
@@ -129,7 +129,7 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     // allocating mutations
     pub fn insert(&mut self, k: K, v: V) -> Result<Option<V>, InsertError<(K, V)>>;  // [D2]
     pub fn entry(&mut self, k: K) -> Entry<'_, K, V, A, C>;         // never allocates
-    pub fn try_reserve_insert(&mut self) -> Result<ReservedInsert<'_, K, V, A, C>, AllocError>; // [Q5]
+    pub fn try_reserve_insert(&mut self) -> Result<ReservedInsert<'_, K, V, A, C>, AllocError>; // §6.2
     pub fn try_extend<I: IntoIterator<Item = (K, V)>>(&mut self, iter: I)
         -> Result<(), InsertError<(K, V)>>;                         // [D3]
     pub fn try_clone(&self) -> Result<Self, AllocError> where K: Clone, V: Clone, A: Clone;
@@ -139,15 +139,15 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     pub fn pop_first(&mut self) -> Option<(K, V)>;
     pub fn pop_last(&mut self) -> Option<(K, V)>;
     pub fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, f: F);
-    pub fn drain_range<Q, R: RangeBounds<Q>>(&mut self, r: R) -> DrainRange<'_, K, V, A, C>; // [Q7]
+    pub fn drain_range<Q, R: RangeBounds<Q>>(&mut self, r: R) -> DrainRange<'_, K, V, A, C>; // drop removes the rest
     // iteration
     pub fn iter(&self) -> Iter<'_, K, V>;          pub fn iter_mut(&mut self) -> IterMut<'_, K, V>;
     pub fn keys(&self) -> Keys<'_, K, V>;          pub fn values(&self) -> Values<'_, K, V>;
     pub fn values_mut(&mut self) -> ValuesMut<'_, K, V>;
     pub fn range<Q, R: RangeBounds<Q>>(&self, r: R) -> Range<'_, K, V>;
-    // memory accounting (§4.6) [Q8]
+    // memory accounting (§4.6)
     pub fn node_usage(&self) -> NodeUsage;
-    pub fn heap_bytes_by(&self, class: impl Fn(NonZeroLayout) -> usize) -> usize;
+    pub fn heap_bytes(&self, class: impl Fn(NonZeroLayout) -> usize) -> usize;
 }
 impl<K, V, A: Allocator> BTreeMap<K, V, A, Counted> {               // §6.7
     pub fn rank<Q>(&self, k: &Q) -> usize;                  // # of keys < k
@@ -155,6 +155,7 @@ impl<K, V, A: Allocator> BTreeMap<K, V, A, Counted> {               // §6.7
     pub fn nth(&self, i: usize) -> Option<(&K, &V)>;
     pub fn nth_mut(&mut self, i: usize) -> Option<(&K, &mut V)>;
     pub fn range_by_index<R: RangeBounds<usize>>(&self, r: R) -> Iter<'_, K, V>; // clamped, never panics
+    pub fn count_range<Q: ?Sized + Ord, R: RangeBounds<Q>>(&self, r: R) -> usize; // O(log n), lo > hi -> 0
 }
 ```
 
@@ -202,14 +203,14 @@ including `(Bound<&Q>, Bound<&Q>)` (std implements that for `Q: ?Sized`).
 
 ### 2.4 Set
 
-`BTreeSet<T, A, C>` is a thin wrapper over `BTreeMap<T, (), A, C>`:
+`BTreeSet<K, A, C>` is a thin wrapper over `BTreeMap<K, (), A, C>`:
 `new`, `new_in`, `try_from_iter_in`, `len`, `is_empty`, `clear`,
-`insert(t) -> Result<bool, InsertError<T>>`,
-`replace(t) -> Result<Option<T>, InsertError<T>>`, `contains`, `get`,
-`take(&Q) -> Option<T>`, `remove(&Q) -> bool`, `first`, `last`, `pop_first`,
-`pop_last`, `retain(FnMut(&T) -> bool)`, `drain_range`, `iter`, `range`,
+`insert(k) -> Result<bool, InsertError<K>>`,
+`replace(k) -> Result<Option<K>, InsertError<K>>`, `contains`, `get`,
+`take(&Q) -> Option<K>`, `remove(&Q) -> bool`, `first`, `last`, `pop_first`,
+`pop_last`, `retain(FnMut(&K) -> bool)`, `drain_range`, `iter`, `range`,
 `into_iter`, `try_clone`, `try_extend`, `try_reserve_insert`, `node_usage`,
-`heap_bytes_by`; for `Counted`: `rank`, `index_of`, `nth`, `range_by_index`.
+`heap_bytes`; for `Counted`: `rank`, `index_of`, `nth`, `range_by_index`, `count_range`.
 `V = ()` is a ZST, so sets store no value array (§4.2).
 
 ## 3. Allocator contract
@@ -278,7 +279,7 @@ Header (16 B on 64-bit, both kinds):
 | 0 | `parent` | `Option<NonNull<u8>>` | owning internal node; `None` for the root |
 | 8 | `parent_idx` | `u16` | edge index in the parent |
 | 10 | `len` | `u16` | initialized KV slots |
-| 12 | `cap` | `u16` | leaf: this leaf's capacity (tier, §4.3); internal: unused |
+| 12 | `cap` | `u16` | leaf: this leaf's capacity (tier, §4.3); internal: `I_CAP` (so the value offset is computed the same way for both kinds) |
 | 14 | - | pad | |
 
 Leaf: `header | keys[cap] | vals[cap]`.
@@ -301,7 +302,7 @@ the 8-aligned types in §1), `H = 16`, `E = 8` (edge), and
 - `L_CLASS = max(TARGET, class(H + 5·slot))`, `L_CAP = (L_CLASS - H) / slot`.
 - `I_CLASS = max(TARGET, class(H + 5·slot + 6·E·k))` with `k = 2` if counted
   else 1; `I_CAP` = the largest `c` with `H + c·slot + (c+1)·E·k ≤ I_CLASS`.
-- `TARGET = 512` B **[Q4]**. `MIN_CAP = 5` (so `I_MIN ≥ 2` keys, fan-out ≥ 3,
+- `TARGET = 512` B (one constant, Determ Q4). `MIN_CAP = 5` (so `I_MIN ≥ 2` keys, fan-out ≥ 3,
   which bounds height, I12).
 - `slot == 0` (ZST keys and values): `L_CAP = I_CAP = 11`.
 - `slot` so large that `H + 5·slot > 1 MiB`: the node is a `SpanHeap` LARGE
@@ -344,10 +345,22 @@ allocate/copy/free sequence makes the failure point unambiguous.
 
 A root leaf at `L_CAP` splits normally; every non-root leaf has
 `cap == L_CAP` (I7), so small leaves never take part in merges or steals.
-Leaves never shrink: removal must not allocate, and a tree that grew and then
-shrank keeps its full root leaf. A `try_shrink_to_fit` can be added if Determ
-wants it **[Q13]**. When `len` reaches 0 the root is freed (I1), so a tree
-emptied and refilled starts at tier 0 again **[Q9]**.
+When `len` reaches 0 the root is freed (I1), so a tree emptied and refilled
+starts at tier 0 again (Determ Q9: accepted).
+
+**Best-effort automatic shrink** (Determ Q13; no `try_shrink_to_fit`). After a
+removal has fully completed, if the tree is a single root leaf (`h = 0`) and
+`len < cap / 4` and a smaller tier exists, the leaf is moved to the next lower
+tier: allocate the smaller block, copy, free the old block, set `root`. If the
+allocator refuses, the current leaf is kept and the removal still succeeds.
+`remove`/`take`/`pop_*` stay infallible (`Option`). Because the attempt starts
+only once the tree is consistent and the removed `(K, V)` is held in a local,
+an allocator panic there unwinds with the tree valid (the element is then
+dropped during unwinding, never double-dropped). Hysteresis: after a shrink
+`len < new_cap / 2`, and growth happens only at `len == cap`, so the tiers
+cannot thrash. Removals inside a `ReservedInsert` guard (§6.2) do not shrink,
+so the reservation stays sufficient. Internal nodes and non-root leaves are
+freed on merge as usual and never resized.
 
 ### 4.4 Counted variant
 
@@ -359,42 +372,50 @@ has no counts region and whose `I_CAP` is unaffected. Per-edge counts in the
 parent (rather than a size in each child's header) keep `rank`/`nth` to one
 contiguous array per level instead of touching every sibling's header.
 
-### 4.5 Node sizes for Determ's types (TARGET = 512, 64-bit, Bytes = 32 B)
+### 4.5 Node sizes for Determ's types (TARGET = 512, 64-bit)
 
 Format: `cap : bytes -> class`. Tiers are the reduced-capacity root leaves,
-in growth order.
+in growth order. `KBytes` = 24 B (current determ-kv main):
 
 | Tree | K+V B | small-leaf tiers | full leaf | internal (Plain) | internal (Counted) |
 |---|---|---|---|---|---|
-| zset `BTreeSet<ZKey>` | 40+0 | 1:56->64, 2:96->96, 4:176->192, 9:376->384 | 12:496->512 | 10:504->512 | 8:480->512 |
-| stream id set `BTreeSet<Id>` | 16+0 | 1:32->32, 2:48->48, 4:80->80, 9:160->160, 19:320->320 | 31:512->512 | 20:504->512 | 15:512->512 |
-| expiry `BTreeSet<(u64,u64)>` | 16+0 | same as id set | 31:512->512 | 20:504->512 | 15:512->512 |
-| WATCH `BTreeMap<Bytes, Watched>` (actual 16 B) | 32+16 | 1:64->64, 2:112->112, 4:208->224, 9:448->448 | 10:496->512 | 8:472->512 | 7:480->512 |
-| WATCH if `Watched` were 12 B | 32+12 | 1:60->64, 2:104->112, 4:192->192, 8:368->384 | 11:500->512 | 9:492->512 | 8:512->512 |
-| PEL `BTreeMap<Id, Pending>` | 16+48 | 1:80->80, 2:144->160, 4:272->320 | 7:464->512 | 6:456->512 | 6:512->512 |
+| zset `BTreeSet<ZKey>` (f64 + KBytes) | 32+0 | 1:48->48, 2:80->80, 4:144->160, 9:304->320 | 15:496->512 | 12:504->512 | 10:512->512 |
+| stream id set / expiry `(u64,u64)` | 16+0 | 1:32->32, 2:48->48, 4:80->80, 9:160->160, 19:320->320 | 31:512->512 | 20:504->512 | 15:512->512 |
+| WATCH `BTreeMap<KBytes, Watched>` | 24+16 | 1:56->64, 2:96->96, 4:176->192, 9:376->384 | 12:496->512 | 10:504->512 | 8:480->512 |
+| PEL `BTreeMap<Id, Pending>` | 16+40 | 1:72->80, 2:128->128, 4:240->256 | 8:464->512 | 7:472->512 | 6:464->512 |
 | determ-cache `BTreeMap<u64, CacheEntry>` | 8+56 | 1:80->80, 2:144->160, 4:272->320 | 7:464->512 | 6:456->512 | 6:512->512 |
-| stream `entries` `BTreeMap<Id, Box<[Bytes]>>` | 16+16 | 1:48->48, 2:80->80, 4:144->160, 9:304->320 | 15:496->512 | 12:504->512 | 10:512->512 |
-| `consumers` `BTreeMap<Bytes, Consumer>` | 32+56 | 1:104->112, 2:192->192, 4:368->384 | 5:456->512 | 5:504->512 | 5:552->640 |
-| pub/sub `BTreeMap<Bytes, BTreeSet<Bytes>>` | 32+32 | 1:80->80, 2:144->160, 4:272->320 | 7:464->512 | 6:456->512 | 6:512->512 |
+| stream `entries` `BTreeMap<Id, Box<[KBytes]>>` | 16+16 | 1:48->48, 2:80->80, 4:144->160, 9:304->320 | 15:496->512 | 12:504->512 | 10:512->512 |
+| `consumers` `BTreeMap<KBytes, Consumer>` | 24+56 | 1:96->96, 2:176->192, 4:336->384 | 6:496->512 | 5:464->512 | 5:512->512 |
+| pub/sub `BTreeMap<KBytes, BTreeSet<KBytes>>` | 24+32 | 1:72->80, 2:128->128, 4:240->256 | 8:464->512 | 7:472->512 | 6:464->512 |
 
-Consequences: a 1-member zset is one 64 B block, a 3-member zset one 192 B
-block (std: one ~456 B leaf); a 1-entry PEL one 80 B block. Every size lands
-in its class with too little slack for one more element (the counted
-`consumers` internal node is the only row that leaves the 512 class: 5 is
-`MIN_CAP`). With `TARGET = 1024` the full leaves are
-ZKey 25, id 63, PEL 15 (all in the 1024 class) — fewer, larger nodes, but a
-just-split small tree costs 3 KiB instead of 1.5 KiB **[Q4]**. The table is
+Variant with a 16 B `KBytes` (rows that change):
+
+| Tree | K+V B | small-leaf tiers | full leaf | internal (Plain) | internal (Counted) |
+|---|---|---|---|---|---|
+| zset `BTreeSet<ZKey>` | 24+0 | 1:40->48, 2:64->64, 4:112->112, 8:208->224, 18:448->448 | 20:496->512 | 15:504->512 | 12:512->512 |
+| WATCH | 16+16 | 1:48->48, 2:80->80, 4:144->160, 9:304->320 | 15:496->512 | 12:504->512 | 10:512->512 |
+| PEL | 16+32 | 1:64->64, 2:112->112, 4:208->224, 9:448->448 | 10:496->512 | 8:472->512 | 7:480->512 |
+| `consumers` | 16+56 | 1:88->96, 2:160->160, 4:304->320 | 6:448->512 | 6:504->512 | 5:472->512 |
+| pub/sub | 16+32 | 1:64->64, 2:112->112, 4:208->224, 9:448->448 | 10:496->512 | 8:472->512 | 7:480->512 |
+
+Consequences (24 B): a 1-member zset is one 48 B block, a 3-member zset one
+160 B block (std: one ~360 B leaf); a 1-entry PEL one 80 B block. Every node
+lands in its class with too little slack for one more element (leaf: one
+slot; internal: one slot plus its edge and count). `TARGET = 512` is one
+constant (Determ Q4); B-6 evaluates 1024 for large zsets. The table is
 regenerated by a test (B-5) that asserts every row.
 
 ### 4.6 Memory accounting
 
-`node_usage()` returns `{ leaves, internals, root_leaf_cap, leaf_layout,
-internal_layout }` by visiting internal nodes only (leaves are counted from
-the bottom internal level's edge counts): O(n / L_CAP) work, no per-tree
-counters. `heap_bytes_by(class)` = Σ over nodes of `class(layout)`; Determ
-passes `KvAlloc::class_size` and gets class-rounded bytes for MEMORY USAGE
-(the "heap_bytes()" Determ r3 asked for). Alternative: O(1) counters cost 8 B
-per tree header **[Q8]**.
+`heap_bytes(class)` (Determ Q8) walks the tree and returns Σ over the tree's
+live nodes of `class(layout)`, where `layout` is exactly the layout the node
+was allocated with (the root leaf's tier included). The tree owns no other
+block, so with `class = KvAlloc::class_size` it equals **exactly** the sum of
+the heap's class sizes over the tree's live blocks; Determ's property test
+checks `in_use` against it. Cost: one visit per internal node (leaves are
+counted from the bottom internal level's edges plus the root leaf's `cap`),
+O(n / L_CAP); no per-tree counter. `node_usage()` returns the same walk as
+`{ leaves, internals, root_leaf_cap, leaf_layout, internal_layout }`.
 
 ## 5. Invariants (the unsafe code relies on these)
 
@@ -464,7 +485,8 @@ result index is always in `[0, len]` whatever `Ord` returns. User code
    `+ [1 internal]`.
    The maximum is `h + 2` (leaf split, all `h` internal levels split, new
    root). In the spec's convention (height = number of levels = `h + 1`)
-   that is exactly "height + 1", the `+1` being the new root. Allocate exactly `need` nodes into a free chain; if any
+   that is exactly "height + 1", the `+1` being the new root.
+   Allocate exactly `need` nodes into a free chain; if any
    allocation fails, free the ones already obtained (`deallocate` cannot
    fail) and return `Err(InsertError((k, v)))`. **Nothing has been mutated
    at that point**, so the tree is unchanged.
@@ -486,17 +508,22 @@ deadlines) instead of 50%. I6 allows the underfull spine nodes. Lands in B-5;
 removal (§6.4) is written for any `len < MIN` from B-2 so the invariant is
 not retrofitted.
 
-**`try_reserve_insert`** **[Q5]** generalizes step 5 for "remove, then
-re-insert" sequences (ZINCRBY / ZADD with a changed score must move a member
-without risking its loss): it reserves the worst case (1 leaf of the size the
-next insert could need + `h + 1` internal nodes; 1 leaf if empty) into a
-chain held by a `ReservedInsert<'a>` guard that borrows the tree mutably and
-offers `get`, `contains_key`, `remove`, `remove_entry`, `take` (set),
-`pop_first`, `pop_last`, and `insert(self, k, v) -> Option<V>`
-(**infallible**). Removals can only lower `h`, so the reservation stays
-sufficient. Unused nodes are freed when the guard drops. No per-tree field is
-needed (the chain lives in the guard, 24 B), and nodes cannot cross trees
-because the guard holds `&mut` to its tree.
+**`try_reserve_insert`** (Determ Q5: confirmed) generalizes step 5 for
+"remove, then re-insert" sequences: ZADD re-score and ZINCRBY move a member
+without cloning it. Flow: `let mut r = tree.try_reserve_insert()?;` (an
+`AllocError` here leaves the old entry in place), `let old = r.take(&probe);`,
+mutate, `r.insert(new_key, v);` — the insert is **guaranteed**. The guard
+reserves the worst case: 1 tier-0 leaf if the tree is empty; the next tier's
+leaf if the root is a small leaf; otherwise 1 full leaf + `h + 1` internal
+nodes. The chain is held by a `ReservedInsert<'a>` guard that borrows the
+tree mutably and offers `get`, `contains_key`, `remove`, `remove_entry`,
+`take` (set), `pop_first`, `pop_last`, and `insert(self, k, v) -> Option<V>`
+(**infallible**). Removals can only lower `h` and, inside the guard, never
+shrink the root leaf (§4.3), so the reservation stays sufficient; if they
+empty the tree, any reserved leaf becomes the new root. Unused nodes are
+freed when the guard drops. No per-tree field is needed (the chain lives in
+the guard, 24 B), and nodes cannot cross trees because the guard holds `&mut`
+to its tree. Milestone B-3.
 
 ### 6.3 Other allocating operations
 
@@ -508,15 +535,16 @@ because the guard holds `&mut` to its tree.
 - `try_from_iter_in(iter, alloc)`: insert one by one, with an O(1) append
   fast path when the item compares greater than the current last key (one
   `Ord` call). On failure the partial tree is dropped and `Err(AllocError)`
-  returned — **all-or-nothing**. Duplicates: the later value wins, the first
-  key is kept (std keeps the last pair; identical for Determ's keys) **[Q15]**.
+  returned — **all-or-nothing**. Duplicates: **the last pair wins** (key and
+  value, as in std; Determ Q15). It costs nothing: on `Found` the build path
+  swaps both the stored key and value and drops the old pair.
 - **[D3]** `try_extend(iter)`: **prefix semantics**. Items before the failing
   one stay inserted; the failing `(K, V)` comes back in the error; the rest of
   the iterator is dropped. All-or-nothing would require recording every
   replaced value (an allocation itself). The old subset doc lists `extend` as
   not needed, so this should cost nothing.
 
-### 6.4 Removal never allocates (proof)
+### 6.4 Removal never requires an allocation (proof)
 
 Removal of a KV found by search, `pop_first`/`pop_last`, `retain`,
 `drain_range`, `OccupiedEntry::remove`:
@@ -536,13 +564,22 @@ Removal of a KV found by search, `pop_first`/`pop_last`, `retain`,
 5. If a merge left the parent underfull, repeat step 4 one level up.
 6. If the root is an internal node with `len == 0` (one edge), make its only
    child the root (`parent = None`), free the old root, `height -= 1`.
+7. (Best effort, §4.3) if `h == 0` and `len < cap / 4` and a smaller tier
+   exists, try to move the root leaf to the next lower tier.
 
 Every step moves KVs/edges between nodes that already exist or frees a node.
 No step calls `allocate`. Small leaves (§4.3) are only ever roots, which have
 no siblings, so merges never meet a non-`L_CAP` leaf, and step 6 always
-promotes a full-capacity node. Hence `remove`, `take`, `pop_*`, `retain`,
-`drain_range` are infallible. They also run no user code after the initial
-search (`retain`'s predicate runs between removals, §8).
+promotes a full-capacity node. Hence **removal never requires an
+allocation**: `remove`, `take`, `pop_*`, `retain`, `drain_range` are
+infallible. They also run no user code after the initial search
+(`retain`'s predicate runs between removals, §8).
+
+The one allocation removal may *attempt* is the optional root-leaf shrink of
+§4.3 (step 7, single-root-leaf trees only), made after steps 1-6 have left
+the tree fully consistent. Its failure (refusal or panic) is not a removal
+failure: on refusal the current leaf is kept; on panic the tree is valid and
+the removed element is dropped during unwinding.
 
 ### 6.5 Range (never panics)
 
@@ -577,7 +614,8 @@ value. Each `next` completes one full removal before returning, so the tree
 is valid between calls and after `mem::forget`. **Drop removes and drops the
 rest of the range** (`Vec::drain` semantics, convenient for ZREMRANGEBYSCORE,
 XTRIM) with a guard so a panicking element `Drop` still finishes the job
-**[Q7]**. Infallible: removal never allocates (§6.4). For `Counted`, also
+(Determ Q7). Infallible: removal never requires an allocation (§6.4). For
+`Counted`, also
 `drain_range_by_index` (ZREMRANGEBYRANK).
 
 ### 6.7 Counted operations
@@ -589,9 +627,17 @@ XTRIM) with a guard so a panicking element `Drop` still finishes the job
 - Removal: `-= 1` along the path from the physical leaf; steal adjusts the
   two siblings' parent counts by `±(1 + moved edge's count)`; merge sets
   `counts[left] += 1 + counts[right]` and removes `counts[right]`.
-- `rank(q)`: descend; at an internal node with result index `i`,
-  `rank += Σ counts[0..i] + i`; `Found(i)` in an internal node adds
-  `counts[i]` and stops; in a leaf `rank += i`. O(h · I_CAP).
+- `rank(q)`: the number of elements `< q` (lower bound), defined whether or
+  not `q` is in the tree (Determ Q10). Descend; at an internal node with
+  result index `i`, `rank += Σ counts[0..i] + i`; `Found(i)` in an internal
+  node adds `Σ counts[0..=i] + i` and stops; in a leaf `rank += i`.
+  O(h · I_CAP).
+- `count_range(r)` (Determ Q10): `upper(end).saturating_sub(lower(start))`
+  with two rank descents: `lower` = `rank(x)` for `Included(x)`,
+  `rank_le(x)` (number `≤ x`) for `Excluded(x)`, 0 for `Unbounded`; `upper`
+  = `rank_le(x)` for `Included(x)`, `rank(x)` for `Excluded(x)`, `len` for
+  `Unbounded`. Every bound kind works, `lo > hi` (and `(Excluded(x),
+  Excluded(x))`) gives 0 through the saturation, never a panic. O(log n).
 - `nth(i)`: bounds-check `i < len`; at each internal node scan edges,
   subtracting `counts[e] + 1` until `i ≤ counts[e]` (descend, or hit KV `e`).
 - `range_by_index(a..b)`: clamp to `[0, len]`, locate both ends with the `nth`
@@ -650,9 +696,19 @@ implement `Drop`, so the compiler assumes their destructors may use any
 `K`/`V`, and requires borrowed data in `K`/`V` to strictly outlive the
 container. Practical effect: `let m = ..; let s = String::new();
 m.insert(&s, ..)` does not compile (std accepts it). Determ stores owned keys
-and values only, so this restricts nothing there **[Q14]**. `PhantomData<(K,
+and values only (Determ Q14), so this restricts nothing there. `PhantomData<(K,
 V)>` supplies covariance and the auto-trait behaviour of owning `K` and `V`;
 it would also matter for dropck if `may_dangle` were ever adopted.
+
+**Elements drop before the allocator** (Determ Q14: `KBytes` frees through a
+static call into the heap, so the heap must outlive every element). The tree's
+`Drop::drop` body drops every `K`/`V` and frees every node; the `alloc` field
+is dropped by the compiler only after `Drop::drop` returns. `IntoIter` (which
+owns `A` after `into_iter`) and `clear` follow the same order; `clear` keeps
+`A` in the tree. The guard that continues dropping after a panicking element
+runs inside `Drop::drop` too, so the order also holds on unwind. Tested from
+B-2 with an allocator whose `Drop` sets a flag that every element `Drop`
+asserts is still clear.
 
 ### 7.4 Send / Sync
 
@@ -774,9 +830,11 @@ full `iter`, short `range` (10 elements), `try_clone`; Counted vs Plain on
 insert/remove/rank/nth. Memory: bytes per element after random and ascending
 inserts (std measured with a counting global allocator).
 
-Proposed gates (to confirm with Determ): Plain/`Global` within 1.15x of std
-on get/insert/remove; Counted ≤ 1.08x Plain on insert/remove; bytes/element
-≤ std for random inserts and ≤ 0.65x std for ascending inserts.
+Gates (confirmed by Determ): Plain/`Global` within 1.15x of std on
+get/insert/remove; Counted ≤ 1.08x Plain on insert/remove; bytes/element ≤
+std for random inserts and ≤ 0.65x std for ascending inserts. Plus a
+small-set churn report: a 1-, 3- and 10-member set built and dropped 1M
+times on a `SpanHeap`, reported against std.
 
 ## 13. Milestones
 
@@ -785,12 +843,12 @@ re-review until only low findings).
 
 | | Scope |
 |---|---|
-| B-1 | This document; Determ review. |
-| B-2 | `node` module (plan consts, raw layout incl. `cap` header, full-cap leaves only), Plain map/set core: constructors, `len`/`is_empty`/`clear`/`Drop`, lookups (`dyn` and `[u8]` Q), transactional `insert` with exact reservation, `entry`, `InsertError`, removal (`remove`, `take`, `pop_*`, `first`/`last`) written for any `len < MIN`, `Debug`/`PartialEq`/`Eq`/`Default`, `check_invariants`, model proptest, fault + panic injection, Miri. |
-| B-3 | `iter`, `iter_mut`, `keys`, `values`, `values_mut`, `IntoIterator` x3 (dying), `range` (§6.5), `retain`, `drain_range`, `try_clone`, `try_from_iter_in`, `try_extend`, `try_reserve_insert` (if [Q5] yes), `node_usage`/`heap_bytes_by`; variance/dropck/Send compile tests. |
-| B-4 | `Counted`: count maintenance, `rank`, `index_of`, `nth`, `nth_mut`, `range_by_index`, `drain_range_by_index`; model tests vs indices. |
-| B-5 | Small-leaf tiers, append split, class-landing test (§4.5), search tuning by benchmark. |
-| B-6 | Benchmarks + gates, fuzz target, rustdoc/README/CHANGELOG, forge-containers 0.2.0 (full CI sequence locally before push, including `cargo doc -D warnings`). |
+| B-1 | This document; Determ review (done, r1). |
+| B-2 | `node` module (plan consts, raw layout incl. `cap` header, full-cap leaves only), Plain map/set core: constructors, `len`/`is_empty`/`clear`/`Drop` (elements before allocator), lookups (`dyn` and `[u8]` Q), transactional `insert` with exact reservation, `entry`, `InsertError`, removal (`remove`, `take`, `pop_*`, `first`/`last`) written for any `len < MIN`, `Debug`/`PartialEq`/`Eq`/`Default`, `check_invariants`, model proptest, fault + panic injection, `SpanHeap` `in_use == 0` after clear/drop, Miri. |
+| B-3 | `iter`, `iter_mut`, `keys`, `values`, `values_mut`, `IntoIterator` x3 (dying), `range` (§6.5), `retain`, `drain_range` (drop removes the rest), `try_clone`, `try_from_iter_in` (last pair wins), `try_extend`, `try_reserve_insert` / `ReservedInsert`, `heap_bytes(class_fn)` + `node_usage`; variance/dropck/Send compile tests. |
+| B-4 | `Counted`: count maintenance, `rank` (lower bound), `index_of`, `nth`, `nth_mut`, `range_by_index`, `count_range`, `drain_range_by_index`; model tests vs indices. |
+| B-5 | Small-leaf tiers (growth on insert, best-effort shrink on removal, §4.3), append split, class-landing test (§4.5), search tuning by benchmark. |
+| B-6 | Benchmarks + gates incl. the 1/3/10-member churn report, 1024 B target evaluation for large zsets, fuzz target, rustdoc/README/CHANGELOG, forge-containers 0.2.0 (full CI sequence locally before push, including `cargo doc -D warnings`). |
 
 ## 14. Reconciliation with `BTREE_API_SUBSET_DETERM.md`
 
@@ -804,48 +862,34 @@ re-review until only low findings).
 | `Clone` -> `try_clone`, same order | same, structural copy | same |
 | `range` panics in std; non-panicking preferred | never panics (C8) | spec |
 | node sizes "fixed per (K, V) so each is one size class" | plus small root-leaf tiers, each in a class (C11) | spec |
-| `heap_bytes()` (Determ r3) | `node_usage()` + `heap_bytes_by(class_fn)` [Q8] | this doc |
-| `try_*` returning `AllocError` | `InsertError<T>` converting into `AllocError` [D2] | pending Determ |
-| keys become determ-kv's own byte type | table assumes 32 B `Bytes` [Q3] | pending Determ |
+| `heap_bytes()` (Determ r3) | `heap_bytes(class_fn)`, exact sum of class sizes (Q8) | both |
+| `try_*` returning `AllocError` | `InsertError<T>` converting into `AllocError` [D2] | this doc (accepted) |
+| keys become determ-kv's own byte type | table uses `KBytes` = 24 B (and a 16 B variant) | same |
 
-## 15. Deviations and questions for Determ
+## 15. Deviations and Determ's answers (r1, binding)
 
-Deviations from the agreed spec:
+Deviations from the agreed spec, **all accepted by Determ**:
 
-- **[D1]** `A: MoveStable` on constructors (soundness; costs Determ nothing:
-  `KvHeap`, `Api2Compat<_>`, `Global` all satisfy it). OK?
+- **[D1]** `A: MoveStable` on constructors (soundness; `KvHeap`,
+  `Api2Compat<_>`, `Global` all satisfy it).
 - **[D2]** Insertion errors are `InsertError<T>` carrying the input back,
-  with `From<InsertError<T>> for AllocError` so `?` keeps working. OK, or
-  plain `AllocError` everywhere?
-- **[D3]** `try_extend` has prefix semantics on failure (not all-or-nothing).
-  `try_from_iter_in` is all-or-nothing. OK?
+  with `From<InsertError<T>> for AllocError` so `?` keeps working.
+- **[D3]** `try_extend` has prefix semantics on failure;
+  `try_from_iter_in` is all-or-nothing.
 
-Questions:
+Answers:
 
-- **[Q3]** `Watched` is 16 B, not 12 (`u32` + `u64`). What is the size of the
-  future `KBytes` key type? (§4.5 assumes `bytes::Bytes` = 32 B.)
-- **[Q4]** Node target 512 B (std-like fan-out, small just-split trees) or
-  1024 B (fewer nodes, larger small trees)?
-- **[Q5]** Do you want `try_reserve_insert` / `ReservedInsert` for atomic
-  re-score of a zset member (remove old `ZKey`, insert new) without cloning
-  the member? Alternative on your side: insert the new key first (needs a
-  member clone), then remove the old.
-- **[Q7]** `drain_range` drop semantics: remove the rest on drop
-  (`Vec::drain`, proposed) or leave unvisited elements (`extract_if`)?
-- **[Q8]** Memory accounting by traversal (`heap_bytes_by`, O(n / L_CAP), no
-  header cost) or O(1) counters (+8 B per tree)?
-- **[Q9]** Freeing the root when the tree empties means a key toggling
-  between 0 and 1 elements allocates each time (one `SpanHeap` fast-path
-  alloc). Acceptable (an empty tree then owns nothing)?
-- **[Q10]** Which containers use `Counted`? Assumed: zset `by_score` only.
-  Are `rank` (count of keys `<` q), `index_of`, `nth`, `range_by_index`,
-  `drain_range_by_index` the right surface for ZRANK / ZRANGE / ZREMRANGEBYRANK?
-- **[Q12]** Parameter order `<K, V, A, C>` and default `A = Global`
-  (`Api2Compat<allocator_api2::Global>`). OK?
-- **[Q13]** No shrinking: a tree that grew past one leaf and shrank back keeps
-  a full-size root leaf (512 B). Need a `try_shrink_to_fit`?
-- **[Q14]** No `#[may_dangle]` on stable: borrowed data in `K`/`V` must
-  outlive the tree. Any non-owned key/value types planned?
-- **[Q15]** `try_from_iter_in` with duplicate keys keeps the first key and the
-  last value (std keeps the last pair). Does any caller depend on the
-  difference?
+| Q | Answer | Where |
+|---|---|---|
+| Q3 | `KBytes` 24 B (inline ≤ 22 B); 16 B variant measured. ZKey 32 B, WATCH 24+16, names are `KBytes`, stream values `Box<[KBytes]>`-like | §1, §4.5 (both tables) |
+| Q4 | 512 B, one constant; 1024 evaluated for large zsets in B-6 | §4.2, §4.5, §13 |
+| Q5 | Add `try_reserve_insert`: reserve, take/remove, guaranteed insert; `AllocError` at reserve leaves the old entry | §6.2, B-3 |
+| Q7 | `drain_range` dropped early removes the rest (`Vec::drain`) | §6.6 |
+| Q8 | Walk the tree; named `heap_bytes(class_fn)`; must equal exactly Σ class sizes of the tree's live blocks | §4.6, B-3 |
+| Q9 | Freeing the root on empty is fine | §4.3 |
+| Q10 | Counted for `by_score` only; method list confirmed; add `count_range` (O(log n), all bound kinds, `lo > hi` -> 0); `rank` = number of elements `< q`, defined for absent `q` | §6.7, B-4 |
+| Q12 | Map `<K, V, A = Global, C = Plain>`, set `<K, A = Global, C = Plain>` | §2.1 |
+| Q13 | No `try_shrink_to_fit`; best-effort automatic shrink of a single root leaf below 1/4 of its tier; refusal keeps the leaf; removal stays infallible; proof now "removal never requires an allocation" | §4.3, §6.4, B-5 |
+| Q14 | No borrowed `K`/`V`. `KBytes` is `!Send`/`!Sync` and frees through a static call: every element must drop before the tree's `A` | §7.3 (verified by test from B-2) |
+| Q15 | Last pair wins in `try_from_iter_in` (it costs nothing) | §6.3 |
+| gates | 1.15x std, Counted 1.08x Plain, memory ≤ std random / ≤ 0.65x std ascending, plus the 1/3/10-member churn report on `SpanHeap` | §12 |
