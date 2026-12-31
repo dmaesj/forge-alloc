@@ -716,7 +716,7 @@ Raw pointers make everything `!Send + !Sync` by default; restored by
 `unsafe impl`s mirroring std plus the allocator:
 `BTreeMap`/`BTreeSet`/`IntoIter`: `Send` if `K, V, A: Send`, `Sync` if
 `K, V, A: Sync`. `Iter`/`Range`/`Keys`/`Values`: `Send + Sync` if
-`K, V: Sync`. `IterMut`/`ValuesMut`: `Send` if `K: Sync, V: Send`; `Sync` if
+`K, V: Sync`. `IterMut`/`ValuesMut`: `Send` if `K, V: Send` (std's bounds); `Sync` if
 `K, V: Sync`. With `KvHeap` (`!Send`) every tree is `!Send`, as it must be.
 
 ## 8. Panic safety

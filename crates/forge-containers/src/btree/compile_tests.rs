@@ -80,22 +80,22 @@
 //! send::<forge_containers::btree::map::IntoIter<u8, u8>>();
 //! ```
 //!
-//! ```compile_fail
+//! ```compile_fail,E0277
 //! fn send<T: Send>() {}
 //! send::<forge_containers::btree::map::Iter<'static, u8, core::cell::Cell<u8>>>();
 //! ```
 //!
-//! ```compile_fail
+//! ```compile_fail,E0277
 //! fn send<T: Send>() {}
 //! send::<forge_containers::btree::map::IntoIter<u8, std::rc::Rc<u8>>>();
 //! ```
 //!
-//! ```compile_fail
+//! ```compile_fail,E0277
 //! fn send<T: Send>() {}
 //! send::<forge_containers::btree::Entry<'static, std::rc::Rc<u8>, u8, forge_containers::btree::Global, forge_containers::btree::Plain>>();
 //! ```
 //!
-//! ```compile_fail
+//! ```compile_fail,E0277
 //! fn sync<T: Sync>() {}
 //! sync::<forge_containers::btree::map::IterMut<'static, u8, core::cell::Cell<u8>>>();
 //! ```

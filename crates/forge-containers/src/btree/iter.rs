@@ -11,6 +11,26 @@ use super::map::BTreeMap;
 use super::raw::{next_kv, DyingRange, Edge, RawRange};
 use super::{Counting, Global, Plain};
 
+/// `min`/`max` of an iterator in key order: one step from an end
+/// (O(height)) instead of a full walk, as std.
+macro_rules! sorted_min_max {
+    (@sorted $item:ty) => {
+        fn min(mut self) -> Option<$item>
+        where
+            $item: Ord,
+        {
+            self.next()
+        }
+
+        fn max(mut self) -> Option<$item>
+        where
+            $item: Ord,
+        {
+            self.next_back()
+        }
+    };
+}
+
 // ------------------------------------------------------------------- Iter
 
 /// Iterator over `(&K, &V)` in key order, from [`BTreeMap::iter`](super::BTreeMap::iter).
@@ -58,6 +78,8 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
     fn last(mut self) -> Option<Self::Item> {
         self.next_back()
     }
+
+    sorted_min_max!(@sorted Self::Item);
 }
 
 impl<K, V> DoubleEndedIterator for Iter<'_, K, V> {
@@ -129,6 +151,8 @@ impl<'a, K, V> Iterator for IterMut<'a, K, V> {
     fn last(mut self) -> Option<Self::Item> {
         self.next_back()
     }
+
+    sorted_min_max!(@sorted Self::Item);
 }
 
 impl<K, V> DoubleEndedIterator for IterMut<'_, K, V> {
@@ -163,7 +187,7 @@ unsafe impl<K: Sync, V: Sync> Sync for IterMut<'_, K, V> {}
 // ------------------------------------------------------ Keys/Values/ValuesMut
 
 macro_rules! project {
-    ($(#[$doc:meta])* $name:ident, $inner:ident, $item:ty, |$k:ident, $v:ident| $proj:expr) => {
+    ($(#[$doc:meta])* $name:ident, $inner:ident, $item:ty, |$k:ident, $v:ident| $proj:expr $(, $sorted:ident)?) => {
         $(#[$doc])*
         pub struct $name<'a, K, V> {
             inner: $inner<'a, K, V>,
@@ -189,6 +213,8 @@ macro_rules! project {
             fn last(mut self) -> Option<$item> {
                 self.next_back()
             }
+
+            $(sorted_min_max!(@$sorted $item);)?
         }
 
         impl<'a, K, V> DoubleEndedIterator for $name<'a, K, V> {
@@ -204,7 +230,7 @@ macro_rules! project {
 
 project!(
     /// Iterator over the keys in order, from [`BTreeMap::keys`](super::BTreeMap::keys).
-    Keys, Iter, &'a K, |k, _v| k
+    Keys, Iter, &'a K, |k, _v| k, sorted
 );
 project!(
     /// Iterator over the values in key order, from
@@ -292,6 +318,8 @@ impl<'a, K, V> Iterator for Range<'a, K, V> {
     fn last(mut self) -> Option<Self::Item> {
         self.next_back()
     }
+
+    sorted_min_max!(@sorted Self::Item);
 }
 
 impl<K, V> DoubleEndedIterator for Range<'_, K, V> {

@@ -333,7 +333,7 @@ pub struct DrainRange<'a, K, A: Allocator = Global, C: Counting = Plain> {
 }
 
 macro_rules! set_iter {
-    ($name:ident<$($p:tt),*> where [$($b:tt)*], $item:ty, |$x:ident| $proj:expr) => {
+    ($name:ident<$($p:tt),*> where [$($b:tt)*], $item:ty, |$x:ident| $proj:expr $(, $sorted:ident)?) => {
         impl<$($b)*> Iterator for $name<$($p),*> {
             type Item = $item;
 
@@ -344,14 +344,37 @@ macro_rules! set_iter {
             fn size_hint(&self) -> (usize, Option<usize>) {
                 self.inner.size_hint()
             }
+
+            $(set_iter!(@$sorted $item);)?
         }
 
         impl<$($b)*> FusedIterator for $name<$($p),*> {}
     };
+    // Sorted, double-ended borrowing iterators: `last`/`min`/`max` take one
+    // step from an end (O(height)) instead of walking everything (as std).
+    (@sorted $item:ty) => {
+        fn last(mut self) -> Option<$item> {
+            self.next_back()
+        }
+
+        fn min(mut self) -> Option<$item>
+        where
+            $item: Ord,
+        {
+            self.next()
+        }
+
+        fn max(mut self) -> Option<$item>
+        where
+            $item: Ord,
+        {
+            self.next_back()
+        }
+    };
 }
 
-set_iter!(Iter<'a, K> where ['a, K], &'a K, |k| k);
-set_iter!(Range<'a, K> where ['a, K], &'a K, |kv| kv.0);
+set_iter!(Iter<'a, K> where ['a, K], &'a K, |k| k, sorted);
+set_iter!(Range<'a, K> where ['a, K], &'a K, |kv| kv.0, sorted);
 set_iter!(IntoIter<K, A, C> where [K, A: Allocator, C: Counting], K, |kv| kv.0);
 set_iter!(DrainRange<'a, K, A, C> where ['a, K, A: Allocator, C: Counting], K, |kv| kv.0);
 

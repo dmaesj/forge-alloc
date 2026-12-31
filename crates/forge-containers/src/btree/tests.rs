@@ -2261,3 +2261,202 @@ fn layout_arithmetic_is_checked_leaf() {
 fn layout_arithmetic_is_checked_internal() {
     let _ = S::<u8, [u8; 3]>::internal_size(usize::MAX / 4);
 }
+
+// ------------------------------------------------------------ random shapes
+
+fn adv_rng(seed: u64) -> impl FnMut() -> u64 {
+    let mut x = seed | 1;
+    move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    }
+}
+
+/// Trees shaped by random insert/remove churn (not just ascending fills):
+/// `try_clone` under every allocation fault, `ReservedInsert` under a zero
+/// budget after removals, a forgotten `DrainRange`, a panicking `retain`
+/// predicate, and a mixed partial `into_iter`, all against the model.
+#[test]
+fn miri_random_shapes_bulk_ops() {
+    let (seeds, max_keys, max_ops) = if cfg!(miri) {
+        (3, 60, 200)
+    } else {
+        (200, 400, 2000)
+    };
+    for seed in 1..=seeds {
+        let mut r = adv_rng(seed * 0x9e37_79b9);
+        let (st, a) = test_alloc();
+        let mut m = BTreeMap::<Big, u64, _>::new_in(a);
+        let mut model = StdMap::new();
+        let keys = 20 + (r() % max_keys) as u32;
+        for _ in 0..(r() % max_ops) {
+            let k = (r() % u64::from(keys)) as u32;
+            if r() % 3 == 0 {
+                assert_eq!(m.remove(&Big::mk(k)), model.remove(&Big::mk(k)));
+            } else {
+                m.insert(Big::mk(k), u64::from(k)).unwrap();
+                model.insert(Big::mk(k), u64::from(k));
+            }
+        }
+        check(&m);
+        // try_clone under every fault.
+        let mut b = 0;
+        loop {
+            let live = st.live.get();
+            st.budget.set(Some(b));
+            let c = m.try_clone();
+            st.budget.set(None);
+            match c {
+                Err(_) => assert_eq!(st.live.get(), live),
+                Ok(c) => {
+                    check(&c);
+                    assert_eq!(c.node_usage(), m.node_usage());
+                    drop(c);
+                    assert_eq!(st.live.get(), live);
+                    break;
+                }
+            }
+            b += 1;
+        }
+        // ReservedInsert: remove a few, then insert with zero budget.
+        for _ in 0..if cfg!(miri) { 4 } else { 20 } {
+            let mut g = m.try_reserve_insert().unwrap();
+            st.budget.set(Some(0));
+            for _ in 0..(r() % 30) {
+                let k = (r() % u64::from(keys)) as u32;
+                assert_eq!(g.remove(&Big::mk(k)), model.remove(&Big::mk(k)));
+            }
+            let k = (r() % u64::from(keys * 2)) as u32;
+            assert_eq!(g.insert(Big::mk(k), 7), model.insert(Big::mk(k), 7));
+            st.budget.set(None);
+            check(&m);
+            let u = m.node_usage();
+            assert_eq!(st.live.get(), u.leaves + u.internals);
+        }
+        assert_same(&m, &model);
+        // drain then forget at a random point.
+        {
+            let lo = (r() % u64::from(keys)) as u32;
+            let hi = lo + (r() % 200) as u32;
+            let take = (r() % 50) as usize;
+            let mut d = m.drain_range(Big::mk(lo)..=Big::mk(hi));
+            let got: Vec<_> = d.by_ref().take(take).collect();
+            core::mem::forget(d);
+            for (k, v) in got {
+                assert_eq!(model.remove(&k), Some(v));
+            }
+            check(&m);
+            assert_same(&m, &model);
+        }
+        // retain with a panicking predicate.
+        let stop = r() % 300;
+        let mut seen = 0;
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            m.retain(|k, _| {
+                seen += 1;
+                if seen == stop {
+                    panic!("pred");
+                }
+                k.0 % 3 != 0
+            })
+        }));
+        let mut seen2 = 0;
+        model.retain(|k, _| {
+            seen2 += 1;
+            if seen2 >= stop && res.is_err() {
+                return true;
+            }
+            k.0 % 3 != 0
+        });
+        check(&m);
+        assert_same(&m, &model);
+        // into_iter mixed partial then drop.
+        let expect: Vec<_> = model.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let mut it = m.into_iter();
+        let (mut lo, mut hi) = (0, expect.len());
+        let steps = r() as usize % (expect.len() + 2);
+        for _ in 0..steps {
+            if r() & 1 == 0 {
+                match it.next() {
+                    Some(x) => {
+                        assert_eq!(x, expect[lo]);
+                        lo += 1;
+                    }
+                    None => assert_eq!(lo, hi),
+                }
+            } else {
+                match it.next_back() {
+                    Some(x) => {
+                        hi -= 1;
+                        assert_eq!(x, expect[hi]);
+                    }
+                    None => assert_eq!(lo, hi),
+                }
+            }
+            assert_eq!(it.len(), hi - lo);
+        }
+        drop(it);
+        assert_eq!(st.live.get(), 0, "seed {seed}");
+    }
+}
+
+std::thread_local! {
+    static ORD_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A key that counts its `Ord` calls.
+#[derive(Debug, PartialEq, Eq)]
+struct Counted(u32);
+
+impl PartialOrd for Counted {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+impl Ord for Counted {
+    fn cmp(&self, o: &Self) -> Ordering {
+        ORD_CALLS.with(|c| c.set(c.get() + 1));
+        self.0.cmp(&o.0)
+    }
+}
+
+/// `last`/`min`/`max` on sorted iterators take one step from an end, with
+/// no `Ord` call and no full walk (as std).
+#[test]
+fn miri_sorted_iter_min_max_last() {
+    let n = if cfg!(miri) { 30 } else { 300 };
+    let mut m = BTreeMap::new();
+    let mut s = BTreeSet::new();
+    for i in 0..n {
+        m.insert(Counted(i), i).unwrap();
+        s.insert(Counted(i)).unwrap();
+    }
+    let (lo, hi) = (Counted(3), Counted(n - 4));
+    ORD_CALLS.with(|c| c.set(0));
+    let calls = || ORD_CALLS.with(Cell::get);
+    assert_eq!(m.iter().min().map(|(k, _)| k.0), Some(0));
+    assert_eq!(m.iter().max().map(|(k, _)| k.0), Some(n - 1));
+    assert_eq!(m.keys().min().map(|k| k.0), Some(0));
+    assert_eq!(m.keys().max().map(|k| k.0), Some(n - 1));
+    assert_eq!(m.iter_mut().min().map(|(k, _)| k.0), Some(0));
+    assert_eq!(m.iter_mut().max().map(|(k, _)| k.0), Some(n - 1));
+    assert_eq!(s.iter().min().map(|k| k.0), Some(0));
+    assert_eq!(s.iter().max().map(|k| k.0), Some(n - 1));
+    assert_eq!(s.iter().last().map(|k| k.0), Some(n - 1));
+    assert_eq!(calls(), 0, "min/max/last compared keys");
+    let r = s.range(&lo..=&hi);
+    let mr = m.range(&lo..&hi);
+    ORD_CALLS.with(|c| c.set(0));
+    assert_eq!(r.clone().min().map(|k| k.0), Some(3));
+    assert_eq!(r.clone().max().map(|k| k.0), Some(n - 4));
+    assert_eq!(r.last().map(|k| k.0), Some(n - 4));
+    assert_eq!(mr.clone().min().map(|(k, _)| k.0), Some(3));
+    assert_eq!(mr.max().map(|(k, _)| k.0), Some(n - 5));
+    assert_eq!(calls(), 0, "range min/max/last compared keys");
+    let mut it = s.iter();
+    it.next_back();
+    assert_eq!(it.max().map(|k| k.0), Some(n - 2));
+}
