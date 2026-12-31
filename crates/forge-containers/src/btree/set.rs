@@ -291,9 +291,12 @@ impl<K, A: Allocator, C: Counting> BTreeSet<K, A, C> {
         self.map.node_usage()
     }
 
-    #[cfg(test)]
     pub(crate) fn as_map(&self) -> &BTreeMap<K, (), A, C> {
         &self.map
+    }
+
+    pub(crate) fn as_map_mut(&mut self) -> &mut BTreeMap<K, (), A, C> {
+        &mut self.map
     }
 }
 
@@ -359,6 +362,14 @@ pub struct Iter<'a, K> {
     inner: map::Keys<'a, K, ()>,
 }
 
+impl<'a, K> Iter<'a, K> {
+    pub(crate) fn from_keys(it: map::Iter<'a, K, ()>) -> Self {
+        Self {
+            inner: map::Keys::new(it),
+        }
+    }
+}
+
 /// Iterator over a set's elements in a range, from [`BTreeSet::range`].
 pub struct Range<'a, K> {
     inner: map::Range<'a, K, ()>,
@@ -373,6 +384,12 @@ pub struct IntoIter<K, A: Allocator = Global, C: Counting = Plain> {
 /// rest of the range.
 pub struct DrainRange<'a, K, A: Allocator = Global, C: Counting = Plain> {
     inner: map::DrainRange<'a, K, (), A, C>,
+}
+
+impl<'a, K, A: Allocator, C: Counting> DrainRange<'a, K, A, C> {
+    pub(crate) fn from_map(inner: map::DrainRange<'a, K, (), A, C>) -> Self {
+        Self { inner }
+    }
 }
 
 macro_rules! set_iter {

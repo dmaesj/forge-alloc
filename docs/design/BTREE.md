@@ -1093,6 +1093,100 @@ Tests:
 at the bounds (O(log n + k) instead of k tracked removals). It belongs with
 the append-split work.
 
+### 13.4 B-4 implementation notes (2026-12-30)
+
+**Layout.** Counted internal nodes are
+`header | keys | vals | edges[I_CAP+1] | counts[I_CAP+1]`, with one `usize`
+per edge: `counts[i]` is the element count of the subtree under edge `i`.
+`I_CAP` is planned with the counts included (§4.2), so a counted internal
+node still fits its 512 B class (checked in `plan_capacities_land_in_classes`).
+Leaves are unchanged. `Plain` keeps its layout exactly: `internal_size(cap,
+false)` adds nothing, and every count update sits under `if C::COUNTED`, a
+constant that is compiled out.
+
+**Count maintenance (I9).** The edge primitives (`move_edges`,
+`insert_internal_fit`, `remove_internal_kv_right_edge`) carry the counts
+with the edges. Two helpers do the rest:
+- `add_path(n, ±)` walks the parent links from `n` to the root and adjusts
+  each ancestor edge by one.
+- `fix_count(child, h)` sets a child's count from its exact
+  `subtree_len`.
+
+Per path:
+- **Insert** (plain, vacant, reserved, guard; so also `try_extend`,
+  `try_from_iter_in` and the entry API). A fit at a leaf does `add_path`.
+  After a split, `fix_count` sets the two halves (left and new right). A
+  new root sets both of its edges.
+- **Remove** (remove, pop, retain, `drain_range`, `drain_range_by_index`,
+  and the guard's remove/pop). `add_path(leaf, -)` runs on the physical
+  leaf before `fix_underflow`.
+  - Merge: `count[left] = cl + 1 + cr`.
+  - Rotation: moves 1 + the moved edge's count between the two sibling
+    counts.
+  - Root collapse: no change needed.
+- **`try_replace_key`** (R-1). The soft removal does `add_path(leaf, -)`
+  when it reads the pair out, so the tree is count-exact while it is soft
+  removed. Every path after that is an ordinary count-exact operation: the
+  reserved or vacant insert, the collision overwrite (no count change), and
+  the deferred `fix_underflow` repair. The undo path, which gap routing also
+  uses, puts the pair back into the same leaf and does `add_path(leaf, +)`.
+  The predecessor returns to the same leaf it left.
+- **`try_clone`** copies each edge's count.
+- **`into_iter` teardown** frees the tree and never reads counts.
+
+**Queries** (`counted.rs`).
+- `rank` and the `<=` variant: one descent that sums the counts left of the
+  path. `count_range = upper - lower` (saturating), so `lo > hi` gives 0
+  and every bound kind is handled.
+- `index_of` is `rank` plus a check of the element at that index.
+- `nth` / `nth_mut`: a descent by counts (`kv_at`).
+- `range_by_index` / `drain_range_by_index`: the index bounds are clamped to
+  `[0, len]` and reversed bounds give empty. `edge_at` finds the two leaf
+  edges, which gives an exact length. `drain_range_by_index` reuses
+  `DrainRange` (tracked removals, never allocates).
+
+The set has `rank`, `index_of`, `nth`, `range_by_index`, `count_range` and
+`drain_range_by_index`. It has no `nth_mut`: set elements are immutable.
+
+**Tests.**
+- `check()` verifies I9 at every edge of every tree it is given.
+- `fingerprint` includes the counts, so a refusal that leaves the tree
+  "unchanged" must also leave the counts unchanged.
+- The `Stats` checker compares `nth`, `rank`, `index_of`, `count_range` and
+  `range_by_index` against the model. It is a no-op for `Plain`.
+- Model proptests `model_counted_{big_keys,small_keys,dense_collisions}`
+  check I9 and the order statistics after every op. They add the
+  `DrainIdx` and `NthMut` ops.
+- Counted rekey proptests `rekey_fault_injection_counted` and
+  `rekey_far_fault_injection_counted`.
+- Deterministic and Miri-sized tests:
+  - `miri_counted_queries`: every bound kind pair, clamped and reversed
+    index ranges, and sets.
+  - `miri_counted_bulk_paths_keep_counts`: `try_from_iter_in`,
+    `try_extend`, `try_clone`, `ReservedInsert`, entry, pop, retain
+    (including a panicking predicate), `drain_range`, `into_iter`
+    teardown, and a panicking `Drop` inside `drain_range_by_index`.
+  - `miri_fault_insert_every_allocation_counted`.
+  - `miri_counted_rekey_every_budget`: same key and gap, neighbour,
+    collision, and far.
+  - `miri_counted_try_replace_key_panics`.
+  - `miri_counted_panic_in_ord_leaves_tree_unchanged`.
+- Mutation check: disabling the removal decrement, or the soft-removal
+  undo increment, makes the I9 checks fail.
+
+**Bench gate prep (B-6).** Counted must stay within 1.08× Plain on the
+insert, remove and re-score benches. It will be measured in B-6 against
+`BTreeMap<_, _, _, Plain>` on the same keys. The expected cost is one
+`add_path` walk per insert or remove (O(height) writes), and fewer edges
+per internal node.
+
+**Deferred.**
+- To B-5: a bulk `drain_range_by_index` (split at both indices,
+  O(log n + k)). It goes together with R-2's bulk `drain_range`.
+- `rank` scans the counts left of the path linearly (O(fan-out) per level,
+  as §6.7 plans). Prefix sums per node were not added, because they would
+  make every update O(fan-out).
+
 ## 14. Reconciliation with `BTREE_API_SUBSET_DETERM.md`
 
 | Old subset doc (2026-12-29) | This design | Winner |

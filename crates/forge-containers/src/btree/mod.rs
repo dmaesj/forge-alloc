@@ -50,6 +50,7 @@ use core::fmt;
 
 pub use forge_alloc_core::AllocError;
 
+mod counted;
 mod entry;
 mod iter;
 pub mod map;
@@ -76,8 +77,7 @@ mod sealed {
 
 /// Selects whether a tree maintains subtree counts (order statistics).
 ///
-/// Sealed. Only [`Plain`] exists today; the counted variant arrives with
-/// milestone B-4.
+/// Sealed: [`Plain`] (the default) or [`Counted`].
 pub trait Counting: sealed::Sealed {
     #[doc(hidden)]
     const COUNTED: bool;
@@ -90,6 +90,34 @@ pub enum Plain {}
 impl sealed::Sealed for Plain {}
 impl Counting for Plain {
     const COUNTED: bool = false;
+}
+
+/// A tree that keeps, in every internal node, the element count of the
+/// subtree under each edge. Adds `rank`, `index_of`, `nth`, `nth_mut`,
+/// `range_by_index`, `count_range` and `drain_range_by_index`, all
+/// O(log n). Costs one word per edge in internal nodes and an O(height)
+/// count walk per insertion or removal; [`Plain`] trees pay nothing.
+///
+/// ```
+/// use forge_containers::btree::{BTreeMap, Counted, Global};
+///
+/// let mut m: BTreeMap<u32, &str, Global, Counted> = BTreeMap::default();
+/// for (k, v) in [(10, "a"), (20, "b"), (30, "c")] {
+///     m.insert(k, v)?;
+/// }
+/// assert_eq!(m.rank(&25), 2); // 10 and 20 are below 25
+/// assert_eq!(m.nth(1), Some((&20, &"b")));
+/// assert_eq!(m.count_range(15..=30), 2);
+/// assert_eq!(m.count_range(30..15), 0); // reversed: empty, no panic
+/// assert!(m.range_by_index(1..).map(|(k, _)| *k).eq([20, 30]));
+/// # Ok::<(), forge_containers::btree::AllocError>(())
+/// ```
+#[derive(Debug)]
+pub enum Counted {}
+
+impl sealed::Sealed for Counted {}
+impl Counting for Counted {
+    const COUNTED: bool = true;
 }
 
 /// An insertion failed because the allocator refused memory. The tree is

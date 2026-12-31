@@ -21,7 +21,7 @@ use std::rc::Rc;
 use forge_alloc_core::{AllocError, Allocator, Deallocator, MoveStable, NonZeroLayout};
 
 use super::node::{NodePtr, Plan, Slots};
-use super::{BTreeMap, BTreeSet, Counting, Entry, InsertError, Plain};
+use super::{BTreeMap, BTreeSet, Counted, Counting, Entry, InsertError, Plain};
 
 // ------------------------------------------------------------ test allocator
 
@@ -166,7 +166,15 @@ unsafe fn check_node<'a, K: Ord + Debug, V, C: Counting>(
                 let child = S::<K, V>::edge(n, i);
                 assert_eq!(S::<K, V>::parent(child), Some(n), "I4 parent");
                 assert_eq!(S::<K, V>::parent_idx(child), i, "I4 parent_idx");
-                count += check_node::<K, V, C>(child, h - 1, false, prev);
+                let sub = check_node::<K, V, C>(child, h - 1, false, prev);
+                if C::COUNTED {
+                    assert_eq!(
+                        S::<K, V>::count(n, i),
+                        sub,
+                        "I9: count of edge {i} at height {h}"
+                    );
+                }
+                count += sub;
             }
             if i < len {
                 let k: &'a K = &*S::<K, V>::key(n, i);
@@ -201,12 +209,16 @@ fn fingerprint<K: Clone, V: Clone, A: Allocator, C: Counting>(
     let (root, height) = m.raw_parts();
     if let Some(root) = root {
         // SAFETY: test-only walk over a live tree.
-        unsafe { fp_node::<K, V>(root, height, &mut fp) };
+        unsafe { fp_node::<K, V, C>(root, height, &mut fp) };
     }
     fp
 }
 
-unsafe fn fp_node<K: Clone, V: Clone>(n: NodePtr, h: usize, fp: &mut Fingerprint<K, V>) {
+unsafe fn fp_node<K: Clone, V: Clone, C: Counting>(
+    n: NodePtr,
+    h: usize,
+    fp: &mut Fingerprint<K, V>,
+) {
     // SAFETY: caller: live node.
     unsafe {
         let len = S::<K, V>::len(n);
@@ -226,7 +238,12 @@ unsafe fn fp_node<K: Clone, V: Clone>(n: NodePtr, h: usize, fp: &mut Fingerprint
         }
         if h > 0 {
             for i in 0..=len {
-                fp_node::<K, V>(S::<K, V>::edge(n, i), h - 1, fp);
+                if C::COUNTED {
+                    // Counts ride along as pseudo-nodes: [count, edge, 0..].
+                    fp.nodes
+                        .push([S::<K, V>::count(n, i), i, usize::MAX, 0, 0, 0]);
+                }
+                fp_node::<K, V, C>(S::<K, V>::edge(n, i), h - 1, fp);
             }
         }
     }
@@ -327,12 +344,25 @@ fn plan_capacities_land_in_classes() {
         // One more element would not fit in the same class (ZSTs: fixed cap).
         if core::mem::size_of::<K>() + core::mem::size_of::<V>() > 0 {
             assert!(Slots::<K, V>::leaf_size(l_cap + 1) > span_class(leaf));
-            assert!(Slots::<K, V>::internal_size(i_cap + 1) > span_class(int));
+            assert!(Slots::<K, V>::internal_size(i_cap + 1, false) > span_class(int));
             if l_cap > super::node::MIN_CAP {
                 assert_eq!(span_class(leaf), 512);
             }
             if i_cap > super::node::MIN_CAP {
                 assert_eq!(span_class(int), 512);
+            }
+        }
+        // Counted: same leaves; internal nodes carry one count per edge and
+        // obey the same class rule.
+        assert_eq!(Plan::<K, V, Counted>::L_CAP, l_cap);
+        let ic = Plan::<K, V, Counted>::I_CAP;
+        assert!(ic <= i_cap);
+        let intc = Plan::<K, V, Counted>::INTERNAL_LAYOUT.size().get();
+        assert_eq!(intc, Slots::<K, V>::internal_size(ic, true));
+        if core::mem::size_of::<K>() + core::mem::size_of::<V>() > 0 {
+            assert!(Slots::<K, V>::internal_size(ic + 1, true) > span_class(intc));
+            if ic > super::node::MIN_CAP {
+                assert_eq!(span_class(intc), 512);
             }
         }
     }
@@ -658,6 +688,9 @@ enum Op {
     Move(u32, u32),
     IterMix(u8),
     Rekey(u32, u32),
+    // B-4 (`Counted` only; no-ops on `Plain`)
+    DrainIdx(usize, usize, usize),
+    NthMut(usize, u64),
 }
 
 /// A range bound over test keys.
@@ -734,12 +767,16 @@ fn check_mixed<T: PartialEq + Debug>(
     }
 }
 
-fn apply<K: MakeKey, A: Allocator>(
-    m: &mut BTreeMap<K, u64, A>,
+fn apply<K: MakeKey, A: Allocator, C: Counting>(
+    m: &mut BTreeMap<K, u64, A, C>,
     model: &mut StdMap<K, u64>,
     op: &Op,
-) {
+) where
+    BTreeMap<K, u64, A, C>: IdxOps<K>,
+{
     match *op {
+        Op::DrainIdx(a, b, take) => m.drain_idx(model, a, b, take),
+        Op::NthMut(i, v) => m.nth_mut_set(model, i, v),
         Op::Insert(k, v) => assert_eq!(m.insert(K::mk(k), v).unwrap(), model.insert(K::mk(k), v)),
         Op::Remove(k) => assert_eq!(m.remove_entry(&K::mk(k)), model.remove_entry(&K::mk(k))),
         Op::Get(k) => assert_eq!(m.get_key_value(&K::mk(k)), model.get_key_value(&K::mk(k))),
@@ -849,13 +886,21 @@ fn apply<K: MakeKey, A: Allocator>(
 }
 
 fn run_model<K: MakeKey>(ops: &[Op]) {
+    run_model_in::<K, Plain>(ops);
+}
+
+fn run_model_in<K: MakeKey, C: Counting>(ops: &[Op])
+where
+    BTreeMap<K, u64, TestAlloc, C>: IdxOps<K> + Stats<K, u64>,
+{
     let (st, a) = test_alloc();
-    let mut m = BTreeMap::<K, u64, _>::new_in(a);
+    let mut m = BTreeMap::<K, u64, _, C>::new_in(a);
     let mut model = StdMap::new();
     for op in ops {
         apply(&mut m, &mut model, op);
         check(&m);
         assert_same(&m, &model);
+        m.check_stats(&model);
     }
     m.clear();
     assert_eq!(st.live.get(), 0, "clear frees every node");
@@ -886,6 +931,8 @@ mod model {
             30 => (0..keys, 0..keys).prop_map(|(a, b)| Op::Move(a, b)),
             30 => (0..keys, 0..keys).prop_map(|(a, b)| Op::Rekey(a, b)),
             5 => any::<u8>().prop_map(Op::IterMix),
+            6 => (0..keys as usize, 0..keys as usize, 0..40usize).prop_map(|(a, b, t)| Op::DrainIdx(a, b, t)),
+            20 => (0..keys as usize, any::<u64>()).prop_map(|(i, v)| Op::NthMut(i, v)),
         ]
     }
 
@@ -924,6 +971,24 @@ mod model {
         #[cfg_attr(miri, ignore)]
         fn model_dense_collisions(ops in prop::collection::vec(op(16), 1..400)) {
             run_model::<Big>(&ops);
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn model_counted_big_keys(ops in prop::collection::vec(op(400), 1..1500)) {
+            run_model_in::<Big, Counted>(&ops);
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn model_counted_small_keys(ops in prop::collection::vec(op(3000), 1..3000)) {
+            run_model_in::<u32, Counted>(&ops);
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn model_counted_dense_collisions(ops in prop::collection::vec(op(16), 1..400)) {
+            run_model_in::<Big, Counted>(&ops);
         }
     }
 }
@@ -978,8 +1043,15 @@ fn miri_model_deterministic() {
 /// allocation: the insert must fail with the tree bit-for-bit unchanged
 /// and no block leaked, until it succeeds using exactly `n` allocations.
 fn fault_insert_all<K: MakeKey>(size: u32) {
+    fault_insert_all_in::<K, Plain>(size);
+}
+
+fn fault_insert_all_in<K: MakeKey, C: Counting>(size: u32)
+where
+    BTreeMap<K, u64, TestAlloc, C>: Stats<K, u64>,
+{
     let (st, a) = test_alloc();
-    let mut m = BTreeMap::<K, u64, _>::new_in(a);
+    let mut m = BTreeMap::<K, u64, _, C>::new_in(a);
     let mut model = StdMap::new();
     let mut saw_root_split = false;
     let mut max_used = 0;
@@ -1023,6 +1095,7 @@ fn fault_insert_all<K: MakeKey>(size: u32) {
         check(&m);
     }
     assert_same(&m, &model);
+    m.check_stats(&model);
     assert!(
         saw_root_split,
         "no probe exercised a full split chain to the root"
@@ -1144,9 +1217,18 @@ impl MakeKey for Fused {
 
 #[test]
 fn miri_panic_in_ord_leaves_tree_unchanged() {
+    panic_in_ord::<Plain>();
+}
+
+#[test]
+fn miri_counted_panic_in_ord_leaves_tree_unchanged() {
+    panic_in_ord::<Counted>();
+}
+
+fn panic_in_ord<C: Counting>() {
     let size = if cfg!(miri) { 30 } else { 200 };
-    type FusedOp = Box<dyn Fn(&mut BTreeMap<Fused, u64, TestAlloc>)>;
-    let ops: Vec<FusedOp> = vec![
+    type FusedOp<C> = Box<dyn Fn(&mut BTreeMap<Fused, u64, TestAlloc, C>)>;
+    let ops: Vec<FusedOp<C>> = vec![
         Box::new(|m| drop(m.insert(Fused::mk(1001), 1))),
         Box::new(|m| drop(m.insert(Fused::mk(10), 1))),
         Box::new(|m| assert!(m.remove(&Fused::mk(10)).is_some())),
@@ -1157,7 +1239,7 @@ fn miri_panic_in_ord_leaves_tree_unchanged() {
     for (oi, op) in ops.iter().enumerate() {
         for fuse in 0..12 {
             let (st, a) = test_alloc();
-            let mut m = BTreeMap::<Fused, u64, _>::new_in(a);
+            let mut m = BTreeMap::<Fused, u64, _, C>::new_in(a);
             for i in 0..size {
                 m.insert(Fused::mk(i * 2), 0).unwrap();
             }
@@ -2281,7 +2363,7 @@ fn layout_arithmetic_is_checked_leaf() {
 #[test]
 #[should_panic(expected = "node layout overflows usize")]
 fn layout_arithmetic_is_checked_internal() {
-    let _ = S::<u8, [u8; 3]>::internal_size(usize::MAX / 4);
+    let _ = S::<u8, [u8; 3]>::internal_size(usize::MAX / 4, false);
 }
 
 // ------------------------------------------------------------ random shapes
@@ -2430,15 +2512,15 @@ std::thread_local! {
 
 /// A key that counts its `Ord` calls.
 #[derive(Debug, PartialEq, Eq)]
-struct Counted(u32);
+struct OrdCounted(u32);
 
-impl PartialOrd for Counted {
+impl PartialOrd for OrdCounted {
     fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
         Some(self.cmp(o))
     }
 }
 
-impl Ord for Counted {
+impl Ord for OrdCounted {
     fn cmp(&self, o: &Self) -> Ordering {
         ORD_CALLS.with(|c| c.set(c.get() + 1));
         self.0.cmp(&o.0)
@@ -2453,10 +2535,10 @@ fn miri_sorted_iter_min_max_last() {
     let mut m = BTreeMap::new();
     let mut s = BTreeSet::new();
     for i in 0..n {
-        m.insert(Counted(i), i).unwrap();
-        s.insert(Counted(i)).unwrap();
+        m.insert(OrdCounted(i), i).unwrap();
+        s.insert(OrdCounted(i)).unwrap();
     }
-    let (lo, hi) = (Counted(3), Counted(n - 4));
+    let (lo, hi) = (OrdCounted(3), OrdCounted(n - 4));
     ORD_CALLS.with(|c| c.set(0));
     let calls = || ORD_CALLS.with(Cell::get);
     assert_eq!(m.iter().min().map(|(k, _)| k.0), Some(0));
@@ -2910,20 +2992,27 @@ impl PartialEq for DVal {
     }
 }
 
-type DMap = BTreeMap<DKey, DVal, TestAlloc>;
+type DMap<C = Plain> = BTreeMap<DKey, DVal, TestAlloc, C>;
 type DModel = StdMap<DKey, DVal>;
 type DS = S<DKey, DVal>;
 
 /// Every key and value is held exactly once by the map or the model, every
 /// node block is in the tree, and the tree is valid and equals the model.
-fn assert_clean(st: &State, m: &DMap, model: &DModel) {
+fn assert_clean<C: Counting>(st: &State, m: &DMap<C>, model: &DModel)
+where
+    DMap<C>: Stats<DKey, DVal>,
+{
     assert_clean_with(st, m, model, 0);
 }
 
 /// [`assert_clean`] while the caller holds `extra` other live objects.
-fn assert_clean_with(st: &State, m: &DMap, model: &DModel, extra: usize) {
+fn assert_clean_with<C: Counting>(st: &State, m: &DMap<C>, model: &DModel, extra: usize)
+where
+    DMap<C>: Stats<DKey, DVal>,
+{
     check(m);
     assert_same(m, model);
+    m.check_stats(model);
     let u = m.node_usage();
     assert_eq!(st.live.get(), u.leaves + u.internals, "node leak");
     assert_eq!(
@@ -2935,8 +3024,8 @@ fn assert_clean_with(st: &State, m: &DMap, model: &DModel, extra: usize) {
 
 /// Move `from` to `to`, value kept, with an honest comparator.
 #[allow(clippy::result_large_err)] // test helper; `DKey` is 128 B on purpose
-fn rescore_d(
-    m: &mut DMap,
+fn rescore_d<C: Counting>(
+    m: &mut DMap<C>,
     from: u32,
     to: u32,
     called: &Cell<bool>,
@@ -2956,7 +3045,16 @@ fn rescore_d(
 /// nothing (nodes, keys, values) and not run `f`. The first success must
 /// allocate exactly its budget, leave a valid tree that matches the model,
 /// and free the unused reservation. Returns that budget.
-fn rekey_every_budget(st: &State, m: &mut DMap, model: &mut DModel, from: u32, to: u32) -> usize {
+fn rekey_every_budget<C: Counting>(
+    st: &State,
+    m: &mut DMap<C>,
+    model: &mut DModel,
+    from: u32,
+    to: u32,
+) -> usize
+where
+    DMap<C>: Stats<DKey, DVal>,
+{
     let before = fingerprint(m);
     let live = st.live.get();
     let objs = live_objs();
@@ -2995,6 +3093,11 @@ fn rekey_every_budget(st: &State, m: &mut DMap, model: &mut DModel, from: u32, t
 /// ascending (`order == 0`, leaves left full), descending (1) or shuffled by
 /// `seed`.
 fn spaced_map(n: u32, order: u8, seed: u64) -> (Rc<State>, DMap, DModel) {
+    spaced_map_in::<Plain>(n, order, seed)
+}
+
+/// [`spaced_map`] for either counting mode.
+fn spaced_map_in<C: Counting>(n: u32, order: u8, seed: u64) -> (Rc<State>, DMap<C>, DModel) {
     let mut ks: Vec<u32> = (0..n).map(|i| 100 + 8 * i).collect();
     match order {
         0 => {}
@@ -3010,7 +3113,7 @@ fn spaced_map(n: u32, order: u8, seed: u64) -> (Rc<State>, DMap, DModel) {
         }
     }
     let (st, a) = test_alloc();
-    let mut m = BTreeMap::<_, _, _>::new_in(a);
+    let mut m = BTreeMap::<_, _, _, C>::new_in(a);
     let mut model = StdMap::new();
     for k in ks {
         m.insert(DKey::mk(k), DVal::of(u64::from(k))).unwrap();
@@ -3231,11 +3334,24 @@ fn miri_try_replace_key_internal_to_distant_full_leaf() {
 
 #[test]
 fn miri_try_replace_key_panics_drop_each_pair_once() {
-    // Panics in `new_cmp`, in `f` and in `Ord` after `f`, for leaf and
-    // internal old keys: the map stays valid, nothing leaks, and every key
-    // and value is dropped exactly once (`DKey`/`DVal` count natively).
+    rekey_panics::<Plain>();
+}
+
+#[test]
+fn miri_counted_try_replace_key_panics() {
+    rekey_panics::<Counted>();
+}
+
+/// Panics in `new_cmp`, in `f` and in `Ord` after `f`, for leaf and
+/// internal old keys: the map stays valid (counts included), nothing
+/// leaks, and every key and value is dropped exactly once (`DKey`/`DVal`
+/// count natively).
+fn rekey_panics<C: Counting>()
+where
+    DMap<C>: Stats<DKey, DVal>,
+{
     let n = if cfg!(miri) { 16 } else { 200 };
-    let (st, mut m, mut model) = spaced_map(n, 2, 3);
+    let (st, mut m, mut model) = spaced_map_in::<C>(n, 2, 3);
     let keys: Vec<u32> = model.keys().map(|k| k.k).collect();
     let step = if cfg!(miri) { 2 } else { 1 };
     for (i, &from) in keys.iter().enumerate().step_by(step) {
@@ -3577,6 +3693,52 @@ mod rekey_prop {
             ..ProptestConfig::default()
         })]
 
+        /// [`rekey_fault_injection`] on a `Counted` tree: the counts are
+        /// checked after every attempt (I9 and the order statistics).
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn rekey_fault_injection_counted(
+            n in 1u32..300,
+            order in 0u8..3,
+            seed in any::<u64>(),
+            moves in prop::collection::vec((any::<prop::sample::Index>(), -17i32..=17), 1..8),
+        ) {
+            let (st, mut m, mut model) = spaced_map_in::<Counted>(n, order, seed);
+            for (pick, d) in moves {
+                let keys: Vec<u32> = model.keys().map(|k| k.k).collect();
+                let from = keys[pick.index(keys.len())];
+                let to = from.wrapping_add_signed(d);
+                rekey_every_budget(&st, &mut m, &mut model, from, to);
+            }
+            drop((m, model));
+            prop_assert_eq!(st.live.get(), 0);
+            prop_assert_eq!(live_objs(), 0);
+        }
+
+        /// [`rekey_far_fault_injection`] on a `Counted` tree.
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn rekey_far_fault_injection_counted(
+            n in 1u32..300,
+            order in 1u8..3,
+            seed in any::<u64>(),
+            moves in prop::collection::vec(
+                (any::<prop::sample::Index>(), any::<prop::sample::Index>()),
+                1..12,
+            ),
+        ) {
+            let (st, mut m, mut model) = spaced_map_in::<Counted>(n, order, seed);
+            for (pick, target) in moves {
+                let keys: Vec<u32> = model.keys().map(|k| k.k).collect();
+                let from = keys[pick.index(keys.len())];
+                let to = 96 + target.index(8 * n as usize + 16) as u32;
+                rekey_every_budget(&st, &mut m, &mut model, from, to);
+            }
+            drop((m, model));
+            prop_assert_eq!(st.live.get(), 0);
+            prop_assert_eq!(live_objs(), 0);
+        }
+
         /// Same-key and neighbour moves (including onto a neighbour) under
         /// fault injection at every allocation.
         #[test]
@@ -3626,4 +3788,465 @@ mod rekey_prop {
             prop_assert_eq!(live_objs(), 0);
         }
     }
+}
+
+// ============================================================ B-4: Counted
+
+/// Order-statistics checks against the model: a no-op for `Plain` trees, a
+/// sampled check of every `Counted` query for counted ones (the counts
+/// themselves are checked exhaustively by [`check`], invariant I9).
+trait Stats<K, V> {
+    fn check_stats(&self, model: &StdMap<K, V>);
+}
+
+impl<K, V, A: Allocator> Stats<K, V> for BTreeMap<K, V, A, Plain> {
+    fn check_stats(&self, _: &StdMap<K, V>) {}
+}
+
+impl<K: MakeKey, V: Debug + PartialEq, A: Allocator> Stats<K, V> for BTreeMap<K, V, A, Counted> {
+    fn check_stats(&self, model: &StdMap<K, V>) {
+        let n = model.len();
+        assert_eq!(self.len(), n);
+        let keys: Vec<&K> = model.keys().collect();
+        // Sampled indices: both ends, and a stride.
+        let step = (n / 7).max(1);
+        let mut idx: Vec<usize> = (0..n).step_by(step).collect();
+        idx.extend(n.saturating_sub(2)..n);
+        for &i in &idx {
+            let (k, v) = self.nth(i).expect("nth in range");
+            assert_eq!(k, keys[i], "nth({i})");
+            assert_eq!(Some(v), model.get(k));
+            assert_eq!(self.rank(k), i, "rank of present key");
+            assert_eq!(self.index_of(k), Some(i));
+        }
+        assert!(self.nth(n).is_none());
+        // Absent probes: rank is the lower bound.
+        for probe in [0u32, 1, 7, 50, 99, 101, 333, 1001, u32::MAX / 2] {
+            let q = K::mk(probe);
+            let lower = model.range(..&q).count();
+            assert_eq!(self.rank(&q), lower, "rank({probe})");
+            assert_eq!(self.index_of(&q), model.contains_key(&q).then_some(lower));
+        }
+        // count_range on a few bound pairs, including reversed ones.
+        if n > 0 {
+            let a = keys[n / 3].clone();
+            let b = keys[(2 * n) / 3].clone();
+            let pairs = [
+                (Bound::Included(&a), Bound::Included(&b)),
+                (Bound::Excluded(&a), Bound::Excluded(&b)),
+                (Bound::Included(&b), Bound::Excluded(&a)),
+                (Bound::Excluded(&a), Bound::Excluded(&a)),
+                (Bound::Unbounded, Bound::Included(&a)),
+                (Bound::Excluded(&b), Bound::Unbounded),
+            ];
+            for (lo, hi) in pairs {
+                let expect = model
+                    .keys()
+                    .filter(|k| {
+                        let lo_ok = match lo {
+                            Bound::Included(x) => *k >= x,
+                            Bound::Excluded(x) => *k > x,
+                            Bound::Unbounded => true,
+                        };
+                        let hi_ok = match hi {
+                            Bound::Included(x) => *k <= x,
+                            Bound::Excluded(x) => *k < x,
+                            Bound::Unbounded => true,
+                        };
+                        lo_ok && hi_ok
+                    })
+                    .count();
+                assert_eq!(self.count_range::<K, _>((lo, hi)), expect);
+            }
+            // An index slice.
+            let (s, e) = (n / 4, n / 4 + n.min(5));
+            let got = self.range_by_index(s..e);
+            assert_eq!(got.len(), e.min(n) - s);
+            assert!(got.map(|(k, _)| k).eq(keys[s..e.min(n)].iter().copied()));
+        }
+        assert_eq!(self.count_range::<K, _>(..), n);
+    }
+}
+
+/// Index-based model ops: real on `Counted`, no-ops on `Plain`.
+trait IdxOps<K> {
+    fn drain_idx(&mut self, model: &mut StdMap<K, u64>, a: usize, b: usize, take: usize);
+    fn nth_mut_set(&mut self, model: &mut StdMap<K, u64>, i: usize, v: u64);
+}
+
+impl<K, A: Allocator> IdxOps<K> for BTreeMap<K, u64, A, Plain> {
+    fn drain_idx(&mut self, _: &mut StdMap<K, u64>, _: usize, _: usize, _: usize) {}
+    fn nth_mut_set(&mut self, _: &mut StdMap<K, u64>, _: usize, _: u64) {}
+}
+
+impl<K: MakeKey, A: Allocator> IdxOps<K> for BTreeMap<K, u64, A, Counted> {
+    fn drain_idx(&mut self, model: &mut StdMap<K, u64>, a: usize, b: usize, take: usize) {
+        // `a..b` may be reversed or past the end: clamped, never a panic.
+        let keys: Vec<K> = model.keys().cloned().collect();
+        let (lo, hi) = (a.min(keys.len()), b.min(keys.len()));
+        let want: Vec<(K, u64)> = if lo < hi {
+            keys[lo..hi].iter().map(|k| (k.clone(), model[k])).collect()
+        } else {
+            Vec::new()
+        };
+        let mut d = self.drain_range_by_index(a..b);
+        assert_eq!(d.len(), want.len());
+        let got: Vec<_> = d.by_ref().take(take).collect();
+        assert_eq!(got[..], want[..take.min(want.len())]);
+        drop(d);
+        for (k, _) in &want {
+            model.remove(k);
+        }
+    }
+
+    fn nth_mut_set(&mut self, model: &mut StdMap<K, u64>, i: usize, v: u64) {
+        match self.nth_mut(i) {
+            Some((k, x)) => {
+                *x = v;
+                *model.get_mut(k).unwrap() = v;
+            }
+            None => assert!(i >= model.len()),
+        }
+    }
+}
+
+/// Brute-force count of model keys in `(lo, hi)`.
+fn model_count<K: Ord, V>(model: &StdMap<K, V>, lo: Bound<&K>, hi: Bound<&K>) -> usize {
+    model
+        .keys()
+        .filter(|k| {
+            (match lo {
+                Bound::Included(x) => *k >= x,
+                Bound::Excluded(x) => *k > x,
+                Bound::Unbounded => true,
+            }) && (match hi {
+                Bound::Included(x) => *k <= x,
+                Bound::Excluded(x) => *k < x,
+                Bound::Unbounded => true,
+            })
+        })
+        .count()
+}
+
+fn bounds_of(x: &Big) -> [Bound<&Big>; 3] {
+    [Bound::Included(x), Bound::Excluded(x), Bound::Unbounded]
+}
+
+#[test]
+fn miri_counted_queries() {
+    // Empty map: every query answers, nothing panics.
+    let (_st, a) = test_alloc();
+    let mut e = BTreeMap::<Big, u64, _, Counted>::new_in(a);
+    assert_eq!(e.rank(&Big::mk(3)), 0);
+    assert_eq!(e.index_of(&Big::mk(3)), None);
+    assert!(e.nth(0).is_none() && e.nth_mut(0).is_none());
+    assert_eq!(e.count_range::<Big, _>(..), 0);
+    assert_eq!(e.range_by_index(..).len(), 0);
+    assert_eq!(e.drain_range_by_index(..).len(), 0);
+
+    // Keys 0, 2, .., 2(n-1): deep enough for internal levels with 128 B keys.
+    let n = if cfg!(miri) { 36 } else { 700 };
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<Big, u64, _, Counted>::new_in(a);
+    let mut model = StdMap::new();
+    for i in 0..n {
+        let k = (i * 37) % n * 2;
+        m.insert(Big::mk(k), u64::from(k)).unwrap();
+        model.insert(Big::mk(k), u64::from(k));
+    }
+    assert!(m.raw_parts().1 >= 2, "test tree too shallow");
+    check(&m);
+    // rank / index_of for every present and absent probe; nth for all.
+    let qstep = if cfg!(miri) { 5 } else { 1 };
+    for q in (0..=2 * n + 1).step_by(qstep) {
+        assert_eq!(
+            m.rank(&Big::mk(q)) as u32,
+            q.div_ceil(2).min(n),
+            "rank({q})"
+        );
+        let want = (q % 2 == 0 && q < 2 * n).then_some((q / 2) as usize);
+        assert_eq!(m.index_of(&Big::mk(q)), want);
+    }
+    for i in (0..n as usize).step_by(qstep) {
+        let (k, v) = m.nth(i).unwrap();
+        assert_eq!((k.0, *v), (2 * i as u32, 2 * i as u64));
+        *m.nth_mut(i).unwrap().1 += 1;
+        *model.get_mut(&Big::mk(2 * i as u32)).unwrap() += 1;
+    }
+    assert!(m.nth(n as usize).is_none());
+    assert_same(&m, &model);
+    // count_range: every bound kind pair, including reversed and equal.
+    let stride = if cfg!(miri) { 23 } else { 29 };
+    let probes: Vec<Big> = (0..=2 * n + 1).step_by(stride).map(Big::mk).collect();
+    for a in &probes {
+        for b in &probes {
+            for lo in bounds_of(a) {
+                for hi in bounds_of(b) {
+                    assert_eq!(
+                        m.count_range::<Big, _>((lo, hi)),
+                        model_count(&model, lo, hi),
+                        "{lo:?}..{hi:?}"
+                    );
+                }
+            }
+        }
+    }
+    // Range syntax forms.
+    let (x, y) = (Big::mk(9), Big::mk(30));
+    assert_eq!(m.count_range(&x..&y), 10);
+    assert_eq!(m.count_range(&x..=&Big::mk(30)), 11);
+    assert_eq!(m.count_range(&y..&x), 0);
+    assert_eq!(m.count_range(..&x), 5);
+    assert_eq!(m.count_range(&x..), n as usize - 5);
+    // range_by_index: clamped, exact length, double-ended.
+    let len = n as usize;
+    let cases: [(Bound<usize>, Bound<usize>); 9] = [
+        (Bound::Unbounded, Bound::Unbounded),
+        (Bound::Included(3), Bound::Excluded(17)),
+        (Bound::Excluded(3), Bound::Included(17)),
+        (Bound::Included(17), Bound::Excluded(3)),
+        (Bound::Included(5), Bound::Excluded(5)),
+        (Bound::Included(len - 1), Bound::Unbounded),
+        (Bound::Included(len), Bound::Unbounded),
+        (Bound::Excluded(usize::MAX), Bound::Unbounded),
+        (Bound::Included(2), Bound::Included(usize::MAX)),
+    ];
+    let keys: Vec<u32> = model.keys().map(|k| k.0).collect();
+    for r in cases {
+        let (a, b) = super::counted::index_bounds_for_test(&r, len);
+        let want = &keys[a..b];
+        let it = m.range_by_index(r);
+        assert_eq!(it.len(), want.len(), "{r:?}");
+        assert!(it.map(|(k, _)| k.0).eq(want.iter().copied()));
+        let back: Vec<u32> = m.range_by_index(r).rev().map(|(k, _)| k.0).collect();
+        assert!(back.iter().rev().eq(want.iter()));
+        // Meeting in the middle.
+        let mut it = m.range_by_index(r);
+        let mut got = Vec::new();
+        while let Some((k, _)) = it.next() {
+            got.push(k.0);
+            if let Some((k, _)) = it.next_back() {
+                got.push(k.0);
+            }
+        }
+        assert_eq!(got.len(), want.len());
+    }
+    // drain_range_by_index: partial consumption, the rest removed on drop.
+    for (a, b, take) in [(3usize, 9usize, 2usize), (0, 1, 0), (10, 4, 1), (5, 25, 30)] {
+        let keys: Vec<Big> = model.keys().cloned().collect();
+        let (lo, hi) = (a.min(keys.len()), b.min(keys.len()));
+        let gone: Vec<Big> = if lo < hi {
+            keys[lo..hi].to_vec()
+        } else {
+            Vec::new()
+        };
+        let mut d = m.drain_range_by_index(a..b);
+        assert_eq!(d.len(), gone.len());
+        let got: Vec<Big> = d.by_ref().take(take).map(|(k, _)| k).collect();
+        assert_eq!(got[..], gone[..take.min(gone.len())]);
+        drop(d);
+        for k in &gone {
+            model.remove(k);
+        }
+        check(&m);
+        assert_same(&m, &model);
+        m.check_stats(&model);
+    }
+    drop(m);
+    assert_eq!(st.live.get(), 0);
+
+    // Sets.
+    let (st, a) = test_alloc();
+    let mut s = BTreeSet::<u32, _, Counted>::new_in(a);
+    for i in 0..n {
+        s.insert(i * 3).unwrap();
+    }
+    assert_eq!(s.rank(&7), 3);
+    assert_eq!(s.index_of(&9), Some(3));
+    assert_eq!(s.index_of(&10), None);
+    assert_eq!(s.nth(4), Some(&12));
+    assert_eq!(s.count_range(3..=12), 4);
+    assert_eq!(s.count_range((Bound::Included(12), Bound::Excluded(3))), 0);
+    let r = s.range_by_index(2..5);
+    assert_eq!(r.len(), 3);
+    assert!(r.copied().eq([6, 9, 12]));
+    assert!(s.drain_range_by_index(..2).eq([0, 3]));
+    assert_eq!(s.len(), n as usize - 2);
+    check(s.as_map());
+    drop(s);
+    assert_eq!(st.live.get(), 0);
+}
+
+/// A value whose `Drop` panics when armed.
+#[derive(Debug, PartialEq)]
+struct Bomb(u64, bool);
+
+impl Drop for Bomb {
+    fn drop(&mut self) {
+        if self.1 && !std::thread::panicking() {
+            panic!("Bomb");
+        }
+    }
+}
+
+#[test]
+fn miri_counted_bulk_paths_keep_counts() {
+    let n = if cfg!(miri) { 50 } else { 600 };
+    let (st, _) = test_alloc();
+    // try_from_iter_in with duplicates (later wins).
+    let mut m = BTreeMap::<Big, u64, _, Counted>::try_from_iter_in(
+        (0..n)
+            .map(|i| (Big::mk(i * 7 % n * 2), u64::from(i)))
+            .chain((0..5).map(|i| (Big::mk(i * 2), 99))),
+        TestAlloc(st.clone()),
+    )
+    .unwrap();
+    let mut model: StdMap<Big, u64> = (0..n)
+        .map(|i| (Big::mk(i * 7 % n * 2), u64::from(i)))
+        .chain((0..5).map(|i| (Big::mk(i * 2), 99)))
+        .collect();
+    let verify = |m: &BTreeMap<Big, u64, TestAlloc, Counted>, model: &StdMap<Big, u64>| {
+        check(m);
+        assert_same(m, model);
+        m.check_stats(model);
+    };
+    verify(&m, &model);
+    // try_extend: odd keys.
+    m.try_extend((0..n).map(|i| (Big::mk(2 * i + 1), 1)))
+        .unwrap();
+    model.extend((0..n).map(|i| (Big::mk(2 * i + 1), 1)));
+    verify(&m, &model);
+    // try_clone copies the counts.
+    let c = m.try_clone().unwrap();
+    verify(&c, &model);
+    drop(c);
+    // ReservedInsert: every operation of the guard.
+    {
+        let mut r = m.try_reserve_insert().unwrap();
+        assert!(r.remove(&Big::mk(4)).is_some());
+        let first = r.pop_first().unwrap();
+        let last = r.pop_last().unwrap();
+        assert_eq!(r.insert(Big::mk(10 * n), 5), None);
+        model.remove(&Big::mk(4));
+        model.remove(&first.0);
+        model.remove(&last.0);
+        model.insert(Big::mk(10 * n), 5);
+    }
+    verify(&m, &model);
+    // Entry API.
+    *m.entry(Big::mk(10 * n + 1)).or_insert(0).unwrap() += 1;
+    model.insert(Big::mk(10 * n + 1), 1);
+    if let super::Entry::Occupied(o) = m.entry(Big::mk(6)) {
+        o.remove();
+    }
+    model.remove(&Big::mk(6));
+    verify(&m, &model);
+    // pop_first / pop_last.
+    for _ in 0..5 {
+        assert_eq!(m.pop_first(), model.pop_first());
+        assert_eq!(m.pop_last(), model.pop_last());
+    }
+    verify(&m, &model);
+    // retain, then a predicate that panics halfway.
+    m.retain(|k, _| k.0 % 3 != 0);
+    model.retain(|k, _| k.0 % 3 != 0);
+    verify(&m, &model);
+    let mut calls = 0;
+    let half = m.len() / 2;
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        m.retain(|k, _| {
+            calls += 1;
+            assert!(calls != half, "predicate");
+            k.0 % 5 != 0
+        })
+    }));
+    assert!(r.is_err());
+    let mut seen = 0;
+    model.retain(|k, _| {
+        seen += 1;
+        seen >= half || k.0 % 5 != 0
+    });
+    verify(&m, &model);
+    // drain_range, partially consumed.
+    let (lo, hi) = (Big::mk(n / 2), Big::mk(n));
+    let got: Vec<_> = m.drain_range(&lo..&hi).take(3).collect();
+    let want: Vec<_> = model
+        .range(&lo..&hi)
+        .take(3)
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    assert_eq!(got, want);
+    let gone: Vec<Big> = model.range(&lo..&hi).map(|(k, _)| k.clone()).collect();
+    for k in gone {
+        model.remove(&k);
+    }
+    verify(&m, &model);
+    // into_iter teardown from both ends, then dropped half-consumed.
+    let mut it = m.into_iter();
+    assert_eq!(it.next(), model.pop_first());
+    assert_eq!(it.next_back(), model.pop_last());
+    drop(it);
+    assert_eq!(st.live.get(), 0);
+
+    // A panicking `Drop` inside drain_range_by_index: the map stays valid
+    // with exact counts, and the panicking element is gone.
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<u32, Bomb, _, Counted>::new_in(a);
+    let mut model = StdMap::new();
+    for i in 0..n {
+        m.insert(i, Bomb(u64::from(i), i == n / 2)).unwrap();
+        model.insert(i, Bomb(u64::from(i), false));
+    }
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        drop(m.drain_range_by_index(n as usize / 4..))
+    }));
+    assert!(r.is_err());
+    check(&m);
+    for (k, _) in m.iter() {
+        assert!(*k < n / 4 || *k > n / 2, "{k}");
+    }
+    // Every survivor is counted exactly.
+    let ks: Vec<u32> = m.keys().copied().collect();
+    for (i, k) in ks.iter().enumerate() {
+        assert_eq!(m.rank(k), i);
+        assert_eq!(m.nth(i).map(|(k, _)| *k), Some(*k));
+    }
+    m.retain(|_, v| {
+        v.1 = false;
+        true
+    });
+    drop((m, model));
+    assert_eq!(st.live.get(), 0);
+}
+
+#[test]
+fn miri_fault_insert_every_allocation_counted() {
+    fault_insert_all_in::<Big, Counted>(if cfg!(miri) { 24 } else { 400 });
+}
+
+#[test]
+fn miri_counted_rekey_every_budget() {
+    // Same-key (gap routing), neighbour, collision and far moves on a
+    // counted tree, under fault injection at every allocation: refusals
+    // leave counts untouched (fingerprints include them), successes keep
+    // them exact.
+    let n = if cfg!(miri) { 30 } else { 200 };
+    let (st, mut m, mut model) = spaced_map_in::<Counted>(n, 2, 5);
+    let keys: Vec<u32> = model.keys().map(|k| k.k).collect();
+    let step = if cfg!(miri) { 7 } else { 1 };
+    for (i, &from) in keys.iter().enumerate().step_by(step) {
+        if !model.contains_key(&DKey::mk(from)) {
+            continue;
+        }
+        let to = match i % 4 {
+            0 => from,
+            1 => from + 3,
+            2 => from + 8,
+            _ => 96 + (from * 7) % (8 * n + 16),
+        };
+        rekey_every_budget(&st, &mut m, &mut model, from, to);
+    }
+    drop((m, model));
+    assert_eq!(st.live.get(), 0);
+    assert_eq!(live_objs(), 0);
 }

@@ -8,12 +8,15 @@
 //!
 //! ```text
 //! leaf:     Header | keys[cap] | vals[cap]
-//! internal: Header | keys[I_CAP] | vals[I_CAP] | edges[I_CAP + 1]
+//! internal: Header | keys[I_CAP] | vals[I_CAP] | edges[I_CAP + 1] [| counts[I_CAP + 1]]
 //! ```
 //!
 //! Both kinds record their capacity in `Header::cap` (an internal node stores
 //! `I_CAP`), so value and edge offsets are computed from the header alone and
-//! do not depend on the counting mode.
+//! do not depend on the counting mode. `counts` (the element count of the
+//! subtree under each edge) exists only in `Counted` trees (design §4.4);
+//! every primitive that moves edges takes `counted` and moves the counts
+//! with them, so for `Plain` (`counted == false`, a constant) it compiles away.
 
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
@@ -151,10 +154,16 @@ impl<K, V> Slots<K, V> {
         max(Self::vals_end_checked(cap), size_of::<Header>())
     }
 
-    /// Byte size of an internal node of capacity `cap`. Panics on overflow.
-    pub(crate) const fn internal_size(cap: usize) -> usize {
+    /// Byte size of an internal node of capacity `cap`, with a counts array
+    /// if `counted`. Panics on overflow.
+    pub(crate) const fn internal_size(cap: usize, counted: bool) -> usize {
         let edges = ck_round_up(Self::vals_end_checked(cap), align_of::<NodePtr>());
-        ck_add(edges, ck_mul(ck_add(cap, 1), size_of::<NodePtr>()))
+        let end = ck_add(edges, ck_mul(ck_add(cap, 1), size_of::<NodePtr>()));
+        if counted {
+            ck_add(end, ck_mul(ck_add(cap, 1), size_of::<usize>()))
+        } else {
+            end
+        }
     }
 
     // ---- header access (raw place projections, no references) ----
@@ -277,6 +286,61 @@ impl<K, V> Slots<K, V> {
         unsafe { *Self::edge_ptr(n, i) }
     }
 
+    /// Pointer to count slot `i` of an internal node of a `Counted` tree
+    /// (right after the edge array; `usize` and `NodePtr` share alignment).
+    ///
+    /// # Safety
+    /// `n` is a live internal node of a counted tree and `i <= cap(n) + 1`.
+    #[inline]
+    pub(crate) unsafe fn count_ptr(n: NodePtr, i: usize) -> *mut usize {
+        // SAFETY: caller: in bounds of a counted internal node block.
+        unsafe {
+            let cap = Self::cap(n);
+            let off =
+                Self::edges_off(cap) + (cap + 1) * size_of::<NodePtr>() + i * size_of::<usize>();
+            n.as_ptr().cast::<u8>().add(off).cast()
+        }
+    }
+
+    /// Count `i`: elements in the subtree under edge `i`.
+    ///
+    /// # Safety
+    /// As [`Self::count_ptr`], and the count is initialized (`i <= len`).
+    #[inline]
+    pub(crate) unsafe fn count(n: NodePtr, i: usize) -> usize {
+        // SAFETY: caller.
+        unsafe { *Self::count_ptr(n, i) }
+    }
+
+    /// # Safety
+    /// As [`Self::count_ptr`].
+    #[inline]
+    pub(crate) unsafe fn set_count(n: NodePtr, i: usize, c: usize) {
+        // SAFETY: caller.
+        unsafe { *Self::count_ptr(n, i) = c }
+    }
+
+    /// Elements in the subtree rooted at `n` (level `h`) of a counted tree:
+    /// `len` for a leaf, `len + Σ counts` for an internal node.
+    ///
+    /// # Safety
+    /// `n` is live at level `h` of a counted tree; its counts are exact.
+    #[inline]
+    pub(crate) unsafe fn subtree_len(n: NodePtr, h: usize) -> usize {
+        // SAFETY: caller.
+        unsafe {
+            let len = Self::len(n);
+            if h == 0 {
+                return len;
+            }
+            let mut s = len;
+            for i in 0..=len {
+                s += Self::count(n, i);
+            }
+            s
+        }
+    }
+
     // ---- slot moves (pure memory work, no user code) ----
 
     /// Move `count` key/value pairs from `src[si..]` to `dst[di..]` (the
@@ -294,8 +358,9 @@ impl<K, V> Slots<K, V> {
         }
     }
 
-    /// Move `count` edges from `src[si..]` to `dst[di..]` (may overlap). The
-    /// caller re-links the moved children ([`Self::correct_children`]).
+    /// Move `count` edges (and, if `counted`, their counts) from `src[si..]`
+    /// to `dst[di..]` (may overlap). The caller re-links the moved children
+    /// ([`Self::correct_children`]).
     ///
     /// # Safety
     /// Both are internal nodes and both ranges lie within `cap + 1` edges.
@@ -306,9 +371,15 @@ impl<K, V> Slots<K, V> {
         dst: NodePtr,
         di: usize,
         count: usize,
+        counted: bool,
     ) {
         // SAFETY: caller: in bounds; `ptr::copy` handles overlap.
-        unsafe { ptr::copy(Self::edge_ptr(src, si), Self::edge_ptr(dst, di), count) }
+        unsafe {
+            ptr::copy(Self::edge_ptr(src, si), Self::edge_ptr(dst, di), count);
+            if counted {
+                ptr::copy(Self::count_ptr(src, si), Self::count_ptr(dst, di), count);
+            }
+        }
     }
 
     /// Re-link children `from..=to` of internal node `n` to `n` (I4).
@@ -365,36 +436,52 @@ impl<K, V> Slots<K, V> {
 
     /// Insert `(k, v)` at key index `idx` and `edge` at edge index `idx + 1`
     /// of an internal node with spare capacity; re-links the shifted
-    /// children and the new one.
+    /// children and the new one. If `counted`, the counts shift with the
+    /// edges and the new edge's count is `edge_count`.
     ///
     /// # Safety
     /// `n` is a live internal node, `len(n) < cap(n)`, `idx <= len(n)`, and
     /// `edge` is a live node of the level below.
     #[inline]
-    pub(crate) unsafe fn insert_internal_fit(n: NodePtr, idx: usize, k: K, v: V, edge: NodePtr) {
+    pub(crate) unsafe fn insert_internal_fit(
+        n: NodePtr,
+        idx: usize,
+        k: K,
+        v: V,
+        edge: NodePtr,
+        counted: bool,
+        edge_count: usize,
+    ) {
         // SAFETY: caller: room for one more key and edge.
         unsafe {
             let len = Self::len(n);
             Self::insert_kv_fit(n, idx, k, v);
-            Self::move_edges(n, idx + 1, n, idx + 2, len - idx);
+            Self::move_edges(n, idx + 1, n, idx + 2, len - idx, counted);
             ptr::write(Self::edge_ptr(n, idx + 1), edge);
+            if counted {
+                Self::set_count(n, idx + 1, edge_count);
+            }
             Self::correct_children(n, idx + 1, len + 1);
         }
     }
 
-    /// Remove key `idx` and edge `idx + 1` of an internal node, re-linking
-    /// the shifted children. Returns the key/value; the removed edge is
-    /// the caller's to handle.
+    /// Remove key `idx` and edge `idx + 1` (and its count, if `counted`) of
+    /// an internal node, re-linking the shifted children. Returns the
+    /// key/value; the removed edge is the caller's to handle.
     ///
     /// # Safety
     /// `n` is a live internal node and `idx < len(n)`.
     #[inline]
-    pub(crate) unsafe fn remove_internal_kv_right_edge(n: NodePtr, idx: usize) -> (K, V) {
+    pub(crate) unsafe fn remove_internal_kv_right_edge(
+        n: NodePtr,
+        idx: usize,
+        counted: bool,
+    ) -> (K, V) {
         // SAFETY: caller: key `idx` and edges `idx + 1..=len` exist.
         unsafe {
             let len = Self::len(n);
             let kv = Self::remove_kv(n, idx);
-            Self::move_edges(n, idx + 2, n, idx + 1, len - idx - 1);
+            Self::move_edges(n, idx + 2, n, idx + 1, len - idx - 1, counted);
             if idx + 1 < len {
                 Self::correct_children(n, idx + 1, len - 1);
             }
@@ -428,9 +515,14 @@ impl<K, V, C: Counting> Plan<K, V, C> {
         if Self::SLOT == 0 {
             ZST_CAP
         } else {
-            let target = max(TARGET, span_class(Slots::<K, V>::internal_size(MIN_CAP)));
+            let target = max(
+                TARGET,
+                span_class(Slots::<K, V>::internal_size(MIN_CAP, C::COUNTED)),
+            );
             let mut c = MIN_CAP;
-            while c < (u16::MAX as usize - 1) && Slots::<K, V>::internal_size(c + 1) <= target {
+            while c < (u16::MAX as usize - 1)
+                && Slots::<K, V>::internal_size(c + 1, C::COUNTED) <= target
+            {
                 c += 1;
             }
             c
@@ -455,7 +547,7 @@ impl<K, V, C: Counting> Plan<K, V, C> {
 
     /// Layout of an internal node.
     pub(crate) const INTERNAL_LAYOUT: NonZeroLayout = match NonZeroLayout::from_size_align(
-        Slots::<K, V>::internal_size(Self::I_CAP),
+        Slots::<K, V>::internal_size(Self::I_CAP, C::COUNTED),
         Slots::<K, V>::ALIGN,
     ) {
         Ok(l) => l,

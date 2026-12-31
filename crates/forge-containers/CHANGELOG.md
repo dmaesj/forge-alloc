@@ -49,6 +49,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     useful `Debug`. The guard's cost and its `mem::forget` behaviour are
     documented.
   - `InsertError: PartialEq + Eq`.
+- B-tree milestone B-4, counted trees (`C = btree::Counted`): internal
+  nodes keep one subtree count per edge, so these queries run in O(log n)
+  and never allocate:
+  - `rank(&q)`: the number of elements `< q`, defined for absent `q`.
+  - `index_of`, `nth`, `nth_mut`.
+  - `range_by_index` (double-ended, exact-size) and `drain_range_by_index`.
+    Index ranges are clamped; reversed ranges are empty.
+  - `count_range`: every bound kind; `lo > hi` gives 0.
+
+  The set has the same queries except `nth_mut`. Every mutating path keeps
+  the counts exact. `Plain` trees are unchanged: same node layout, and no
+  count code is compiled in.
 
 ## [0.1.0]
 

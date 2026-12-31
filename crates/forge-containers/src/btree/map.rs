@@ -543,7 +543,18 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
                 if fits {
                     match edge {
                         None => S::<K, V>::insert_kv_fit(node, idx, k, v),
-                        Some(e) => S::<K, V>::insert_internal_fit(node, idx, k, v, e),
+                        Some(e) => {
+                            S::<K, V>::insert_internal_fit(node, idx, k, v, e, C::COUNTED, 0);
+                            if C::COUNTED {
+                                // The split child and its new sibling.
+                                fix_count::<K, V>(S::<K, V>::edge(node, idx), height - 1);
+                                fix_count::<K, V>(e, height - 1);
+                            }
+                        }
+                    }
+                    if C::COUNTED {
+                        // Every subtree above `node` gained one element.
+                        add_path::<K, V>(node, true);
                     }
                     return pos.unwrap_or((node, idx));
                 }
@@ -555,7 +566,15 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
                     }
                     Some(e) => {
                         let right = res.take_internal::<K, V, C>();
-                        let (mk, mv, side) = split_internal::<K, V>(node, right, idx, k, v, e);
+                        // The child that split one level down sits at edge
+                        // `idx` of `node` before this split moves it.
+                        let lc = S::<K, V>::edge(node, idx);
+                        let (mk, mv, side) =
+                            split_internal::<K, V>(node, right, idx, k, v, e, C::COUNTED);
+                        if C::COUNTED {
+                            fix_count::<K, V>(lc, height - 1);
+                            fix_count::<K, V>(e, height - 1);
+                        }
                         (right, mk, mv, side)
                     }
                 };
@@ -583,6 +602,10 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
                         ptr::write(S::<K, V>::edge_ptr(root, 1), right);
                         S::<K, V>::set_len(root, 1);
                         S::<K, V>::correct_children(root, 0, 1);
+                        if C::COUNTED {
+                            fix_count::<K, V>(node, height);
+                            fix_count::<K, V>(right, height);
+                        }
                         self.root = Some(root);
                         self.height = height + 1;
                         return pos.unwrap_or((root, 0));
@@ -684,6 +707,9 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
                 ((k, v), n, pos)
             };
             self.len -= 1;
+            if C::COUNTED {
+                add_path::<K, V>(leaf, false);
+            }
             let mut pos = Some(pos);
             self.fix_underflow(leaf, &mut pos);
             (kv, if track { pos } else { None })
@@ -768,13 +794,22 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
         unsafe {
             let ll = S::<K, V>::len(left);
             let rl = S::<K, V>::len(right);
+            // Counted: `left` and `right` subtree sizes as seen by `p`.
+            let (cl, cr) = if C::COUNTED {
+                (S::<K, V>::count(p, sep), S::<K, V>::count(p, sep + 1))
+            } else {
+                (0, 0)
+            };
             if ll + 1 + rl <= S::<K, V>::cap(left) {
-                let (sk, sv) = S::<K, V>::remove_internal_kv_right_edge(p, sep);
+                let (sk, sv) = S::<K, V>::remove_internal_kv_right_edge(p, sep, C::COUNTED);
+                if C::COUNTED {
+                    S::<K, V>::set_count(p, sep, cl + 1 + cr);
+                }
                 ptr::write(S::<K, V>::key(left, ll), sk);
                 ptr::write(S::<K, V>::val(left, ll), sv);
                 S::<K, V>::move_kv(right, 0, left, ll + 1, rl);
                 if h > 0 {
-                    S::<K, V>::move_edges(right, 0, left, ll + 1, rl + 1);
+                    S::<K, V>::move_edges(right, 0, left, ll + 1, rl + 1, C::COUNTED);
                     S::<K, V>::correct_children(left, ll + 1, ll + 1 + rl);
                 }
                 S::<K, V>::set_len(left, ll + 1 + rl);
@@ -798,10 +833,21 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
                     S::<K, V>::val(right, 0),
                     ptr::replace(S::<K, V>::val(p, sep), lv),
                 );
+                // Elements moving from `left`'s subtree to `right`'s.
+                let mut moved = 1;
                 if h > 0 {
-                    S::<K, V>::move_edges(right, 0, right, 1, rl + 1);
+                    S::<K, V>::move_edges(right, 0, right, 1, rl + 1, C::COUNTED);
                     ptr::write(S::<K, V>::edge_ptr(right, 0), S::<K, V>::edge(left, ll));
+                    if C::COUNTED {
+                        let c = S::<K, V>::count(left, ll);
+                        S::<K, V>::set_count(right, 0, c);
+                        moved += c;
+                    }
                     S::<K, V>::correct_children(right, 0, rl + 1);
+                }
+                if C::COUNTED {
+                    S::<K, V>::set_count(p, sep, cl - moved);
+                    S::<K, V>::set_count(p, sep + 1, cr + moved);
                 }
                 S::<K, V>::set_len(left, ll - 1);
                 S::<K, V>::set_len(right, rl + 1);
@@ -819,11 +865,22 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
                     ptr::replace(S::<K, V>::val(p, sep), rv),
                 );
                 S::<K, V>::move_kv(right, 1, right, 0, rl - 1);
+                // Elements moving from `right`'s subtree to `left`'s.
+                let mut moved = 1;
                 if h > 0 {
                     ptr::write(S::<K, V>::edge_ptr(left, ll + 1), S::<K, V>::edge(right, 0));
-                    S::<K, V>::move_edges(right, 1, right, 0, rl);
+                    if C::COUNTED {
+                        let c = S::<K, V>::count(right, 0);
+                        S::<K, V>::set_count(left, ll + 1, c);
+                        moved += c;
+                    }
+                    S::<K, V>::move_edges(right, 1, right, 0, rl, C::COUNTED);
                     S::<K, V>::correct_children(left, ll + 1, ll + 1);
                     S::<K, V>::correct_children(right, 0, rl - 1);
+                }
+                if C::COUNTED {
+                    S::<K, V>::set_count(p, sep, cl + moved);
+                    S::<K, V>::set_count(p, sep + 1, cr - moved);
                 }
                 S::<K, V>::set_len(left, ll + 1);
                 S::<K, V>::set_len(right, rl - 1);
@@ -1346,7 +1403,6 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn raw_parts(&self) -> (Option<NodePtr>, usize) {
         (self.root, self.height)
     }
@@ -1540,6 +1596,9 @@ unsafe fn clone_subtree<K: Clone, V: Clone, A: Allocator, C: Counting>(
         let n: NodePtr = alloc.allocate(Plan::<K, V, C>::INTERNAL_LAYOUT)?.cast();
         S::<K, V>::init(n, Plan::<K, V, C>::I_CAP);
         ptr::write(S::<K, V>::edge_ptr(n, 0), c0);
+        if C::COUNTED {
+            S::<K, V>::set_count(n, 0, n0);
+        }
         S::<K, V>::set_parent(c0, Some(n), 0);
         mem::forget(first);
         let mut g = Partial::<K, V, A, C> {
@@ -1556,6 +1615,9 @@ unsafe fn clone_subtree<K: Clone, V: Clone, A: Allocator, C: Counting>(
             ptr::write(S::<K, V>::key(n, i), k);
             ptr::write(S::<K, V>::val(n, i), v);
             ptr::write(S::<K, V>::edge_ptr(n, i + 1), c);
+            if C::COUNTED {
+                S::<K, V>::set_count(n, i + 1, cn);
+            }
             S::<K, V>::set_parent(c, Some(n), i + 1);
             S::<K, V>::set_len(n, i + 1);
             g.count += 1 + cn;
@@ -1597,7 +1659,10 @@ impl<K, V, A: Allocator + MoveStable, C: Counting> BTreeMap<K, V, A, C> {
 ///
 /// # Safety
 /// `n` is a live node.
-unsafe fn search_node<K, V>(n: NodePtr, cmp: &mut impl FnMut(&K) -> Ordering) -> (bool, usize) {
+pub(crate) unsafe fn search_node<K, V>(
+    n: NodePtr,
+    cmp: &mut impl FnMut(&K) -> Ordering,
+) -> (bool, usize) {
     let (mut lo, mut hi) = (0usize, unsafe { S::<K, V>::len(n) });
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
@@ -1665,6 +1730,44 @@ unsafe fn remap_leaf_edge<K, V>(
     }
 }
 
+/// Counted trees: set the count of `child` (at level `h`) in its parent to
+/// its exact subtree size. No-op for the root.
+///
+/// # Safety
+/// `child` is live at level `h` of a counted tree and its own counts are
+/// exact.
+#[inline]
+unsafe fn fix_count<K, V>(child: NodePtr, h: usize) {
+    // SAFETY: caller.
+    unsafe {
+        if let Some(p) = S::<K, V>::parent(child) {
+            S::<K, V>::set_count(
+                p,
+                S::<K, V>::parent_idx(child),
+                S::<K, V>::subtree_len(child, h),
+            );
+        }
+    }
+}
+
+/// Counted trees: add (`inc`) or subtract one element along the path from
+/// `n` to the root: the count of each ancestor edge above `n` changes by 1.
+///
+/// # Safety
+/// `n` is a live node of a counted tree.
+#[inline]
+unsafe fn add_path<K, V>(mut n: NodePtr, inc: bool) {
+    // SAFETY: caller; parent links are valid (I4, I5).
+    unsafe {
+        while let Some(p) = S::<K, V>::parent(n) {
+            let i = S::<K, V>::parent_idx(n);
+            let c = S::<K, V>::count(p, i);
+            S::<K, V>::set_count(p, i, if inc { c + 1 } else { c - 1 });
+            n = p;
+        }
+    }
+}
+
 /// Split the full leaf `left` while inserting `(k, v)` at `idx`: `left`
 /// keeps `cap / 2` elements, the median is returned, `right` (fresh, empty)
 /// gets the rest.
@@ -1704,7 +1807,9 @@ unsafe fn split_leaf<K, V>(left: NodePtr, right: NodePtr, idx: usize, k: K, v: V
 
 /// Split the full internal node `left` while inserting key `(k, v)` at `idx`
 /// with right edge `e` at `idx + 1`. Same shape as [`split_leaf`]; children
-/// moved to `right` are re-linked.
+/// moved to `right` are re-linked. If `counted`, counts move with their
+/// edges and `e`'s count is a placeholder 0: the caller sets the exact
+/// counts of `e` and of the edge left of it.
 ///
 /// # Safety
 /// `left` is a full live internal node, `right` an empty internal node,
@@ -1716,6 +1821,7 @@ unsafe fn split_internal<K, V>(
     k: K,
     v: V,
     e: NodePtr,
+    counted: bool,
 ) -> (K, V, Side) {
     // SAFETY: (whole body) capacities and indices as in the contract.
     unsafe {
@@ -1723,28 +1829,31 @@ unsafe fn split_internal<K, V>(
         let l = c / 2;
         let out = if idx < l {
             S::<K, V>::move_kv(left, l, right, 0, c - l);
-            S::<K, V>::move_edges(left, l, right, 0, c - l + 1);
+            S::<K, V>::move_edges(left, l, right, 0, c - l + 1, counted);
             S::<K, V>::set_len(right, c - l);
             let mk = ptr::read(S::<K, V>::key(left, l - 1));
             let mv = ptr::read(S::<K, V>::val(left, l - 1));
             S::<K, V>::set_len(left, l - 1);
-            S::<K, V>::insert_internal_fit(left, idx, k, v, e);
+            S::<K, V>::insert_internal_fit(left, idx, k, v, e, counted, 0);
             (mk, mv, Side::Left(idx))
         } else if idx == l {
             S::<K, V>::move_kv(left, l, right, 0, c - l);
             ptr::write(S::<K, V>::edge_ptr(right, 0), e);
-            S::<K, V>::move_edges(left, l + 1, right, 1, c - l);
+            if counted {
+                S::<K, V>::set_count(right, 0, 0);
+            }
+            S::<K, V>::move_edges(left, l + 1, right, 1, c - l, counted);
             S::<K, V>::set_len(right, c - l);
             S::<K, V>::set_len(left, l);
             (k, v, Side::Median)
         } else {
             S::<K, V>::move_kv(left, l + 1, right, 0, c - l - 1);
-            S::<K, V>::move_edges(left, l + 1, right, 0, c - l);
+            S::<K, V>::move_edges(left, l + 1, right, 0, c - l, counted);
             S::<K, V>::set_len(right, c - l - 1);
             let mk = ptr::read(S::<K, V>::key(left, l));
             let mv = ptr::read(S::<K, V>::val(left, l));
             S::<K, V>::set_len(left, l);
-            S::<K, V>::insert_internal_fit(right, idx - l - 1, k, v, e);
+            S::<K, V>::insert_internal_fit(right, idx - l - 1, k, v, e, counted, 0);
             (mk, mv, Side::Right(idx - l - 1))
         };
         S::<K, V>::correct_children(right, 0, S::<K, V>::len(right));
@@ -2007,6 +2116,9 @@ impl<'a, K, V, A: Allocator, C: Counting> SoftRemoval<'a, K, V, A, C> {
                 ((k, v), n)
             };
             map.len -= 1;
+            if C::COUNTED {
+                add_path::<K, V>(leaf, false);
+            }
             Self {
                 map,
                 node,
@@ -2042,6 +2154,9 @@ impl<K, V, A: Allocator, C: Counting> Drop for SoftRemoval<'_, K, V, A, C> {
                     S::<K, V>::insert_kv_fit(self.leaf, S::<K, V>::len(self.leaf), pk, pv);
                 }
                 self.map.len += 1;
+                if C::COUNTED {
+                    add_path::<K, V>(self.leaf, true);
+                }
             } else {
                 self.map.fix_underflow(self.leaf, &mut None);
             }
