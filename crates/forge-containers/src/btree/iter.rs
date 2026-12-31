@@ -4,11 +4,14 @@
 use core::fmt;
 use core::iter::FusedIterator;
 use core::marker::PhantomData;
+use core::{mem, ptr};
 
 use forge_alloc_core::Allocator;
 
+use super::counted::{edge_at, edge_rank};
 use super::map::BTreeMap;
-use super::raw::{next_kv, DyingRange, Edge, RawRange};
+use super::node::Slots as S;
+use super::raw::{next_edge, next_kv, DyingRange, Edge, Kv, RawRange};
 use super::{Counting, Global, Plain};
 
 /// `min`/`max` of an iterator in key order: one step from an end
@@ -416,20 +419,103 @@ pub struct DrainRange<'a, K, V, A: Allocator = Global, C: Counting = Plain> {
     map: &'a mut BTreeMap<K, V, A, C>,
     /// The leaf edge before the next element to remove.
     front: Option<Edge>,
+    /// The leaf edge after the last element to remove, while still valid
+    /// (until the first `next`).
+    back: Option<Edge>,
     remaining: usize,
 }
 
 impl<'a, K, V, A: Allocator, C: Counting> DrainRange<'a, K, V, A, C> {
     pub(crate) fn new(
         map: &'a mut BTreeMap<K, V, A, C>,
-        front: Option<Edge>,
+        range: Option<RawRange>,
         remaining: usize,
     ) -> Self {
         Self {
             map,
-            front,
+            front: range.map(|r| r.front),
+            back: range.map(|r| r.back),
             remaining,
         }
+    }
+
+    /// The edge `remaining` elements after `front`.
+    ///
+    /// # Safety
+    /// `front` is a leaf edge of the current tree followed by at least
+    /// `remaining` elements.
+    unsafe fn locate_back(&self, front: Edge) -> Edge {
+        // SAFETY: caller.
+        unsafe {
+            if C::COUNTED {
+                let (root, h) = self.map.raw_parts();
+                return edge_at::<K, V>(
+                    root.unwrap(),
+                    h,
+                    edge_rank::<K, V>(front) + self.remaining,
+                );
+            }
+            let mut e = front;
+            for _ in 0..self.remaining {
+                e = next_edge::<K, V>(next_kv::<K, V>(e).unwrap());
+            }
+            e
+        }
+    }
+}
+
+/// Drops the dead range's elements in order, then cuts the range out of the
+/// tree; also when unwinding from a panicking element `Drop` (a second
+/// panic aborts, as in `std`).
+struct BulkDrop<'r, K, V, A: Allocator, C: Counting> {
+    map: &'r mut BTreeMap<K, V, A, C>,
+    /// Elements not dropped yet.
+    rest: RawRange,
+    front: Edge,
+    back: Edge,
+    n: usize,
+}
+
+impl<K, V, A: Allocator, C: Counting> BulkDrop<'_, K, V, A, C> {
+    /// Drop the remaining elements in place.
+    fn drop_rest(&mut self) {
+        if !(mem::needs_drop::<K>() || mem::needs_drop::<V>()) {
+            return;
+        }
+        // SAFETY: `rest` walks the unchanged tree; each slot is dropped once
+        // (the range advances before the drop runs).
+        while let Some(kv) = unsafe { self.rest.next::<K, V>() } {
+            unsafe { drop_kv_in_place::<K, V>(kv) };
+        }
+    }
+}
+
+impl<K, V, A: Allocator, C: Counting> Drop for BulkDrop<'_, K, V, A, C> {
+    fn drop(&mut self) {
+        self.drop_rest();
+        // SAFETY: every slot of the range is dead now.
+        unsafe { self.map.remove_dead_range(self.front, self.back, self.n) };
+        self.map.maybe_shrink();
+    }
+}
+
+/// Drop the key and value of `kv` in place; the value is dropped even if the
+/// key's `Drop` panics.
+///
+/// # Safety
+/// The slot is initialized and never used again.
+unsafe fn drop_kv_in_place<K, V>(kv: Kv) {
+    struct Val<V>(*mut V);
+    impl<V> Drop for Val<V> {
+        fn drop(&mut self) {
+            // SAFETY: the value slot is initialized (caller).
+            unsafe { ptr::drop_in_place(self.0) };
+        }
+    }
+    // SAFETY: caller.
+    unsafe {
+        let _v = Val(S::<K, V>::val(kv.node, kv.idx));
+        ptr::drop_in_place(S::<K, V>::key(kv.node, kv.idx));
     }
 }
 
@@ -448,6 +534,7 @@ impl<K, V, A: Allocator, C: Counting> Iterator for DrainRange<'_, K, V, A, C> {
             let kv = next_kv::<K, V>(front)?;
             let (pair, next) = self.map.remove_kv_tracking(kv);
             self.front = next;
+            self.back = None;
             self.remaining -= 1;
             Some(pair)
         }
@@ -456,6 +543,11 @@ impl<K, V, A: Allocator, C: Counting> Iterator for DrainRange<'_, K, V, A, C> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.remaining, Some(self.remaining))
     }
+
+    /// The number of elements left; they are removed in bulk on drop.
+    fn count(self) -> usize {
+        self.remaining
+    }
 }
 
 impl<K, V, A: Allocator, C: Counting> ExactSizeIterator for DrainRange<'_, K, V, A, C> {}
@@ -463,20 +555,27 @@ impl<K, V, A: Allocator, C: Counting> FusedIterator for DrainRange<'_, K, V, A, 
 
 impl<K, V, A: Allocator, C: Counting> Drop for DrainRange<'_, K, V, A, C> {
     fn drop(&mut self) {
-        struct Guard<'r, 'a, K, V, A: Allocator, C: Counting>(&'r mut DrainRange<'a, K, V, A, C>);
-        impl<K, V, A: Allocator, C: Counting> Drop for Guard<'_, '_, K, V, A, C> {
-            fn drop(&mut self) {
-                // Unwinding from a panicking element `Drop`: finish the job.
-                for kv in self.0.by_ref() {
-                    drop(kv);
-                }
-            }
-        }
-        while let Some(kv) = self.next() {
-            let guard = Guard(self);
-            drop(kv);
-            core::mem::forget(guard);
-        }
+        let Some(front) = self.front.filter(|_| self.remaining > 0) else {
+            // Everything was yielded (by tracked removals).
+            self.map.maybe_shrink();
+            return;
+        };
+        // SAFETY: `front` is followed by the `remaining` elements of the
+        // range; `back` (if still set) ends them.
+        let back = self
+            .back
+            .unwrap_or_else(|| unsafe { self.locate_back(front) });
+        let n = mem::replace(&mut self.remaining, 0);
+        let mut bulk = BulkDrop {
+            map: &mut *self.map,
+            rest: RawRange { front, back },
+            front,
+            back,
+            n,
+        };
+        // A panicking element `Drop` unwinds through `bulk`, whose own drop
+        // finishes the job.
+        bulk.drop_rest();
     }
 }
 

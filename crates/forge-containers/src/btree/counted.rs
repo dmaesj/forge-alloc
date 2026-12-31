@@ -72,11 +72,31 @@ unsafe fn kv_at<K, V>(mut node: NodePtr, mut h: usize, mut i: usize) -> Kv {
     }
 }
 
+/// The number of elements before leaf edge `e` (counted trees).
+///
+/// # Safety
+/// `e` is a leaf edge of a live counted tree with exact counts.
+pub(crate) unsafe fn edge_rank<K, V>(e: Edge) -> usize {
+    let mut r = e.idx;
+    let mut n = e.node;
+    // SAFETY: caller; parent links are valid (I4).
+    unsafe {
+        while let Some(p) = S::<K, V>::parent(n) {
+            let pi = S::<K, V>::parent_idx(n);
+            for c in 0..pi {
+                r += S::<K, V>::count(p, c) + 1;
+            }
+            n = p;
+        }
+    }
+    r
+}
+
 /// The leaf edge with exactly `pos` elements of the subtree before it.
 ///
 /// # Safety
 /// As [`kv_at`], with `pos <=` the subtree's size.
-unsafe fn edge_at<K, V>(mut node: NodePtr, mut h: usize, mut pos: usize) -> Edge {
+pub(crate) unsafe fn edge_at<K, V>(mut node: NodePtr, mut h: usize, mut pos: usize) -> Edge {
     // SAFETY: as in `kv_at`.
     unsafe {
         while h > 0 {
@@ -224,7 +244,7 @@ impl<K, V, A: Allocator> BTreeMap<K, V, A, Counted> {
         r: R,
     ) -> DrainRange<'_, K, V, A, Counted> {
         let (range, n) = self.index_range(&r);
-        DrainRange::new(self, range.map(|r| r.front), n)
+        DrainRange::new(self, range, n)
     }
 
     /// The number of elements whose keys lie in `r`. O(log n): two rank

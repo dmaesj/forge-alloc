@@ -1198,6 +1198,118 @@ a taller tree or to the count walk.
   as §6.7 plans). Prefix sums per node were not added, because they would
   make every update O(fan-out).
 
+### 13.5 B-5 implementation notes (2026-12-30)
+
+**Tiers (§4.3).**
+- `Plan::TIERS` computes the root-leaf capacities at compile time. It
+  starts from `maxcap(class(leaf_size(1)))` and each step doubles into the
+  next class, until it reaches `L_CAP`. ZSTs have the single capacity
+  `L_CAP`.
+- `small_leaf_tiers_land_in_classes` asserts every row of the §4.5 tables
+  (24 B and 16 B `KBytes`). It also checks that each tier fills its class:
+  one more slot would not fit.
+- `small_tree_footprints` pins the stated consequences: a 1-member zset
+  uses 48 B, a 3-member zset 160 B, and a 1-entry PEL 80 B of `SpanHeap`
+  `in_use`.
+
+**Growth.**
+- A `Reserve` can hold one root-leaf block of a given tier.
+- `reserve_for` asks for:
+  - tier 0 for an empty tree;
+  - the next tier for a full small root;
+  - otherwise the split chain, as before.
+- `insert_reserved` grows the root before inserting (allocate, copy, free).
+  A refused allocation leaves the tree unchanged and hands the pair back.
+- `try_reserve_insert` reserves only the next tier for a small root (or
+  tier 0 for an empty tree). Removals inside the guard never shrink, so
+  the reservation stays sufficient. If those removals empty the tree, the
+  reserved block becomes the new root.
+- `try_replace_key` never grows: on a single leaf, the soft removal has
+  already freed a slot.
+
+**Shrink (Determ Q13).** `maybe_shrink` runs only once no position into
+the tree is held:
+- at the end of `remove` / `remove_entry` / `take` / `pop_*`;
+- at the end of `OccupiedEntry::remove`;
+- after `retain` (including when its predicate panics), through a drop
+  guard;
+- at the end of a `DrainRange`;
+- after `try_replace_key` has dropped its soft-removal guard.
+
+`ReservedInsert`'s removals use non-shrinking internal variants. The leaf
+moves down one tier when `len < cap / 4` (and `len` fits the lower tier).
+If the allocation is refused, the leaf is kept and the removal still
+succeeds. `heap_bytes` stays exact because it reads each root's recorded
+capacity (`small_tree_churn_accounting` checks it after every operation
+of 1-, 3- and 10-member churn, and that `in_use` returns to 0).
+
+**Append split (§6.2).** At the first split of an insertion,
+`insert_reserved` checks whether the insertion is at the end of a leaf on
+the right spine. If so, every split on that chain keeps `cap - 1` on the
+left; the old last element goes up as the median, and the new node starts
+with only the new element. The checker now allows right-spine nodes down
+to `len >= 1` (I6). Removal already handled any `len < MIN`.
+`ascending_fill_is_dense` measures at least 95% fill for ascending
+inserts, Counted ascending inserts and sorted `try_from_iter_in`. No
+prepend mirror: the design has none, and Determ's monotonic workloads
+(stream ids, deadlines) are ascending.
+
+**`try_from_iter_in` fast path (§6.3).** The method keeps the last leaf
+while it is known. A key greater than the current maximum (one `Ord` call)
+is inserted directly at the end of that leaf, which takes the append-split
+path. An appended element never becomes a median, so the leaf returned is
+the new last leaf. Anything else falls back to `replace_entry`, so the
+last pair still wins. Sorted input costs `n - 1` `Ord` calls in total.
+
+**Bulk drain (R-2 of B-3 and of B-4; `bulk.rs`).** `DrainRange` keeps the
+range's `back` edge until its first `next`. Its drop works in two steps:
+1. Drop every remaining element in place, in order. A guard finishes the
+   job if an element `Drop` panics; a second panic aborts, as in `std`.
+2. Cut the dead slots out of the tree with `remove_dead_range`:
+   - Free every subtree strictly between the two boundary paths.
+   - Truncate the lower-path nodes on the right and the upper-path nodes on
+     the left.
+   - Join the two sides at the lowest common ancestor. If both sides keep
+     elements, the largest kept element of the lower side becomes the
+     separator, and its empty path is freed. If one side is empty, its
+     path is freed.
+   - Recompute the boundary-path counts bottom-up (Counted).
+   - Repair I6 top-down: take the highest underfull node on either
+     boundary path, merge it with a sibling if they fit, otherwise split
+     their elements evenly with a multi-element shift. After a merge,
+     continue to the parent. Collapse an empty root.
+
+Top-down order guarantees that the node being fixed has a parent with a
+separator. A shift keeps both nodes at or above `MIN`, because a failed
+merge means they hold at least `cap` elements together.
+
+Cost: O(k) drops plus O(height² + height · cap) structural work. Nothing
+is allocated. `count()` returns the length and lets the drop do the bulk
+removal. For Counted, `drain_range` computes the length from two edge
+ranks (O(log n)). The back edge is found by `edge_at` after a partial
+consumption, or by a walk on Plain trees. The single-element `next` path
+is unchanged (tracked removal).
+
+**Tests.**
+- Model proptests now include an ascending-insert variant (right-spine
+  relaxation under removals, drains and re-keys) and Counted runs. The
+  existing ones cross tier boundaries.
+- `miri_tier_growth_is_transactional`: every tier boundary, including a
+  refused growth and growth through a guard.
+- `miri_tier_shrink_best_effort`: a refused shrink, no shrink inside a
+  guard, then a shrink of one tier.
+- `miri_bulk_drain_shapes{,_counted}`: every index pair on a stride, fully
+  dropped or after taking one element, with drop-tracked keys and values.
+- `miri_bulk_drain_drop_panic`.
+- `miri_from_iter_append_fast_path`.
+- Mutation checks on `bulk.rs`.
+
+**Deferred.**
+- Search tuning by benchmark (linear search for small `Copy` keys) goes to
+  B-6, with the benches.
+- A bulk path for `retain` is not planned.
+- Prepend-aware split: not in the design.
+
 ## 14. Reconciliation with `BTREE_API_SUBSET_DETERM.md`
 
 | Old subset doc (2026-12-29) | This design | Winner |

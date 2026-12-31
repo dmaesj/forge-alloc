@@ -231,7 +231,9 @@ impl<'a, K, V, A: Allocator, C: Counting> OccupiedEntry<'a, K, V, A, C> {
     /// Remove the entry, returning the stored key and the value.
     pub fn remove_entry(self) -> (K, V) {
         // SAFETY: the position came from a search on the current tree.
-        unsafe { self.map.remove_at(self.node, self.height, self.idx) }
+        let out = unsafe { self.map.remove_at(self.node, self.height, self.idx) };
+        self.map.maybe_shrink();
+        out
     }
 }
 

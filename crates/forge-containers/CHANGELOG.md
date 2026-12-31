@@ -61,6 +61,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The set has the same queries except `nth_mut`. Every mutating path keeps
   the counts exact. `Plain` trees are unchanged: same node layout, and no
   count code is compiled in.
+- B-tree milestone B-5:
+  - **Small root-leaf tiers:** a single-leaf tree starts at the smallest
+    capacity that fills a `SpanHeap` size class. It grows one tier at a
+    time; growth is one allocation and is transactional, like a split. A
+    1-member zset now takes 48 B and a 3-member zset 160 B.
+  - **Best-effort shrink:** after a removal leaves a single root leaf
+    under 1/4 full, it moves down one tier. If the allocation is refused,
+    the leaf is kept and the removal still succeeds. A live
+    `ReservedInsert` guard or an in-progress re-key never shrinks.
+    `heap_bytes` stays exact.
+  - **Append-aware split:** inserting past the current maximum keeps the
+    left node full, so ascending fills pack nodes to about 95â98%.
+    `try_from_iter_in` uses a one-comparison append fast path for sorted
+    input.
+  - **Bulk removal for `drain_range` / `drain_range_by_index`:** dropping
+    the iterator removes what is left in bulk: the middle subtrees are
+    freed and the two boundary paths are repaired, without allocating.
+    `count()` uses the same path. A counted `drain_range` gets its length
+    in O(log n).
 
 ## [0.1.0]
 

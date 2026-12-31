@@ -48,6 +48,8 @@ pub(crate) type NodePtr = NonNull<Header>;
 pub(crate) const TARGET: usize = 512;
 /// Minimum capacity of any node (fan-out >= 3, design §4.2, I12).
 pub(crate) const MIN_CAP: usize = 5;
+/// Upper bound on the number of root-leaf tiers (capacities roughly double).
+pub(crate) const MAX_TIERS: usize = 20;
 /// Capacity used when both `K` and `V` are zero-sized.
 const ZST_CAP: usize = 11;
 
@@ -554,11 +556,84 @@ impl<K, V, C: Counting> Plan<K, V, C> {
         Err(_) => panic!("forge-containers BTree: internal node layout exceeds isize::MAX (key or value type too large)"),
     };
 
-    /// Layout of a leaf of capacity `cap` (only `L_CAP` until the small-leaf
-    /// tiers of B-5).
+    /// Root-leaf capacity tiers (design §4.3), ascending, ending at `L_CAP`:
+    /// `c0 = maxcap(class(leaf_size(1)))`, `c(t+1) = maxcap(class(leaf_size(2
+    /// c(t))))` while below `L_CAP`. Each tier fills its `SpanHeap` class.
+    /// `(tiers, count)`.
+    pub(crate) const TIERS: ([usize; MAX_TIERS], usize) = {
+        let mut t = [0usize; MAX_TIERS];
+        let mut n = 0;
+        if Self::SLOT == 0 {
+            t[0] = Self::L_CAP;
+            n = 1;
+        } else {
+            let mut c = Self::maxcap(span_class(Slots::<K, V>::leaf_size(1)));
+            loop {
+                if c >= Self::L_CAP || n + 1 == MAX_TIERS {
+                    t[n] = Self::L_CAP;
+                    n += 1;
+                    break;
+                }
+                t[n] = c;
+                n += 1;
+                c = Self::maxcap(span_class(Slots::<K, V>::leaf_size(2 * c)));
+            }
+        }
+        (t, n)
+    };
+
+    /// The largest leaf capacity whose size fits in `class` bytes (>= 1).
+    const fn maxcap(class: usize) -> usize {
+        let mut c = 1;
+        while c < Self::L_CAP && Slots::<K, V>::leaf_size(c + 1) <= class {
+            c += 1;
+        }
+        c
+    }
+
+    /// Capacity of a fresh root leaf (tier 0).
+    #[inline]
+    pub(crate) const fn first_tier() -> usize {
+        Self::TIERS.0[0]
+    }
+
+    /// The tier above `cap` (`cap < L_CAP`, a tier).
+    #[inline]
+    pub(crate) fn next_tier(cap: usize) -> usize {
+        let (t, n) = Self::TIERS;
+        let mut i = 0;
+        while i + 1 < n && t[i] != cap {
+            i += 1;
+        }
+        debug_assert!(t[i] == cap && i + 1 < n, "not a growable tier");
+        t[i + 1]
+    }
+
+    /// The tier below `cap`, if any.
+    #[inline]
+    pub(crate) fn prev_tier(cap: usize) -> Option<usize> {
+        let (t, n) = Self::TIERS;
+        let mut i = 1;
+        while i < n {
+            if t[i] == cap {
+                return Some(t[i - 1]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Layout of a leaf of capacity `cap` (`L_CAP` or a root tier, I10).
     #[inline]
     pub(crate) fn leaf_layout(cap: usize) -> NonZeroLayout {
-        debug_assert_eq!(cap, Self::L_CAP);
-        Self::LEAF_LAYOUT
+        if cap == Self::L_CAP {
+            return Self::LEAF_LAYOUT;
+        }
+        debug_assert!(Self::TIERS.0[..Self::TIERS.1].contains(&cap), "not a tier");
+        match NonZeroLayout::from_size_align(Slots::<K, V>::leaf_size(cap), Slots::<K, V>::ALIGN) {
+            Ok(l) => l,
+            // A tier is smaller than `L_CAP`, whose layout exists.
+            Err(_) => unreachable!(),
+        }
     }
 }

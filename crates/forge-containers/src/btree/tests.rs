@@ -21,7 +21,7 @@ use std::rc::Rc;
 use forge_alloc_core::{AllocError, Allocator, Deallocator, MoveStable, NonZeroLayout};
 
 use super::node::{NodePtr, Plan, Slots};
-use super::{BTreeMap, BTreeSet, Counted, Counting, Entry, InsertError, Plain};
+use super::{BTreeMap, BTreeSet, Counted, Counting, Entry, Global, InsertError, Plain};
 
 // ------------------------------------------------------------ test allocator
 
@@ -129,7 +129,7 @@ fn check<K: Ord + Debug, V, A: Allocator, C: Counting>(m: &BTreeMap<K, V, A, C>)
     unsafe {
         assert!(S::<K, V>::parent(root).is_none(), "I5");
         let mut prev: Option<&K> = None;
-        let n = check_node::<K, V, C>(root, height, true, &mut prev);
+        let n = check_node::<K, V, C>(root, height, true, true, &mut prev);
         assert_eq!(n, m.len(), "I11");
     }
 }
@@ -138,6 +138,7 @@ unsafe fn check_node<'a, K: Ord + Debug, V, C: Counting>(
     n: NodePtr,
     h: usize,
     is_root: bool,
+    spine: bool,
     prev: &mut Option<&'a K>,
 ) -> usize {
     // SAFETY: caller: live node of a live tree.
@@ -145,8 +146,12 @@ unsafe fn check_node<'a, K: Ord + Debug, V, C: Counting>(
         let len = S::<K, V>::len(n);
         let cap = S::<K, V>::cap(n);
         assert!(len <= cap, "I3");
-        if h == 0 {
+        if h == 0 && !is_root {
             assert_eq!(cap, Plan::<K, V, C>::L_CAP, "I7");
+        } else if h == 0 {
+            // A root leaf has any tier capacity (design §4.3).
+            let (t, nt) = Plan::<K, V, C>::TIERS;
+            assert!(t[..nt].contains(&cap), "I7: root cap {cap} is not a tier");
         } else {
             assert_eq!(cap, Plan::<K, V, C>::I_CAP);
         }
@@ -158,7 +163,12 @@ unsafe fn check_node<'a, K: Ord + Debug, V, C: Counting>(
             } else {
                 Plan::<K, V, C>::I_MIN
             };
-            assert!(len >= min, "I6: len {len} < min {min} at height {h}");
+            if spine {
+                // Append splits leave right-spine nodes underfull (I6).
+                assert!(len >= 1, "I6: empty right-spine node at height {h}");
+            } else {
+                assert!(len >= min, "I6: len {len} < min {min} at height {h}");
+            }
         }
         let mut count = len;
         for i in 0..=len {
@@ -166,7 +176,7 @@ unsafe fn check_node<'a, K: Ord + Debug, V, C: Counting>(
                 let child = S::<K, V>::edge(n, i);
                 assert_eq!(S::<K, V>::parent(child), Some(n), "I4 parent");
                 assert_eq!(S::<K, V>::parent_idx(child), i, "I4 parent_idx");
-                let sub = check_node::<K, V, C>(child, h - 1, false, prev);
+                let sub = check_node::<K, V, C>(child, h - 1, false, spine && i == len, prev);
                 if C::COUNTED {
                     assert_eq!(
                         S::<K, V>::count(n, i),
@@ -953,6 +963,17 @@ mod model {
         ]
     }
 
+    /// Make every `Insert` key larger than the previous one.
+    fn ascending(ops: Vec<Op>) -> Vec<Op> {
+        ops.into_iter()
+            .enumerate()
+            .map(|(i, op)| match op {
+                Op::Insert(_, v) => Op::Insert(i as u32, v),
+                o => o,
+            })
+            .collect()
+    }
+
     fn bnd(keys: u32) -> impl Strategy<Value = Bnd> {
         prop_oneof![
             (0..keys + 1).prop_map(Bnd::Inc),
@@ -988,6 +1009,28 @@ mod model {
         #[cfg_attr(miri, ignore)]
         fn model_dense_collisions(ops in prop::collection::vec(op(16), 1..400)) {
             run_model::<Big>(&ops);
+        }
+
+        /// Ascending inserts mixed with every other op: append splits and
+        /// underfull right-spine nodes under removals, drains and re-keys.
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn model_ascending(ops in prop::collection::vec(op(3000), 1..3000)) {
+            run_model::<u32>(&ascending(ops));
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn model_counted_ascending(ops in prop::collection::vec(op(400), 1..1500)) {
+            run_model_in::<Big, Counted>(&ascending(ops));
+        }
+
+        /// Small trees around the tier boundaries (grow and shrink).
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn model_small_trees(ops in prop::collection::vec(op(48), 1..1500)) {
+            run_model::<u32>(&ops);
+            run_model_in::<u32, Counted>(&ops);
         }
 
         #[test]
@@ -4406,4 +4449,400 @@ mod counted_prop {
             prop_assert!(it.map(|(k, _)| k.0).eq(want.iter().copied()));
         }
     }
+}
+
+// ============================================================ B-5
+
+/// The root-leaf tiers of a `(K, V)` plan.
+fn tiers<K, V, C: Counting>() -> Vec<usize> {
+    let (t, n) = Plan::<K, V, C>::TIERS;
+    t[..n].to_vec()
+}
+
+#[test]
+fn small_leaf_tiers_land_in_classes() {
+    use super::node::span_class;
+    // Design §4.5 table (24 B KBytes stand-in): every row.
+    fn row<K, V>(want: &[usize]) {
+        let t = tiers::<K, V, Plain>();
+        assert_eq!(t, want, "{}", core::any::type_name::<(K, V)>());
+        assert_eq!(tiers::<K, V, Counted>(), t, "leaves do not depend on C");
+        assert_eq!(*t.last().unwrap(), Plan::<K, V, Plain>::L_CAP);
+        for &c in &t[..t.len() - 1] {
+            // Each tier fills its class: one more slot would not fit.
+            let class = span_class(Slots::<K, V>::leaf_size(c));
+            assert!(
+                Slots::<K, V>::leaf_size(c + 1) > class,
+                "tier {c} leaves room"
+            );
+            assert!(Plan::<K, V, Plain>::leaf_layout(c).size().get() <= class);
+        }
+    }
+    row::<[u64; 4], ()>(&[1, 2, 4, 9, 15]); // zset ZKey 32 B
+    row::<(u64, u64), ()>(&[1, 2, 4, 9, 19, 31]); // id / expiry set
+    row::<[u64; 3], [u64; 2]>(&[1, 2, 4, 9, 12]); // WATCH 24 + 16
+    row::<(u64, u64), [u64; 5]>(&[1, 2, 4, 8]); // PEL 16 + 40
+    row::<u64, [u64; 7]>(&[1, 2, 4, 7]); // determ-cache 8 + 56
+    row::<(u64, u64), [u64; 2]>(&[1, 2, 4, 9, 15]); // stream entries 16 + 16
+    row::<[u64; 3], [u64; 7]>(&[1, 2, 4, 6]); // consumers 24 + 56
+    row::<[u64; 3], [u64; 4]>(&[1, 2, 4, 8]); // pub/sub 24 + 32
+                                              // 16 B KBytes variant.
+    row::<[u64; 3], ()>(&[1, 2, 4, 8, 18, 20]); // zset 24 B
+    row::<(u64, u64), [u64; 4]>(&[1, 2, 4, 9, 10]); // PEL 16 + 32
+    row::<(u64, u64), [u64; 7]>(&[1, 2, 4, 6]); // consumers 16 + 56
+                                                // ZSTs: one fixed capacity, no tiers.
+    assert_eq!(tiers::<(), (), Plain>(), [Plan::<(), (), Plain>::L_CAP]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // SpanHeap pages; tiers are covered by the miri_tier_* tests
+fn small_tree_footprints() {
+    // Consequences in §4.5: a 1-member zset is one 48 B block, 3 members
+    // one 160 B block; a 1-entry PEL one 80 B block.
+    use forge_alloc::{HeapPages, SpanHeap};
+    let hp = HeapPages::new();
+    let heap = SpanHeap::new(&hp);
+    let mut z = BTreeSet::<[u64; 4], _>::new_in(heap.clone());
+    z.insert([1; 4]).unwrap();
+    assert_eq!(heap.stats().in_use, 48);
+    z.insert([2; 4]).unwrap();
+    z.insert([3; 4]).unwrap();
+    assert_eq!(heap.stats().in_use, 160);
+    assert_eq!(z.node_usage().root_leaf_cap, Some(4));
+    drop(z);
+    let mut pel = BTreeMap::<(u64, u64), [u64; 5], _>::new_in(heap.clone());
+    pel.insert((1, 1), [0; 5]).unwrap();
+    assert_eq!(heap.stats().in_use, 80);
+    drop(pel);
+    assert_eq!(heap.stats().in_use, 0);
+}
+
+#[test]
+fn miri_tier_growth_is_transactional() {
+    // Each full small root grows by exactly one allocation; refused, the
+    // tree is unchanged and the pair comes back.
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<[u64; 4], u8, _>::new_in(a);
+    let t = tiers::<[u64; 4], u8, Plain>();
+    assert_eq!(t, [1, 2, 4, 9, 15]);
+    let mut k = 0u64;
+    st.budget.set(Some(0));
+    assert_eq!(m.insert([k; 4], 0).unwrap_err().into_inner(), ([k; 4], 0));
+    st.budget.set(None);
+    assert!(m.is_empty() && st.live.get() == 0);
+    for w in t.windows(2) {
+        while m.len() < w[0] {
+            m.insert([k; 4], 0).unwrap();
+            k += 1;
+        }
+        assert_eq!(m.node_usage().root_leaf_cap, Some(w[0]));
+        let fp = fingerprint(&m);
+        st.budget.set(Some(0));
+        assert_eq!(m.insert([k; 4], 1).unwrap_err().into_inner(), ([k; 4], 1));
+        assert_eq!(fingerprint(&m), fp, "refused growth changed the tree");
+        st.budget.set(Some(1));
+        m.insert([k; 4], 1).unwrap();
+        st.budget.set(None);
+        k += 1;
+        assert_eq!(m.node_usage().root_leaf_cap, Some(w[1]));
+        assert_eq!(st.live.get(), 1, "old tier freed");
+        check(&m);
+    }
+    // try_reserve_insert on a small full root reserves just the next tier.
+    let mut s = BTreeMap::<[u64; 4], u8, _>::new_in(TestAlloc(st.clone()));
+    for i in 0..t[1] as u64 {
+        s.insert([i; 4], 0).unwrap();
+    }
+    let r = s.try_reserve_insert().unwrap();
+    assert_eq!(
+        st.live.get(),
+        1 + 1 + 1,
+        "m's root, s's root, one tier block"
+    );
+    st.budget.set(Some(0));
+    assert_eq!(r.insert([99; 4], 0), None);
+    st.budget.set(None);
+    assert_eq!(s.node_usage().root_leaf_cap, Some(t[2]));
+    check(&s);
+}
+
+#[test]
+fn miri_tier_shrink_best_effort() {
+    // `u32` set: tiers 4, 8, 16, 36, 76, then L_CAP.
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<u32, (), _, Counted>::new_in(a);
+    let t = tiers::<u32, (), Counted>();
+    let top = t[t.len() - 2];
+    let lower = Plan::<u32, (), Counted>::prev_tier(top).unwrap();
+    for i in 0..top as u32 {
+        m.insert(i, ()).unwrap();
+    }
+    assert_eq!(m.node_usage().root_leaf_cap, Some(top));
+    // Down to below a quarter of the tier with every allocation refused:
+    // the removals succeed and the leaf stays.
+    st.budget.set(Some(0));
+    let mut next = 0u32;
+    while m.len() >= top / 4 {
+        assert!(m.remove(&next).is_some());
+        next += 1;
+    }
+    st.budget.set(None);
+    assert_eq!(
+        m.node_usage().root_leaf_cap,
+        Some(top),
+        "refused shrink keeps the leaf"
+    );
+    check(&m);
+    // Inside a guard nothing shrinks either.
+    {
+        let mut r = m.try_reserve_insert().unwrap();
+        assert!(r.pop_first().is_some());
+        assert!(r.remove(&(next + 1)).is_some());
+        assert_eq!(r.map().node_usage().root_leaf_cap, Some(top));
+    }
+    next += 2;
+    // The next ordinary removal moves the leaf down one tier (one
+    // allocation, the old block freed).
+    let allocs = st.allocs.get();
+    assert!(m.remove(&next).is_some());
+    assert_eq!(st.allocs.get() - allocs, 1);
+    assert_eq!(m.node_usage().root_leaf_cap, Some(lower));
+    assert_eq!(st.live.get(), 1);
+    check(&m);
+    m.clear();
+    assert_eq!(st.live.get(), 0);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // as above
+fn small_tree_churn_accounting() {
+    // 1-, 3- and 10-member churn on SpanHeap: heap_bytes is exact after every
+    // operation, the root tier never strays far from the size, and in_use
+    // returns to 0.
+    use forge_alloc::{HeapPages, SpanHeap};
+    let hp = HeapPages::new();
+    let heap = SpanHeap::new(&hp);
+    let class =
+        |l: NonZeroLayout| SpanHeap::<&HeapPages>::class_size(l).expect("node fits a size class");
+    let rounds = if cfg!(miri) { 60 } else { 3000 };
+    for members in [1u64, 3, 10] {
+        let mut z = BTreeSet::<[u64; 4], _>::new_in(heap.clone());
+        let mut x = 7u64;
+        for i in 0..members {
+            z.insert([i; 4]).unwrap();
+        }
+        for _ in 0..rounds {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let k = x % (2 * members);
+            if z.len() as u64 > members || (z.len() as u64 == members && x & 1 == 0) {
+                z.remove(&[k; 4]);
+            } else {
+                z.insert([k; 4]).unwrap();
+            }
+            assert_eq!(z.heap_bytes(class), heap.stats().in_use);
+            check(z.as_map());
+        }
+        drop(z);
+        assert_eq!(heap.stats().in_use, 0, "{members}-member churn leaked");
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // size; `miri_append_split_spine` covers the unsafe paths
+fn ascending_fill_is_dense() {
+    // Append splits keep left nodes full: monotonic inserts and sorted
+    // `try_from_iter_in` fill nodes to >= 95% (median splits: ~50%).
+    fn fill<K, V, A: Allocator, C: Counting>(m: &BTreeMap<K, V, A, C>) -> f64 {
+        let u = m.node_usage();
+        let slots = u.leaves * Plan::<K, V, C>::L_CAP + u.internals * Plan::<K, V, C>::I_CAP;
+        m.len() as f64 / slots as f64
+    }
+    let n = if cfg!(miri) { 2000 } else { 200_000 };
+    let mut s = BTreeSet::<u64>::new();
+    for i in 0..n {
+        s.insert(i).unwrap();
+    }
+    check(s.as_map());
+    assert!(fill(s.as_map()) >= 0.95, "set fill {}", fill(s.as_map()));
+    let mut m = BTreeMap::<u64, u64, Global, Counted>::default();
+    for i in 0..n {
+        m.insert(i, i).unwrap();
+    }
+    check(&m);
+    assert!(fill(&m) >= 0.95, "map fill {}", fill(&m));
+    let b =
+        BTreeMap::<u64, u64>::try_from_iter_in((0..n).map(|i| (i, i)), Global::default()).unwrap();
+    check(&b);
+    assert!(fill(&b) >= 0.95, "from_iter fill {}", fill(&b));
+    // Removing from the end keeps everything valid (underfull spine).
+    let mut b = b;
+    for _ in 0..n / 3 {
+        b.pop_last();
+    }
+    check(&b);
+}
+
+#[test]
+fn miri_from_iter_append_fast_path() {
+    // Sorted input: one `Ord` call per element after the first. Unsorted
+    // and duplicate input falls back to search (later pair wins).
+    let n = if cfg!(miri) { 60 } else { 2000 };
+    ORD_CALLS.with(|c| c.set(0));
+    let (st, a) = test_alloc();
+    let m = BTreeMap::<OrdCounted, u32, _>::try_from_iter_in((0..n).map(|i| (OrdCounted(i), i)), a)
+        .unwrap();
+    assert_eq!(ORD_CALLS.with(Cell::get), n as usize - 1);
+    check(&m);
+    assert!(m.iter().map(|(k, _)| k.0).eq(0..n));
+    drop(m);
+    assert_eq!(st.live.get(), 0);
+    let input = [(5, 'a'), (1, 'b'), (9, 'c'), (5, 'd'), (10, 'e'), (2, 'f')];
+    let m = BTreeMap::<u32, char, _>::try_from_iter_in(input, TestAlloc(st.clone())).unwrap();
+    let want: StdMap<u32, char> = input.into_iter().collect();
+    assert_same(&m, &want);
+    check(&m);
+    // All-or-nothing under fault injection.
+    for budget in 0..4 {
+        st.budget.set(Some(budget));
+        let r = BTreeMap::<u32, u32, _>::try_from_iter_in(
+            (0..n).map(|i| (i, i)),
+            TestAlloc(st.clone()),
+        );
+        st.budget.set(None);
+        if let Ok(m) = r {
+            check(&m);
+            assert_eq!(m.len(), n as usize);
+        }
+        assert_eq!(st.live.get(), 1, "partial tree freed");
+    }
+}
+
+/// Bulk drain over every `(a, b)` index pair of a deep tree (both bounds on
+/// a stride), fully dropped or after taking one element, on both counting
+/// modes. Elements are drop-tracked: each is dropped exactly once.
+fn bulk_drain_shapes<C: Counting>()
+where
+    DMap<C>: Stats<DKey, DVal>,
+{
+    let n = if cfg!(miri) { 26 } else { 260 };
+    let stride = if cfg!(miri) { 7 } else { 3 };
+    let (st, base, model0) = spaced_map_in::<C>(n, 2, 11);
+    let keys: Vec<u32> = model0.keys().map(|k| k.k).collect();
+    for a in (0..=keys.len()).step_by(stride) {
+        for b in (a..=keys.len()).step_by(stride).chain([keys.len()]) {
+            for take in [0usize, 1] {
+                if cfg!(miri) && take != (a + b) % 2 {
+                    continue; // one of the two per pair under Miri
+                }
+                let mut m = base.try_clone().unwrap();
+                let mut model = model0.clone();
+                let lo = keys.get(a).map_or(u32::MAX, |&k| k);
+                let hi = keys.get(b).map_or(u32::MAX, |&k| k);
+                let mut d = m.drain_range(DKey::mk(lo)..DKey::mk(hi));
+                assert_eq!(d.len(), b - a);
+                let got: Vec<_> = d.by_ref().take(take).collect();
+                drop(d);
+                for (i, (k, _)) in got.iter().enumerate() {
+                    assert_eq!(k.k, keys[a + i]);
+                }
+                drop(got);
+                for &k in &keys[a..b] {
+                    model.remove(&DKey::mk(k));
+                }
+                check(&m);
+                assert_same(&m, &model);
+                m.check_stats(&model);
+                let (ub, um) = (base.node_usage(), m.node_usage());
+                assert_eq!(
+                    st.live.get(),
+                    ub.leaves + ub.internals + um.leaves + um.internals
+                );
+                assert_eq!(
+                    live_objs(),
+                    2 * (m.len() + model.len() + base.len() + model0.len())
+                );
+                drop((m, model));
+            }
+        }
+    }
+    drop((base, model0));
+    assert_eq!(st.live.get(), 0);
+    assert_eq!(live_objs(), 0);
+}
+
+#[test]
+fn miri_bulk_drain_shapes() {
+    bulk_drain_shapes::<Plain>();
+}
+
+#[test]
+fn miri_bulk_drain_shapes_counted() {
+    bulk_drain_shapes::<Counted>();
+}
+
+#[test]
+fn miri_bulk_drain_drop_panic() {
+    // A panicking element `Drop` in the bulk path: the rest is still
+    // dropped once and cut out; the tree stays valid.
+    let n = if cfg!(miri) { 40 } else { 400 };
+    for bomb in [n / 4, n / 2, n - 1] {
+        let (st, a) = test_alloc();
+        let mut m = BTreeMap::<u32, Bomb, _>::new_in(a);
+        for i in 0..n {
+            m.insert(i, Bomb(u64::from(i), i == bomb)).unwrap();
+        }
+        let r = catch_unwind(AssertUnwindSafe(|| drop(m.drain_range(n / 4..))));
+        assert!(r.is_err());
+        check(&m);
+        assert!(m.keys().copied().eq(0..n / 4));
+        drop(m);
+        assert_eq!(st.live.get(), 0);
+    }
+}
+
+fn append_split_spine<C: Counting>()
+where
+    BTreeMap<Big, u64, TestAlloc, C>: Stats<Big, u64>,
+{
+    // Ascending inserts into a deep tree (128 B keys, caps of 5) split every
+    // spine node unevenly; removals from the end then hit the underfull
+    // spine nodes.
+    let n = if cfg!(miri) { 120 } else { 1200 };
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<Big, u64, _, C>::new_in(a);
+    let mut model = StdMap::new();
+    for i in 0..n {
+        m.insert(Big::mk(i), u64::from(i)).unwrap();
+        model.insert(Big::mk(i), u64::from(i));
+        if i % 7 == 0 || cfg!(not(miri)) {
+            check(&m);
+        }
+    }
+    assert!(m.raw_parts().1 >= 2);
+    m.check_stats(&model);
+    for i in 0..n / 2 {
+        if i % 3 == 0 {
+            assert_eq!(m.pop_last(), model.pop_last());
+        } else {
+            let k = Big::mk(n - 1 - 2 * i);
+            assert_eq!(m.remove(&k), model.remove(&k));
+        }
+        check(&m);
+    }
+    assert_same(&m, &model);
+    m.check_stats(&model);
+    drop(m);
+    assert_eq!(st.live.get(), 0);
+}
+
+#[test]
+fn miri_append_split_spine() {
+    append_split_spine::<Plain>();
+}
+
+#[test]
+fn miri_append_split_spine_counted() {
+    append_split_spine::<Counted>();
 }
