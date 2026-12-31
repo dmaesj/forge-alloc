@@ -1,5 +1,12 @@
 # BTreeMap/BTreeSet API subset determ-kv needs (production code, 2026-12-29)
 
+> **Superseded (2026-12-30) by [`BTREE.md`](BTREE.md)**, which folds this list
+> into the agreed spec. Where they differ, `BTREE.md` wins; its §14 lists
+> every difference (notably: `pop_first`/`pop_last`, `retain` and a fallible
+> `try_extend` are now provided; insertion errors are `InsertError<T>`, which
+> converts into `AllocError`; `heap_bytes()` becomes `heap_bytes_by`). Kept
+> unchanged below as the historical record.
+
 Containers: zset `by_score: BTreeSet<ZKey>`; TTL `slots: BTreeSet<(Deadline,u64)>`;
 WATCH `BTreeMap<Bytes, Watched>`; streams `entries: BTreeMap<Id, Box<[Bytes]>>`,
 `groups: BTreeMap<Bytes, Group>`, `pel: BTreeMap<Id, Pending>`,
