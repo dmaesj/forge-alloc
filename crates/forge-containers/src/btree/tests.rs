@@ -39,6 +39,8 @@ struct State {
     handle_drops: Cell<usize>,
     /// Bytes of the live blocks (layout sizes).
     bytes: Cell<usize>,
+    /// `true`: the next `deallocate` frees its block, then unwinds (once).
+    dealloc_bomb: Cell<bool>,
 }
 
 /// Counts live blocks, can refuse after a budget, and records its own drop.
@@ -58,6 +60,9 @@ unsafe impl Deallocator for TestAlloc {
         self.0.bytes.set(self.0.bytes.get() - layout.size().get());
         // SAFETY: allocated below with the same layout.
         unsafe { std::alloc::dealloc(ptr.as_ptr(), layout.to_layout()) }
+        if self.0.dealloc_bomb.replace(false) && !std::thread::panicking() {
+            unwind();
+        }
     }
 }
 
@@ -7744,6 +7749,81 @@ fn miri_unwinding_closure_drop_leaks_nothing() {
         assert_eq!(pk_live(), 2 * m.len(), "site {site}: leaked");
         drop(m);
         assert_eq!(st.live.get(), 0);
+        assert_eq!(pk_live(), 0, "site {site}");
+    }
+}
+
+/// Unwind-leak sweep: the rust-lang/rust#47949 window through a guard's own
+/// drop and through a `RangeBounds` argument. The guard of
+/// `ReservedInsert::insert` onto a present key, dropped after the old value
+/// was built, leaked that value when the allocator unwound in its
+/// recycling (site 2). A range argument whose `Drop` unwinds must leave the
+/// map untouched (sites 0, 1: `drain_range`, `drain_range_by_index`); the
+/// argument is dropped before the iterator exists, so this holds whether
+/// or not the compiler drops a built return value on unwind.
+#[test]
+fn miri_unwinding_range_or_guard_drop_leaks_nothing() {
+    /// `lo..=hi`, whose `Drop` unwinds (unless already unwinding).
+    struct BombRange<T>(T, T);
+    impl<T> core::ops::RangeBounds<T> for BombRange<T> {
+        fn start_bound(&self) -> Bound<&T> {
+            Bound::Included(&self.0)
+        }
+        fn end_bound(&self) -> Bound<&T> {
+            Bound::Included(&self.1)
+        }
+    }
+    impl<T> Drop for BombRange<T> {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                unwind();
+            }
+        }
+    }
+    for site in 0..3 {
+        let (st, a) = test_alloc();
+        let panicked;
+        if site < 2 {
+            let mut m = PMap::<15, Counted>::new_in(a);
+            for i in 0..20 {
+                m.insert(Pk::mk(i), Pv::of(u64::from(i))).unwrap();
+            }
+            panicked = unwinds(|| {
+                if site == 0 {
+                    drop(m.drain_range(BombRange(Pk::mk(3), Pk::mk(12))));
+                } else {
+                    drop(m.drain_range_by_index(BombRange(3usize, 12)));
+                }
+            });
+            // The call unwound before handing out the iterator: nothing
+            // may have been drained.
+            assert_eq!(m.len(), 20, "site {site}: drained by the unwind");
+            check(&m);
+            assert_eq!(pk_live(), 2 * m.len(), "site {site}");
+            drop(m);
+        } else {
+            let mut m = PMap::<0, Plain>::new_in(a);
+            for i in 0..3 {
+                m.insert(Pk::mk(i), Pv::of(u64::from(i))).unwrap();
+            }
+            let mut old = None;
+            panicked = unwinds(|| {
+                let g = m.try_reserve_insert().unwrap();
+                let (k, v) = (Pk::mk(1), Pv::of(100));
+                // Recycling the unused reservation unwinds in `deallocate`.
+                st.dealloc_bomb.set(true);
+                old = Some(g.insert(k, v));
+            });
+            st.dealloc_bomb.set(false);
+            assert!(old.is_none());
+            assert_eq!(m.len(), 3);
+            assert_eq!(pval(&m, 1), Some(100));
+            check(&m);
+            assert_eq!(pk_live(), 2 * m.len(), "site {site}: the old value leaked");
+            drop(m);
+        }
+        assert!(panicked, "site {site} did not unwind");
+        assert_eq!(st.live.get(), 0, "site {site}");
         assert_eq!(pk_live(), 0, "site {site}");
     }
 }

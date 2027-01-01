@@ -53,8 +53,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `try_replace_key` collision or refusal (the value or pair being returned),
   `or_insert_with` / `or_insert_with_key` when the allocation
   was refused (the key in the error), and `and_modify` on a vacant entry (the
-  entry's key). The unused key, the rest of the iterator or the closure is
-  now dropped while the result is still a local.
+  entry's key). Also through the guard itself: `ReservedInsert::insert`
+  onto a present key leaked the old value if the allocator panicked while
+  the guard recycled its reservation. The unused key, the rest of the
+  iterator, the closure or the guard is now dropped while the result is
+  still a local. `drain_range` / `drain_range_by_index` drop the range
+  argument before building the iterator, so a panicking range `Drop` never
+  drains anything.
 
 ## [0.2.0] - 2026-12-31
 

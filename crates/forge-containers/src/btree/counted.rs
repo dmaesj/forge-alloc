@@ -244,6 +244,9 @@ impl<K, V, A: Allocator> BTreeMap<K, V, A, Counted> {
         r: R,
     ) -> DrainRange<'_, K, V, A, Counted> {
         let (range, n) = self.index_range(&r);
+        // As in `BTreeMap::drain_range`: `r` goes before the iterator
+        // exists, so an unwinding `Drop` of `r` can never drain the range.
+        drop(r);
         DrainRange::new(self, range, n)
     }
 

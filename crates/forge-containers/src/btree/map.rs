@@ -1219,6 +1219,12 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
         R: RangeBounds<T>,
     {
         let found = self.find_range(range.start_bound(), range.end_bound());
+        // Drop `range` before the iterator exists. A parameter is dropped
+        // after the return value is built; if its `Drop` unwound there, the
+        // iterator would today be leaked (rust-lang/rust#47949: harmless,
+        // like `mem::forget`), but once that is fixed it would be dropped
+        // and drain the range during the unwind. Either way, not ours.
+        drop(range);
         let count = match found {
             None => 0,
             // Counted: two rank computations, O(log n).
@@ -2394,6 +2400,9 @@ impl<'a, K, V, A: Allocator, C: Counting> ReservedInsert<'a, K, V, A, C> {
                 // As in `BTreeMap::insert`: the old value must not leak if
                 // `K::drop` unwinds (the guard still recycles its nodes).
                 drop(key);
+                // The same for the guard itself: its drop runs the
+                // allocator (recycling, shrink), which may unwind.
+                drop(self);
                 return Some(old);
             }
             Some(Search::GoDown(leaf, i)) => Some((leaf, i)),
