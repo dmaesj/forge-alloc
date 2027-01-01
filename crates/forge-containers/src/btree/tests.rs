@@ -7176,7 +7176,8 @@ fn try_reserve_large_n_small_tree() {
 
 /// `(leaf, internal)` `(cap, min)` pairs: the real plans of a spread of key
 /// sizes and both counting modes, plus synthetic extremes (smallest caps,
-/// `min = 1`, `min = cap - 1`, the `u16` cap limit).
+/// `min = 1`, `min = cap - 1`, the `u16` cap limit, and `D = 1`, where only
+/// the `D >= 3` floor of `narrow_max` keeps `xmax0 + n + l_min` in range).
 fn bound_caps() -> Vec<((usize, usize), (usize, usize))> {
     fn plan<K, V, C: Counting>() -> ((usize, usize), (usize, usize)) {
         (
@@ -7194,6 +7195,7 @@ fn bound_caps() -> Vec<((usize, usize), (usize, usize))> {
         plan::<[u8; 1000], u64, Counted>(),
         ((5, 2), (5, 2)),
         ((2, 1), (3, 1)),
+        ((2, 1), (2, 1)),
         ((100, 1), (7, 6)),
         ((7, 6), (100, 1)),
         ((65_535, 32_767), (65_533, 32_766)),
@@ -7322,6 +7324,41 @@ fn miri_try_reserve_standing_one() {
             assert_exact(&st, s.as_map());
         }
     });
+}
+
+/// The covered check of `try_reserve` also requires the tier blocks
+/// (design §18.2): a pool whose leaves and internals already cover `n` but
+/// that lacks a tier block `spare_need(n)` asks for still allocates that
+/// block, as the 0.2.2 body did. (The batch would succeed without it, on
+/// the `+1` full leaf, so only the pool contents show the difference.)
+#[test]
+fn miri_try_reserve_covered_leaves_missing_tier() {
+    type P = Plan<[u64; 4], (), Counted>;
+    let (t, nt) = P::TIERS;
+    assert!(nt >= 3, "needs two small tiers");
+    let (st, a) = test_alloc();
+    let mut s = BTreeSet::<[u64; 4], _, Counted>::new_in(a);
+    s.try_reserve(1).unwrap();
+    assert_eq!(spares_of(s.as_map()).2, 1, "tier 0 only");
+    // The first root takes the tier-0 block.
+    s.insert([0; 4]).unwrap();
+    let (l, i, r) = spares_of(s.as_map());
+    assert_eq!(r, 0);
+    let need = s.as_map().spare_need(t[0]);
+    assert!(l >= need.leaves && i >= need.internals, "nodes covered");
+    let missing = need.mask.count_ones() as usize;
+    assert!(missing >= 1, "a tier block is missing");
+    let allocs = st.allocs.get();
+    s.try_reserve(t[0]).unwrap();
+    assert_eq!(st.allocs.get(), allocs + missing);
+    assert_eq!(spares_of(s.as_map()), (l, i, missing));
+    assert_exact(&st, s.as_map());
+    st.budget.set(Some(0));
+    for k in 1..=t[0] as u64 {
+        s.insert([k, 0, 0, 0]).expect("reserved");
+    }
+    st.budget.set(None);
+    assert_exact(&st, s.as_map());
 }
 
 /// A map whose leaves are all full except the right-spine one, and the

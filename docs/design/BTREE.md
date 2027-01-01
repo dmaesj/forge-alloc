@@ -2172,8 +2172,12 @@ in a debug build, where an overflow would trap: `level_bounds_narrow` is
 called at `big = narrow_max` with `n = big`, where the sums are largest.
 For the ZKey Counted plan, `D` is 8 and the limit is about `2^61`. On
 32-bit targets, `len + n < 2^33` always takes the `u64` path. A request
-past the limit needs far more spare leaves than fit in `isize::MAX` bytes, so it fails the
-`isize::MAX` byte check anyway. Only such requests pay for `u128`.
+past the limit needs at least about `u64::MAX / D / (l_min + 1)` spare
+leaves, which no allocator can supply. For most plans that is past
+`isize::MAX` bytes, so the byte check fails it before any allocation. For
+small slots it is not: just past its limit, the `u8` plan (`D = 249`)
+needs about `2^57` bytes, so it allocates until the allocator fails, as
+0.2.2 did. Only such requests pay for `u128`.
 
 **Constant divisors.** `level_bounds` and the `u64` body are
 `#[inline(always)]`, and `spare_need` is `#[inline]`. `spare_need` passes
@@ -2241,8 +2245,9 @@ range spans two separate runs; the first "after" row was 13.3 in both:
 
 The first row is Determ's standing case: about 9× faster. With the `u64`
 path alone it was 24.4 ns; splitting the allocating body out of line
-brought it to 13.3. The second row is the armed write: the insert takes
-a spare, and the re-arm allocates one leaf and computes the bound.
+brought it to 13.3. The second row is the armed write: an insert that
+splits a node takes spares, and the next re-arm allocates their
+replacements; every re-arm computes the bound.
 `try_reserve(100)` from empty is dominated by its roughly 20 allocations
 and frees.
 
@@ -2250,10 +2255,16 @@ and frees.
 
 - `miri_level_bounds_narrow_matches_wide_grid`: `level_bounds` (the
   dispatcher) equals `level_bounds_wide` for every `len, n < 400` (12 under
-  Miri; the Miri grid also runs natively) on 12 cap pairs: the real plans
+  Miri; the Miri grid also runs natively) on 13 cap pairs: the real plans
   of 1 B, 8 B, 32 B, ZST and 1008 B slots, Plain and Counted, and synthetic
-  extremes: `(2, 1)`, `min = 1`, `min = cap - 1`, and caps at the `u16`
-  limit.
+  extremes: `(2, 1)`, `min = 1`, `min = cap - 1`, caps at the `u16`
+  limit, and `D = 1` (`(2, 1)` on both levels), which relies on the
+  `D >= 3` floor.
+- `miri_try_reserve_covered_leaves_missing_tier`: a pool whose leaves and
+  internals already cover the request, but which lacks a tier block in
+  `need.mask`, still allocates that block. This pins the tier clause of the
+  covered check: without it the batch would still succeed on the `+1`
+  leaf, so only the pool contents show the difference.
 - `miri_level_bounds_narrow_matches_wide_edges`: for each pair, `len + n`
   at `narrow_max - 1`, `narrow_max` and `narrow_max + 1`, split 7 ways
   between `len` and `n`. The `u64` body is also called directly at the

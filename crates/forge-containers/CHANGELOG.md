@@ -18,7 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The §14.3 bound is now computed in `u64`, with the plan's capacities as
     compile-time divisors, so the divisions become multiplies and shifts.
     It falls back to the unchanged `u128` code only for `len + n` past
-    about `u64::MAX / 8`, requests that fail anyway. The result is
+    `u64::MAX / D - 1`, where `D` comes from the node capacities (8 for a
+    32 B key, up to 249 for 1 B keys): requests that fail anyway. The result is
     bit-identical for every input.
   - A covered call returns before the allocating part, which is now out
     of line.
