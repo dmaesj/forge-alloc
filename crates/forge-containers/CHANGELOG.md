@@ -30,7 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - On Determ's ZINCRBY shape (10k-member Counted ZKey set, each re-score
     passing one neighbour) `try_replace` goes from 261 to 135 ns, against
     about 205 ns for remove + insert. On random moves it is about 1.1x
-    remove + insert.
+    remove + insert (Counted 1.07–1.11x, Plain 1.12–1.13x); Plain random
+    moves are about 3.5% slower than in 0.2.1 (228 to 235 ns).
 
 ### Added
 

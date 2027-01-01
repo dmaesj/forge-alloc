@@ -1376,7 +1376,8 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     /// in place, at any level); it moves within the old leaf (a shift, with
     /// no count update in a Counted tree); or it lands in another leaf with
     /// room (an insertion there, then the old slot is removed). A move past
-    /// one neighbour, the ZINCRBY-by-a-little shape, costs one lookup plus two
+    /// one neighbour within the leaf, the ZINCRBY-by-a-little shape, costs
+    /// one lookup plus two
     /// or three `new_cmp` calls. Otherwise the old entry is read out without
     /// rebalancing, so the tree keeps its shape until the new pair is in; then
     /// any underflow is repaired, which never allocates.

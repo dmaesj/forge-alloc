@@ -2086,7 +2086,7 @@ Against the target:
   and 0.67× std. It was 1.26×.
 - **B-6 1k workload:** 0.75×. It was 1.20×.
 - **Random, Counted:** 1.07–1.11×. **Random, Plain:** 1.12–1.13×. It was
-  1.11–1.18×. The remaining gap is the 2–3 wasted probe calls plus the two
+  1.10–1.12×. The remaining gap is the 2–3 wasted probe calls plus the two
   confirming `Ord` calls, against remove + insert's none.
   The gap is about 25 ns, at the edge of the 1.1× target. A move into a
   full leaf still takes the slow path.
