@@ -61,7 +61,8 @@ impl<K, A: Allocator, C: Counting> BTreeSet<K, A, C> {
         self.map.len()
     }
 
-    /// `true` if the set holds no element (it then owns no node).
+    /// `true` if the set holds no element (it then owns no node, apart
+    /// from the spares of a [`Self::try_reserve`] in force).
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }

@@ -6,7 +6,7 @@ use core::fmt;
 
 use forge_alloc_core::Allocator;
 
-use super::map::{BTreeMap, ReserveGuard};
+use super::map::{BTreeMap, Reserve};
 use super::node::{NodePtr, Slots};
 use super::{Counting, InsertError};
 
@@ -160,21 +160,37 @@ impl<'a, K: Ord, V, A: Allocator, C: Counting> VacantEntry<'a, K, V, A, C> {
     }
 
     fn insert_with<F: FnOnce(&K) -> V>(self, f: F) -> Result<&'a mut V, InsertError<K>> {
-        let res = match self.map.reserve_for(self.at) {
+        let Self { map, key, at } = self;
+        let res = match map.reserve_for(at) {
             Ok(r) => r,
-            Err(_) => return Err(InsertError::new(self.key)),
+            Err(_) => return Err(InsertError::new(key)),
         };
-        // The guard frees the reservation if `f` panics.
-        let guard = ReserveGuard::<K, V, A, C>::wrap(self.map.allocator(), res);
-        let value = f(&self.key);
-        let mut res = guard.into_inner();
-        let map = self.map;
+        // The guard gives the reserved nodes back if `f` panics: to the
+        // spares of a reservation in force (design §14), which may have
+        // supplied them, else to the allocator (B-7 re-review F-1: freeing
+        // them outright left the reservation short).
+        let mut guard = Recycle { map, res };
+        let value = f(&key);
         // SAFETY: as in `insert`; `f` could not touch the map (it is
         // exclusively borrowed by this entry).
-        let (n, i) = unsafe { map.insert_reserved(self.at, self.key, value, &mut res) };
-        map.recycle_reserve(&mut res);
+        let (n, i) = unsafe { guard.map.insert_reserved(at, key, value, &mut guard.res) };
+        // Unused nodes go back the same way.
+        drop(guard);
         // SAFETY: as in `insert`.
         Ok(unsafe { &mut *Slots::<K, V>::val(n, i) })
+    }
+}
+
+/// Returns an insertion's reserved nodes through
+/// [`BTreeMap::recycle_reserve`] on drop, also when unwinding.
+struct Recycle<'m, K, V, A: Allocator, C: Counting> {
+    map: &'m mut BTreeMap<K, V, A, C>,
+    res: Reserve,
+}
+
+impl<K, V, A: Allocator, C: Counting> Drop for Recycle<'_, K, V, A, C> {
+    fn drop(&mut self) {
+        self.map.recycle_reserve(&mut self.res);
     }
 }
 

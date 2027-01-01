@@ -6852,6 +6852,30 @@ fn reserve_fuzz<K: MakeKey, C: Counting>(seed: u64, steps: usize, space: u32) ->
                     }
                 }
             }
+            28..=31 if rng() % 3 == 0 => {
+                // A value closure that panics after the nodes were taken
+                // (re-review F-1): not an insertion, and it must not cost
+                // the reservation anything. `resume_unwind` skips the hook.
+                let k = key(&mut rng, &model);
+                let r = catch_unwind(AssertUnwindSafe(|| {
+                    let _ = m
+                        .entry(K::mk(k))
+                        .or_insert_with(|| std::panic::resume_unwind(Box::new(())));
+                }));
+                assert_eq!(r.is_err(), !model.contains_key(&k));
+                if r.is_err() && armed {
+                    // Nothing could be allocated: exactly the same spares.
+                    assert_eq!(spares_of(&m), sp0, "a panicking entry kept spares");
+                }
+            }
+            28..=31 if rng() % 2 == 0 => {
+                counted = true;
+                let k = key(&mut rng, &model);
+                *m.entry(K::mk(k))
+                    .or_insert_with(|| tick)
+                    .unwrap_or_else(|_| panic!("covered entry (seed {seed} step {step})")) = tick;
+                model.insert(k, tick);
+            }
             28..=31 => {
                 counted = true;
                 let k = key(&mut rng, &model);
@@ -7114,4 +7138,105 @@ fn try_reserve_large_n_small_tree() {
             }
         }
     }
+}
+
+/// A map whose leaves are all full except the right-spine one, and the
+/// first keys of the full leaves (an insertion after one of them splits it).
+fn full_leaves_map<C: Counting>(
+    size: u32,
+) -> (Rc<State>, BTreeMap<Big, u64, TestAlloc, C>, Vec<u32>) {
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<Big, u64, _, C>::new_in(a);
+    for i in 0..size {
+        m.insert(Big::mk(1000 * i), 0).unwrap();
+    }
+    let mut leaves = leaves_of(&m);
+    leaves.pop();
+    for (first, len, cap) in &leaves {
+        for d in 1..=(cap - len) as u32 {
+            m.insert(Big::mk(first.0 + d), 0).unwrap();
+        }
+    }
+    let firsts = leaves.iter().map(|l| l.0 .0).collect();
+    (st, m, firsts)
+}
+
+/// B-7 re-review F-1: `or_insert_with` runs its closure after the
+/// insertion's nodes were taken from the spares. A panic there must give
+/// them back to the pool; freeing them left the reservation short, and the
+/// next reserved insertion (a split) had to allocate.
+fn entry_panic_keeps_spares<C: Counting>(size: u32) {
+    let (st, mut m, firsts) = full_leaves_map::<C>(size);
+    assert!(firsts.len() >= 2);
+    m.try_reserve(1).unwrap();
+    let spares = spares_of(&m);
+    assert_eq!(spares.0, 1, "one spare leaf");
+    let k = Big::mk(firsts[0] + 500);
+    st.budget.set(Some(0));
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let _ = m.entry(k.clone()).or_insert_with(|| panic!("value"));
+    }));
+    assert!(r.is_err());
+    assert_eq!(spares_of(&m), spares, "the spares came back");
+    assert_exact(&st, &m);
+    let leaves = m.node_usage().leaves;
+    m.insert(k.clone(), 1).expect("reserved");
+    // Non-vacuous: the insertion split a full leaf.
+    assert_eq!(m.node_usage().leaves, leaves + 1);
+    st.budget.set(None);
+    check(&m);
+    assert_exact(&st, &m);
+    // Unarmed, the reservation is freed as before: no leak.
+    m.release_reserve();
+    let live = st.live.get();
+    let k2 = Big::mk(firsts[1] + 500);
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let _ = m.entry(k2.clone()).or_insert_with(|| panic!("value"));
+    }));
+    assert!(r.is_err());
+    assert_eq!(st.live.get(), live);
+    assert_exact(&st, &m);
+    drop(m);
+    assert_eq!(st.live.get(), 0);
+}
+
+#[test]
+fn miri_try_reserve_entry_panic_keeps_spares() {
+    sized(&[40], &[40, 400], |s| {
+        for &size in s {
+            entry_panic_keeps_spares::<Plain>(size);
+            entry_panic_keeps_spares::<Counted>(size);
+        }
+    });
+}
+
+/// B-7 re-review: `try_clone` of an armed map copies the tree only. The
+/// clone holds no spares and frees exactly its own nodes; the original's
+/// reservation is untouched and still covers its insertions.
+#[test]
+fn miri_try_reserve_try_clone_copies_no_spares() {
+    sized(&[40], &[400], |s| {
+        for &size in s {
+            let (st, mut m, firsts) = full_leaves_map::<Counted>(size);
+            m.try_reserve(2).unwrap();
+            let spares = spares_of(&m);
+            assert!(spares.0 >= 2);
+            let live = st.live.get();
+            let c = m.try_clone().unwrap();
+            assert_eq!(spares_of(&c), (0, 0, 0));
+            assert!(!c.reserve_armed());
+            assert_eq!(spares_of(&m), spares);
+            let u = c.node_usage();
+            assert_eq!(st.live.get(), live + u.leaves + u.internals);
+            drop(c);
+            assert_eq!(st.live.get(), live);
+            st.budget.set(Some(0));
+            for f in &firsts[..2] {
+                m.insert(Big::mk(f + 500), 1).expect("reserved");
+            }
+            st.budget.set(None);
+            check(&m);
+            assert_exact(&st, &m);
+        }
+    });
 }

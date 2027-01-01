@@ -192,15 +192,6 @@ impl<'a, K, V, A: Allocator, C: Counting> ReserveGuard<'a, K, V, A, C> {
         Ok(())
     }
 
-    /// Guard an existing reservation.
-    pub(crate) fn wrap(alloc: &'a A, reserve: Reserve) -> Self {
-        Self {
-            reserve,
-            alloc,
-            _m: PhantomData,
-        }
-    }
-
     /// Disarm the guard and hand the reservation over.
     pub(crate) fn into_inner(mut self) -> Reserve {
         mem::replace(&mut self.reserve, Reserve::new())
@@ -268,7 +259,8 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
         self.len
     }
 
-    /// `true` if the map holds no element (it then owns no node).
+    /// `true` if the map holds no element (it then owns no node, apart
+    /// from the spares of a [`Self::try_reserve`] in force).
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -1241,7 +1233,8 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     // ------------------------------------------------------ bulk insertion
 
     /// A copy of the map in a new tree of the same shape, on a clone of the
-    /// allocator. Calls no `Ord`.
+    /// allocator. Calls no `Ord`. A [`Self::try_reserve`] in force is not
+    /// copied: the clone holds no spares.
     ///
     /// # Errors
     ///
@@ -1548,7 +1541,9 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     /// block, where `layout` is the layout the node was allocated with. With
     /// the size-class function of the tree's allocator (for `SpanHeap`,
     /// `SpanHeap::class_size`) this is exactly the bytes the tree holds in
-    /// that allocator. The map owns no other block. O(number of nodes).
+    /// that allocator. Spares of a [`Self::try_reserve`] in force, and the
+    /// pool block that holds them, are included; the map owns no other
+    /// block. O(number of nodes).
     ///
     /// A live [`ReservedInsert`] guard's blocks are not included; add
     /// [`ReservedInsert::reserved_bytes`].
@@ -2246,7 +2241,8 @@ impl<'a, K, V, A: Allocator, C: Counting> IntoIterator for &'a mut BTreeMap<K, V
 
 /// A map borrowed together with every node one insertion can need, from
 /// [`BTreeMap::try_reserve_insert`]. Lookups and removals work as on the
-/// map; [`Self::insert`] cannot fail. Unused nodes are freed on drop.
+/// map; [`Self::insert`] cannot fail. Unused nodes are freed on drop (or
+/// go back to the spares of a [`BTreeMap::try_reserve`] in force).
 ///
 /// **Cost:** the reservation is the worst case for any key: 1 leaf plus
 /// `height + 1` internal nodes; for an empty map or a single small root leaf,
