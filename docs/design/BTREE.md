@@ -2118,3 +2118,10 @@ Against the target:
   - a missing count walk on room: caught;
   - skipping the `Ord` confirmation: caught (by the existing
     lying-comparator tests).
+- `miri_rekey_fast_lying_confirm`: a lying `new_cmp` steers the plan to
+  every fast target (one neighbour up or down, the other shapes above),
+  and `f` returns a key just past the planned upper or lower neighbour,
+  or anywhere. Dropping either neighbour of any target from the plan
+  (in place, both probe shifts, the descent shift, room) is caught. Before
+  this test, dropping one neighbour of a probe shift or of a descent
+  shift went unnoticed (B-8 review).

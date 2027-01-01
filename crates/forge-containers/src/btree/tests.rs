@@ -9019,3 +9019,73 @@ fn miri_rekey_lying_probes_next_to_old() {
 fn miri_counted_rekey_lying_probes_next_to_old() {
     rekey_lying_probes_next_to_old::<Counted>();
 }
+
+/// A lying `new_cmp` on every fast path. `new_cmp` steers the plan to a
+/// target of each shape: one neighbour up or down (the probe shifts), the
+/// same key (in place), or any shape of [`rekey_target`] (the same gap, a
+/// few neighbours, another leaf, past the tree ends). Then `f` returns a
+/// key that `Ord` places elsewhere: just past the planned upper or lower
+/// neighbour, or anywhere. The `Ord` confirmation has to catch each one and
+/// land the key where `Ord` says. Dropping either neighbour of any fast
+/// target from the plan fails this test.
+fn rekey_fast_lying_confirm<C: Counting>(n: u32, ops: usize) -> [usize; 4]
+where
+    DMap<C>: Stats<DKey, DVal>,
+{
+    let before = rekey_paths();
+    for seed in 0..2u64 {
+        let (st, mut m, mut model) = spaced_map_in::<C>(n, 2, seed + 3);
+        let mut rng = adv_rng(u64::from(n) * 7 + seed);
+        for op in 0..ops {
+            let keys: Vec<u32> = model.keys().map(|k| k.k).collect();
+            let r = (rng() % keys.len() as u64) as usize;
+            let from = keys[r];
+            // Every (shape, real) pair in turn, not left to the generator.
+            let lie = match op % 4 {
+                0 => keys.get(r + 1).map_or(from + 1, |&x| x + 1),
+                1 if r > 0 => keys[r - 1].saturating_sub(1),
+                2 => from,
+                _ => rekey_target(&keys, r, &mut rng),
+            };
+            // The planned neighbours of `lie` (the old key is out).
+            let above = keys.iter().copied().find(|&k| k > lie && k != from);
+            let below = keys.iter().rev().copied().find(|&k| k < lie && k != from);
+            let real = match (op / 4) % 4 {
+                0 => above.map_or(lie + 1, |k| k + 1),
+                1 => below.map_or(lie / 2, |k| k.saturating_sub(1)),
+                2 => (rng() % u64::from(keys[keys.len() - 1] + 50)) as u32,
+                // Honest, so that every path is also taken.
+                _ => lie,
+            };
+            let res = m.replace_key_impl(
+                &DKey::mk(from),
+                |k| lie.cmp(&k.k),
+                |_, v| (DKey::mk(real), v),
+                false,
+            );
+            rekey_model(&mut model, from, real, res);
+            assert_clean(&st, &m, &model);
+        }
+        drop((m, model));
+        assert_eq!(st.live.get(), 0);
+    }
+    assert_eq!(live_objs(), 0);
+    paths_since(before)
+}
+
+#[test]
+fn miri_rekey_fast_lying_confirm() {
+    small_then_full(|small| {
+        let runs: &[(u32, usize)] = if small {
+            &[(24, 16)]
+        } else {
+            &[(40, 320), (300, 320)]
+        };
+        for &(n, ops) in runs {
+            let p = rekey_fast_lying_confirm::<Plain>(n, ops);
+            assert!(p.iter().all(|&c| c > 0), "every path taken: {p:?}");
+            let p = rekey_fast_lying_confirm::<Counted>(n, ops);
+            assert!(p.iter().all(|&c| c > 0), "every path taken: {p:?}");
+        }
+    });
+}

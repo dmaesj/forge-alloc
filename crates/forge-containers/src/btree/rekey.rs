@@ -16,9 +16,10 @@
 //!   slot is removed as `remove` would (merges go to the spares of a
 //!   reservation).
 //!
-//! None of them allocates. Everything else (a full target leaf, a collision
-//! with a stored key, a single-leaf tree whose leaf is full) goes to the
-//! soft-removal path.
+//! None of them allocates. Everything else (a full target leaf other than
+//! the old slot's, a collision with a stored key, a descent that ends next
+//! to the old slot) goes to the soft-removal path. A single-leaf tree never
+//! needs room: its moves are shifts, even when the leaf is full.
 //!
 //! A vacated slot is never read again as a `K` or `V`: `f` may have freed
 //! the old pair's resources. If `f`, `new_cmp` or `Ord` unwinds while the
