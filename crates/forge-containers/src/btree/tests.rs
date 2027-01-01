@@ -8484,13 +8484,13 @@ fn rekey_target(keys: &[u32], r: usize, rng: &mut impl FnMut() -> u64) -> u32 {
 
 /// Random re-keys of every shape against the model, with the tree, the
 /// counts and the object accounting checked after each step.
-fn rekey_fast_model<C: Counting>(sizes: &[u32], ops: usize) -> [usize; 4]
+fn rekey_fast_model<C: Counting>(sizes: &[u32], ops: usize, seeds: u64) -> [usize; 4]
 where
     DMap<C>: Stats<DKey, DVal>,
 {
     let before = rekey_paths();
     for &n in sizes {
-        for seed in 0..if cfg!(miri) { 2u64 } else { 3 } {
+        for seed in 0..seeds {
             let (st, mut m, mut model) = spaced_map_in::<C>(n, 2, seed + 1);
             let mut rng = adv_rng(seed ^ (u64::from(n) << 8));
             for _ in 0..ops {
@@ -8514,21 +8514,43 @@ where
     paths_since(before)
 }
 
+/// Run `f(true)`, the Miri-sized config, everywhere and `f(false)`, the
+/// full one, only natively: the small config's coverage asserts must hold
+/// outside Miri too, or they would break only in the Miri CI job.
+fn small_then_full(f: impl Fn(bool)) {
+    f(true);
+    if !cfg!(miri) {
+        f(false);
+    }
+}
+
+/// `(sizes, ops, seeds)` runs of [`rekey_fast_model`]: the Miri-sized one,
+/// or the full ones (which also cover the small sizes with more ops).
+fn rekey_model_runs(small: bool, miri_ops: usize) -> Vec<(&'static [u32], usize, u64)> {
+    if small {
+        vec![(&[1, 3, 12, 40], miri_ops, 2)]
+    } else {
+        vec![(&[1, 3, 12, 40], 400, 3), (&[2, 5, 30, 300], 400, 3)]
+    }
+}
+
 #[test]
 fn miri_rekey_fast_model() {
-    sized(&[1, 3, 12, 40], &[2, 5, 30, 300], |s| {
-        let ops = if cfg!(miri) { 16 } else { 400 };
-        let p = rekey_fast_model::<Plain>(s, ops);
-        assert!(p.iter().all(|&c| c > 0), "every path taken: {p:?}");
+    small_then_full(|small| {
+        for (s, ops, seeds) in rekey_model_runs(small, 16) {
+            let p = rekey_fast_model::<Plain>(s, ops, seeds);
+            assert!(p.iter().all(|&c| c > 0), "every path taken: {p:?}");
+        }
     });
 }
 
 #[test]
 fn miri_counted_rekey_fast_model() {
-    sized(&[1, 3, 12, 40], &[2, 5, 30, 300], |s| {
-        let ops = if cfg!(miri) { 12 } else { 400 };
-        let p = rekey_fast_model::<Counted>(s, ops);
-        assert!(p.iter().all(|&c| c > 0), "every path taken: {p:?}");
+    small_then_full(|small| {
+        for (s, ops, seeds) in rekey_model_runs(small, 12) {
+            let p = rekey_fast_model::<Counted>(s, ops, seeds);
+            assert!(p.iter().all(|&c| c > 0), "every path taken: {p:?}");
+        }
     });
 }
 
@@ -8688,7 +8710,7 @@ fn fuse_tick() {
 /// injections fired after `f` (in the fast paths' `Ord` confirmation or
 /// later).
 #[allow(clippy::result_large_err)] // `DKey` is 128 B on purpose
-fn rekey_fast_panics<C: Counting>(n: u32, reserve: bool) -> usize
+fn rekey_fast_panics<C: Counting>(n: u32, reserve: bool, step: usize) -> usize
 where
     DMap<C>: Stats<DKey, DVal>,
 {
@@ -8698,7 +8720,7 @@ where
     let mut after_f = 0;
     let mut rng = adv_rng(u64::from(n));
     let cases: Vec<(u32, u32)> = (0..keys.len())
-        .step_by(if cfg!(miri) { 3 } else { 1 })
+        .step_by(step)
         .map(|r| (keys[r], rekey_target(&keys, r, &mut rng)))
         .collect();
     for (from, to) in cases {
@@ -8787,22 +8809,32 @@ where
     after_f
 }
 
+/// `(n, step)` runs of [`rekey_fast_panics`]: the Miri-sized one (every
+/// third key of 8), or every key of 8, 60 and 200.
+fn rekey_panic_runs(small: bool) -> &'static [(u32, usize)] {
+    if small {
+        &[(8, 3)]
+    } else {
+        &[(8, 1), (60, 1), (200, 1)]
+    }
+}
+
 #[test]
 fn miri_rekey_fast_panics() {
-    sized(&[8], &[60, 200], |s| {
-        for &n in s {
-            assert!(rekey_fast_panics::<Plain>(n, false) > 0);
-            assert!(rekey_fast_panics::<Plain>(n, true) > 0);
+    small_then_full(|small| {
+        for &(n, step) in rekey_panic_runs(small) {
+            assert!(rekey_fast_panics::<Plain>(n, false, step) > 0);
+            assert!(rekey_fast_panics::<Plain>(n, true, step) > 0);
         }
     });
 }
 
 #[test]
 fn miri_counted_rekey_fast_panics() {
-    sized(&[8], &[60, 200], |s| {
-        for &n in s {
-            assert!(rekey_fast_panics::<Counted>(n, false) > 0);
-            assert!(rekey_fast_panics::<Counted>(n, true) > 0);
+    small_then_full(|small| {
+        for &(n, step) in rekey_panic_runs(small) {
+            assert!(rekey_fast_panics::<Counted>(n, false, step) > 0);
+            assert!(rekey_fast_panics::<Counted>(n, true, step) > 0);
         }
     });
 }
@@ -8834,9 +8866,16 @@ where
                     "{} -> {to}: refused under the reservation",
                     keys[r]
                 );
-                if paths_since(p0)[3] == 0 && paths_since(p0)[2] == 0 {
+                let (now, path) = (spares_of(&m), paths_since(p0));
+                if path[3] == 0 && path[2] == 0 {
                     // In place or shift: no spare taken or given.
-                    assert_eq!(spares_of(&m), spares);
+                    assert_eq!(now, spares);
+                } else if path[2] == 1 {
+                    // Room: no spare taken; a merge may give a node back.
+                    assert!(
+                        now.0 >= spares.0 && now.1 >= spares.1 && now.2 >= spares.2,
+                        "room took a spare: {spares:?} -> {now:?}"
+                    );
                 }
                 rekey_model(&mut model, keys[r], to, res);
             }
@@ -8856,16 +8895,127 @@ where
 
 #[test]
 fn miri_rekey_fast_under_reserve() {
-    sized(&[5, 40], &[100, 800], |s| {
-        let p = rekey_reserved::<Plain>(s, if cfg!(miri) { 12 } else { 150 });
-        assert!(
-            p[0] + p[1] + p[2] > 0 && p[3] > 0,
-            "fast and slow mixed: {p:?}"
-        );
-        let p = rekey_reserved::<Counted>(s, if cfg!(miri) { 12 } else { 150 });
-        assert!(
-            p[0] + p[1] + p[2] > 0 && p[3] > 0,
-            "fast and slow mixed: {p:?}"
-        );
+    small_then_full(|small| {
+        let runs: &[(&[u32], usize)] = if small {
+            &[(&[5, 40], 12)]
+        } else {
+            &[(&[5, 40], 150), (&[100, 800], 150)]
+        };
+        for &(s, n_ops) in runs {
+            let p = rekey_reserved::<Plain>(s, n_ops);
+            assert!(
+                p[0] + p[1] + p[2] > 0 && p[3] > 0,
+                "fast and slow mixed: {p:?}"
+            );
+            let p = rekey_reserved::<Counted>(s, n_ops);
+            assert!(
+                p[0] + p[1] + p[2] > 0 && p[3] > 0,
+                "fast and slow mixed: {p:?}"
+            );
+        }
     });
+}
+
+/// A 128 B key whose `Ord` refuses a retired copy: `f` marks the old key
+/// dead and keeps it alive, so an `Ord` call on the vacated slot's leftover
+/// bits panics (natively too) instead of reading them unnoticed.
+struct PKey {
+    k: u32,
+    dead: Rc<Cell<bool>>,
+    _pad: [u64; 14],
+}
+
+impl PKey {
+    fn mk(k: u32) -> Self {
+        Self {
+            k,
+            dead: Rc::new(Cell::new(false)),
+            _pad: [0; 14],
+        }
+    }
+}
+impl Debug for PKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "P{}", self.k)
+    }
+}
+impl PartialEq for PKey {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o) == Ordering::Equal
+    }
+}
+impl Eq for PKey {}
+impl PartialOrd for PKey {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for PKey {
+    fn cmp(&self, o: &Self) -> Ordering {
+        assert!(
+            !self.dead.get() && !o.dead.get(),
+            "compared the vacated slot"
+        );
+        self.k.cmp(&o.k)
+    }
+}
+
+/// A `new_cmp` whose first two calls lie (both say "below") while its
+/// descent is honest, for a move into the gap right after the old key: the
+/// descent lands next to the vacated slot, which the fast path must leave to
+/// the slow path instead of comparing the new key against the slot's bits.
+/// Every key is tried, so leaf slot 0 (probes miss, the descent ends in the
+/// same leaf) and internal slots (the descent ends in the successor's leaf)
+/// are both covered.
+fn rekey_lying_probes_next_to_old<C: Counting>() {
+    let n = 40u32;
+    let spaced = |j: u32| 100 + 8 * j;
+    for i in 0..n {
+        let (st, a) = test_alloc();
+        let mut m = BTreeMap::<PKey, u32, _, C>::new_in(a);
+        for j in 0..n {
+            m.insert(PKey::mk(spaced(j)), j).unwrap();
+        }
+        assert!(m.raw_parts().1 >= 1);
+        let (from, to) = (spaced(i), spaced(i) + 1);
+        let calls = Cell::new(0u32);
+        let grave = RefCell::new(Vec::new());
+        let r = m.try_replace_key(
+            &PKey::mk(from),
+            |k| {
+                calls.set(calls.get() + 1);
+                if calls.get() <= 2 && grave.borrow().is_empty() {
+                    Ordering::Less
+                } else {
+                    to.cmp(&k.k)
+                }
+            },
+            |old, v| {
+                old.dead.set(true);
+                grave.borrow_mut().push(old);
+                (PKey::mk(to), v)
+            },
+        );
+        assert_eq!(r, Ok(Some(None)), "{from} -> {to}");
+        check(&m);
+        assert_eq!(m.len(), n as usize);
+        let got: Vec<(u32, u32)> = m.iter().map(|(k, &v)| (k.k, v)).collect();
+        let want: Vec<(u32, u32)> = (0..n)
+            .map(|j| (if j == i { to } else { spaced(j) }, j))
+            .collect();
+        assert_eq!(got, want);
+        drop(m);
+        drop(grave);
+        assert_eq!(st.live.get(), 0);
+    }
+}
+
+#[test]
+fn miri_rekey_lying_probes_next_to_old() {
+    rekey_lying_probes_next_to_old::<Plain>();
+}
+
+#[test]
+fn miri_counted_rekey_lying_probes_next_to_old() {
+    rekey_lying_probes_next_to_old::<Counted>();
 }

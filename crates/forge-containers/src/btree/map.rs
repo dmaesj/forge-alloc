@@ -1464,8 +1464,9 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
         let Some(Search::Found(node, height, idx)) = self.search(old) else {
             return Ok(None);
         };
-        // Fast cases first (design §17): an in-place overwrite or a move
-        // within the leaf, decided before `f` runs.
+        // Fast cases first (design §17): an in-place overwrite, a move
+        // within the leaf, or an insertion into another leaf with room,
+        // decided before `f` runs.
         // SAFETY: the position comes from the search above.
         let (f, hint) =
             match unsafe { self.replace_key_fast(node, height, idx, &mut new_cmp, f, check) } {
