@@ -1618,10 +1618,16 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
 - **Guarantee.** After `try_reserve(n)` returns `Ok`, the next `n`
   insertion calls cannot fail for lack of memory. Insertion calls are:
   `insert` (map and set), `VacantEntry::insert` and the `Entry::or_*`
-  family, `BTreeSet::replace`, `try_replace_key` / `BTreeSet::try_replace`.
+  family, `BTreeSet::replace`, `try_replace_key` / `BTreeSet::try_replace`,
+  each item of `try_extend`, and `ReservedInsert::insert` (a guard's
+  insertion takes nodes like any other; B-7 review R-1: uncounted, a
+  guard insertion after `try_reserve(1)` left the next `insert` short).
   This covers small root-leaf tier growth, leaf and internal splits and
   height growth, on Plain and Counted trees. Removals and lookups may be
-  interleaved freely (14.4); they never consume the guarantee.
+  interleaved freely (14.4); they never consume the guarantee. `clear` is
+  the exception: it frees the spares and ends the reservation. Leaking a
+  `ReservedInsert` with `mem::forget` leaks the spares it took, and the
+  guarantee with them.
 - **Ensure-at-least, idempotent.** `try_reserve(n)` means "make sure the
   spares cover `n` further insertions from the tree as it is now". It
   computes the requirement `R(len, n)` per node kind (14.3) and allocates
@@ -1793,6 +1799,18 @@ lemma applied from the state at `s` (at most `n` insertions, `len <= L`,
 and the bounds above depend only on `L` and `n`), `G(s, t) <= b <= T`
 including the node being requested. Hence `pool(t) >= 1`.
 
+*Several reservations.* A guarantee made at time `r` with count `n`
+uses the anchor `s = max(r, last time at target)`. If `s = r`, the pool
+has not been at its target since `r`, so nothing was freed to the
+allocator and `pool(t) >= pool(r) - G(r, t) >= b(len_r + n, n) - G(r, t)`.
+Otherwise `pool(s) = T`, and `T >= b(len_r + n, n)` because a target only
+grows and right after `r` the pool held at least that (a later
+`try_reserve` only adds spares in between). The `b_j` are monotone in `L`
+and `m`, so the remaining `<= n` insertions of an older guarantee are
+covered whatever later calls did. Nodes a `ReservedInsert` guard holds
+are in neither the pool nor the tree, but no covered insertion other
+than the guard's own runs while it lives, and its drop returns them.
+
 *The leaf `+1`.* Full-leaf blocks in the tree number `F_0 - [root is
 small]`, so their growth from `s` to `t` is at most `G_0 + [root small
 at s]`. A small root can exist in the window only if it exists at
@@ -1802,6 +1820,15 @@ root comes from the pool (an empty tree has returned all its leaves, so
 the leaf pool is at its target, at least 1). Otherwise no `+1` is
 reserved: `try_reserve(1)` on a large tree holds 1 leaf and `height + 1`
 internal nodes, exactly what one insertion can need.
+
+A later `try_reserve` on the emptied tree can add tier spares inside the
+window of an earlier guarantee made without the `+1`. A small root in
+that window then comes after an emptying `e` inside it, so at any `t`
+afterwards `len(t) <= n` and the full leaves number at most
+`F_0(t) <= Fmax_0(n)`; with a small root at the anchor `s` the tree held
+no full leaf there, so the loss is at most `Fmax_0(n)`. And `Fmax_0(n) <=
+b_0(L, n)` for `L >= n + 1`: it is at most `n` and `Fmax_0(L)`, and the
+fill term with `Xmax_0 >= 1` is at least `Fmax_0(n)`.
 
 *Tier blocks.* The tier-`t` block is always either in its slot or the
 current root (a growth returns the old block, an emptying returns the
@@ -1864,6 +1891,16 @@ naive count). It falls to 65 % (1k, n = 10) and 29 % (1k, n = 100) of naive
 (79 % and 57 % at 100k): the upper levels are too narrow to split `n`
 times. The lower levels of a large tree are wide enough for `n` splits
 each, so there the saving comes from the top levels only.
+
+For `n` far above `len` the `Fmax_j` cap takes over: the spares never
+exceed the node count of a minimum-fill tree of `len + n` elements (plus
+the `+1` leaf and tier blocks for a small root, and the pool block).
+ZKey set, `n = 100k`: empty tree 12,502 leaves + 3,125 internal + 4
+tier blocks, 10 members 12,502 + 3,126 (`Fmax_0 = 12,502` for
+`L = 100,010`; about 7.8 MB, against 200k nodes naive). Ascending
+insertions into the middle of the 10-member tree (every split leaves
+minimum-fill leaves) end with 2 spare leaves left: the cap is close to
+tight (`try_reserve_large_n_small_tree`).
 
 **Determ usage note.** A single-member ZADD does not need `try_reserve`:
 `insert` already fails atomically. Reserving for `n = 1` allocates and

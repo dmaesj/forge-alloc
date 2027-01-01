@@ -14,8 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bulk reservation (milestone B-7, `docs/design/BTREE.md` §14):
   `BTreeMap::try_reserve(n)` / `BTreeSet::try_reserve(n)` and
   `release_reserve()`. After `Ok`, the next `n` insertions (`insert`, entry
-  inserts, `BTreeSet::replace`, `try_replace_key` / `try_replace`) cannot fail
-  for lack of memory, with removals interleaved freely. This covers root-leaf
+  inserts, `BTreeSet::replace`, `try_replace_key` / `try_replace`, `try_extend`
+  items, and the insertion of a `try_reserve_insert` guard) cannot fail for
+  lack of memory, with removals interleaved freely (`clear` ends the
+  reservation). This covers root-leaf
   tier growth, leaf and internal splits and height growth, on `Plain` and
   `Counted` trees. The call means "ensure at least `n`" and is idempotent, like
   `Vec::reserve`. On `Err` the spares held before the call are kept unchanged.

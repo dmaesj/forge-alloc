@@ -1300,8 +1300,12 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     /// capacity tier instead. Spares from [`Self::try_reserve`] are used
     /// first and unused nodes go back to them on drop; the guard itself may
     /// still allocate (it reserves the worst case for any key, which can
-    /// exceed the spares). To move one entry, prefer [`Self::try_replace_key`], which allocates only what the
-    /// new position needs (usually nothing).
+    /// exceed the spares). The guard's insertion counts as one of the
+    /// `additional` insertions of a [`Self::try_reserve`] in force (a guard
+    /// dropped without inserting counts as none). Leaking the guard with
+    /// `mem::forget` leaks the spares it took, and the reservation then no
+    /// longer holds. To move one entry, prefer [`Self::try_replace_key`],
+    /// which allocates only what the new position needs (usually nothing).
     ///
     /// ```
     /// use forge_containers::BTreeMap;
@@ -1319,7 +1323,7 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     ///
     /// `AllocError` if the reservation fails; the map is unchanged.
     pub fn try_reserve_insert(&mut self) -> Result<ReservedInsert<'_, K, V, A, C>, AllocError> {
-        // Spares first (design Â§14.5); only the rest is allocated.
+        // Spares first (design §14.5); only the rest is allocated.
         let reserve = match self.root {
             // A first root of tier 0 (or any spare root block).
             None => self.reserve_nodes(Some(None), 0, 0)?,

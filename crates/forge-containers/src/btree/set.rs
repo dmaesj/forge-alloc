@@ -282,9 +282,11 @@ impl<K, A: Allocator, C: Counting> BTreeSet<K, A, C> {
     }
 
     /// Reserve spare nodes so that the next `additional` insertions
-    /// (`insert`, `replace`, [`Self::try_replace`]) cannot fail for lack of
-    /// memory. "Ensure at least", idempotent; on `Err` the spares held
-    /// before the call are kept unchanged. See [`BTreeMap::try_reserve`].
+    /// (`insert`, `replace`, [`Self::try_replace`], `try_extend` items, a
+    /// reserved-insert guard's insertion) cannot fail for lack of memory;
+    /// [`Self::clear`] ends the reservation. "Ensure at least", idempotent;
+    /// on `Err` the spares held before the call are kept unchanged. See
+    /// [`BTreeMap::try_reserve`].
     ///
     /// ```
     /// use forge_containers::btree::{BTreeSet, Counted, Global};

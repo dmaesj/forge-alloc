@@ -6455,8 +6455,16 @@ fn miri_try_reserve_shrink_and_guards() {
     assert_eq!(st.live.get(), u.leaves + u.internals);
     assert_exact(&st, &m);
 
-    // Guards draw from the spares and give unused nodes back.
-    let (st, mut m, _) = even_map_in::<Counted>(if cfg!(miri) { 60 } else { 800 });
+    // Guards draw from the spares and give unused nodes back (10 guard
+    // insertions + 20 re-keys: 30 of the 40 reserved calls). The Miri size
+    // also runs natively.
+    sized(&[60], &[800], |s| {
+        s.iter().for_each(|&size| guards_within(size))
+    });
+}
+
+fn guards_within(size: u32) {
+    let (st, mut m, _) = even_map_in::<Counted>(size);
     m.try_reserve(40).unwrap();
     let spares = spares_of(&m);
     let allocs = st.allocs.get();
@@ -6695,4 +6703,415 @@ fn miri_try_reserve_tier_blocks_recycle() {
     assert_eq!(st.allocs.get(), allocs);
     m.release_reserve();
     assert_eq!(st.live.get(), 0);
+}
+
+/// Adversarial search for counterexamples to the §14 guarantee: long random
+/// histories with several overlapping `try_reserve` calls (each one an
+/// obligation of `n` insertion calls), guards, re-keys (collisions
+/// included), removals down to empty, range drains, `retain`, and tier
+/// growth. While any obligation is open the allocator refuses everything
+/// and every insertion call must succeed. `RESERVE_FUZZ_ITERS` scales it.
+fn reserve_fuzz<K: MakeKey, C: Counting>(seed: u64, steps: usize, space: u32) -> (usize, usize) {
+    // (covered insertion calls, of which drew on the spares)
+    let mut stats = (0usize, 0usize);
+    let mut rng = adv_rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) ^ 0x5eed);
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<K, u64, _, C>::new_in(a);
+    let mut model = StdMap::<u32, u64>::new();
+    // Remaining insertion calls of every open guarantee.
+    let mut owed: Vec<usize> = Vec::new();
+    let lcap = Plan::<K, u64, C>::L_CAP as u64;
+    for step in 0..steps {
+        owed.retain(|&r| r > 0);
+        let armed = !owed.is_empty();
+        st.budget.set(armed.then_some(0));
+        let tick = step as u64;
+        let pick = rng() % 100;
+        let sp0 = spares_of(&m);
+        // A key: random, past either end, or right next to a present key
+        // (fills one leaf to force splits).
+        let key = |rng: &mut dyn FnMut() -> u64, model: &StdMap<u32, u64>| -> u32 {
+            let lo = model.keys().next().copied().unwrap_or(space / 2);
+            let hi = model.keys().next_back().copied().unwrap_or(space / 2);
+            match rng() % 4 {
+                0 => (rng() % u64::from(space)) as u32,
+                1 => hi.saturating_add(1 + (rng() % 3) as u32),
+                2 => lo.saturating_sub(1 + (rng() % 3) as u32),
+                _ => {
+                    let at = (rng() % u64::from(space)) as u32;
+                    model.range(at..).next().map_or(at, |(&k, _)| k) ^ 1
+                }
+            }
+        };
+        let mut counted = false;
+        match pick {
+            0..=7 => {
+                // A new guarantee (the allocator may refuse a top-up:
+                // then the spares are unchanged).
+                st.budget.set(None);
+                let n = match rng() % 6 {
+                    0 => 0,
+                    1 => (rng() % (4 * lcap + 4)) as usize,
+                    _ => (rng() % 12) as usize,
+                };
+                let before = spares_of(&m);
+                let fault = rng() % 4 == 0;
+                if fault {
+                    st.budget.set(Some((rng() % 4) as usize));
+                }
+                match m.try_reserve(n) {
+                    Ok(()) => owed.push(n),
+                    Err(_) => {
+                        assert!(fault);
+                        assert_eq!(spares_of(&m), before, "refused top-up changed spares");
+                    }
+                }
+                st.budget.set(None);
+                assert_exact(&st, &m);
+            }
+            8 if rng() % 4 == 0 => {
+                m.release_reserve();
+                owed.clear();
+                assert_eq!(spares_of(&m), (0, 0, 0));
+            }
+            9..=12 => {
+                let k = key(&mut rng, &model);
+                model.remove(&k);
+                m.remove(&K::mk(k));
+            }
+            13..=14 => {
+                if rng() % 2 == 0 {
+                    if let Some((k, _)) = m.pop_first() {
+                        let f = *model.keys().next().unwrap();
+                        assert_eq!(k, K::mk(f));
+                        model.remove(&f);
+                    }
+                } else if let Some((k, _)) = m.pop_last() {
+                    let l = *model.keys().next_back().unwrap();
+                    assert_eq!(k, K::mk(l));
+                    model.remove(&l);
+                }
+            }
+            15..=17 => {
+                let lo = key(&mut rng, &model);
+                let hi = lo.saturating_add((rng() % (3 * lcap + 3)) as u32);
+                drop(m.drain_range(K::mk(lo)..K::mk(hi)));
+                model.retain(|&x, _| !(lo..hi).contains(&x));
+            }
+            18 => {
+                // Empty it (recycles everything), keeping the reservation.
+                while let Some((k, _)) = m.pop_last() {
+                    drop(k);
+                }
+                model.clear();
+            }
+            19 => {
+                let keep = rng() % 4 + 1;
+                let mut r2 = adv_rng(rng());
+                let mut gone = Vec::new();
+                m.retain(|k, _| {
+                    let keep_it = r2() % 5 < keep;
+                    if !keep_it {
+                        gone.push(k.clone());
+                    }
+                    keep_it
+                });
+                model.retain(|&x, _| !gone.contains(&K::mk(x)));
+            }
+            20..=27 => {
+                // Re-key (possibly onto a present key).
+                counted = true;
+                let to = key(&mut rng, &model);
+                let from = model
+                    .range(key(&mut rng, &model)..)
+                    .next()
+                    .or(model.iter().next())
+                    .map(|(&f, _)| f);
+                match from {
+                    None => {
+                        m.insert(K::mk(to), tick).expect("covered insert");
+                        model.insert(to, tick);
+                    }
+                    Some(from) => {
+                        let probe = K::mk(to);
+                        let r = m.try_replace_key(
+                            &K::mk(from),
+                            |x| probe.cmp(x),
+                            |_, v| (K::mk(to), v),
+                        );
+                        let r = match r {
+                            Ok(x) => x,
+                            Err(_) if !armed => {
+                                panic!("unbudgeted re-key refused")
+                            }
+                            Err(_) => panic!("covered re-key refused (seed {seed} step {step})"),
+                        };
+                        assert!(r.is_some());
+                        let v = model.remove(&from).unwrap();
+                        model.insert(to, v);
+                    }
+                }
+            }
+            28..=31 => {
+                counted = true;
+                let k = key(&mut rng, &model);
+                match m.entry(K::mk(k)) {
+                    Entry::Vacant(e) => {
+                        e.insert(tick)
+                            .unwrap_or_else(|_| panic!("covered entry (seed {seed} step {step})"));
+                    }
+                    Entry::Occupied(mut e) => {
+                        e.insert(tick);
+                    }
+                }
+                model.insert(k, tick);
+            }
+            32..=36 => {
+                // Guard: not covered itself (may be refused), but its
+                // insertion is an insertion call.
+                let k = key(&mut rng, &model);
+                let rk = key(&mut rng, &model);
+                let spares = spares_of(&m);
+                let refused = match m.try_reserve_insert() {
+                    Err(_) => true,
+                    Ok(mut g) => {
+                        if rng() % 2 == 0 {
+                            g.remove(&K::mk(rk));
+                            model.remove(&rk);
+                        }
+                        if rng() % 3 != 0 {
+                            counted = true;
+                            g.insert(K::mk(k), tick);
+                            model.insert(k, tick);
+                        }
+                        false
+                    }
+                };
+                if refused {
+                    assert!(armed);
+                    assert_eq!(spares_of(&m), spares, "refused guard took spares");
+                }
+            }
+            _ => {
+                counted = true;
+                let k = key(&mut rng, &model);
+                m.insert(K::mk(k), tick)
+                    .unwrap_or_else(|_| panic!("covered insert (seed {seed} step {step})"));
+                model.insert(k, tick);
+            }
+        }
+        if counted && armed {
+            stats.0 += 1;
+            let (a0, b0, c0) = sp0;
+            let (a1, b1, c1) = spares_of(&m);
+            if a1 + b1 + c1 < a0 + b0 + c0 {
+                stats.1 += 1;
+            }
+        }
+        if counted {
+            for r in &mut owed {
+                *r = r.saturating_sub(1);
+            }
+        }
+        st.budget.set(None);
+        if step % 16 == 0 {
+            check(&m);
+            assert!(m
+                .keys()
+                .eq(model.keys().map(|&k| K::mk(k)).collect::<Vec<_>>().iter()));
+        }
+        assert_eq!(m.len(), model.len());
+        assert_exact(&st, &m);
+    }
+    check(&m);
+    drop(m);
+    assert_eq!(st.live.get(), 0);
+    stats
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn try_reserve_adversarial_search() {
+    let iters: u64 = std::env::var("RESERVE_FUZZ_ITERS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(40);
+    let mut total = (0, 0);
+    for seed in 0..iters {
+        for s in [
+            reserve_fuzz::<Big, Plain>(seed, 600, 120),
+            reserve_fuzz::<Big, Counted>(seed, 600, 400),
+            reserve_fuzz::<u32, Plain>(seed, 600, 300),
+            reserve_fuzz::<u32, Counted>(seed, 400, 2000),
+        ] {
+            total = (total.0 + s.0, total.1 + s.1);
+        }
+    }
+    std::eprintln!(
+        "covered insertion calls {}, drew on spares {}",
+        total.0,
+        total.1
+    );
+    // Non-vacuous: many covered calls needed spares.
+    assert!(total.1 * 20 > total.0, "{total:?}");
+}
+
+/// Brute force over small trees: every size, every `n`, insertion runs
+/// ascending or descending into every gap (min-fill splits), Plain and
+/// Counted, with and without a thinning pass before the reservation.
+fn reserve_sweep<K: MakeKey, C: Counting>(max_size: u32, max_n: u32) {
+    for size in 0..=max_size {
+        for thin in [false, true] {
+            for n in 1..=max_n {
+                for gap in 0..=size {
+                    for desc in [false, true] {
+                        let (st, a) = test_alloc();
+                        let mut m = BTreeMap::<K, u64, _, C>::new_in(a);
+                        for i in 0..size {
+                            m.insert(K::mk(1000 * i), 0).unwrap();
+                        }
+                        if thin {
+                            m.retain(|k, _| k.clone() < K::mk(1000 * gap) || size % 3 == 0);
+                        }
+                        m.try_reserve(n as usize).unwrap();
+                        st.budget.set(Some(0));
+                        for j in 0..n {
+                            let k = if desc {
+                                1000 * gap + 999 - j
+                            } else {
+                                1000 * gap + 1 + j
+                            };
+                            m.insert(K::mk(k), 1).unwrap_or_else(|_| {
+                                panic!("size {size} thin {thin} n {n} gap {gap} desc {desc} j {j}")
+                            });
+                        }
+                        st.budget.set(None);
+                        check(&m);
+                        assert_exact(&st, &m);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn try_reserve_small_tree_sweep() {
+    reserve_sweep::<Big, Plain>(40, 50);
+    reserve_sweep::<Big, Counted>(40, 50);
+    reserve_sweep::<u32, Plain>(24, 40);
+    reserve_sweep::<u32, Counted>(24, 40);
+}
+
+/// B-7 review R-1: a guard's insertion takes nodes like any insertion, so
+/// it counts as one of the reserved calls. After `try_reserve(2)` on a tree
+/// whose leaves are all full, a guard insertion plus one `insert`, each
+/// splitting a different full leaf, cannot fail; after `try_reserve(1)` the
+/// guard insertion alone uses the spare leaf.
+fn guard_insert_counts<C: Counting>(size: u32) {
+    for n in [1usize, 2] {
+        let (st, a) = test_alloc();
+        let mut m = BTreeMap::<Big, u64, _, C>::new_in(a);
+        for i in 0..size {
+            m.insert(Big::mk(1000 * i), 0).unwrap();
+        }
+        let mut leaves = leaves_of(&m);
+        leaves.pop();
+        for (first, len, cap) in &leaves {
+            for d in 1..=(cap - len) as u32 {
+                m.insert(Big::mk(first.0 + d), 0).unwrap();
+            }
+        }
+        assert!(leaves.len() >= 2);
+        m.try_reserve(n).unwrap();
+        assert_eq!(spares_of(&m).0, n, "one spare leaf per insertion");
+        let before = m.node_usage().leaves;
+        st.budget.set(Some(0));
+        let g = m.try_reserve_insert().expect("the guard fits the spares");
+        assert_eq!(g.insert(Big::mk(leaves[0].0 .0 + 500), 1), None);
+        assert_eq!(m.node_usage().leaves, before + 1, "the guard split a leaf");
+        if n == 2 {
+            m.insert(Big::mk(leaves[1].0 .0 + 500), 1)
+                .expect("second reserved insertion");
+            assert_eq!(m.node_usage().leaves, before + 2);
+        } else {
+            assert_eq!(spares_of(&m).0, 0, "the guard used the reservation");
+        }
+        st.budget.set(None);
+        check(&m);
+        assert_exact(&st, &m);
+    }
+}
+
+#[test]
+fn miri_try_reserve_guard_insert_counts() {
+    sized(&[40], &[40, 400], |s| {
+        for &size in s {
+            guard_insert_counts::<Plain>(size);
+            guard_insert_counts::<Counted>(size);
+        }
+    });
+}
+
+/// `n` far above `len`: each level is capped by `Fmax_j(len + n)`, the
+/// node count of a minimum-fill tree (design §14.6), and the reservation
+/// holds for `n` insertions in min-fill orders.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn try_reserve_large_n_small_tree() {
+    type P = Plan<[u64; 4], (), Counted>;
+    const N: usize = 100_000;
+    for size in [0u64, 10] {
+        let l = size as usize + N;
+        let f0 = (l + 1 + P::L_MIN) / (P::L_MIN + 1);
+        let (mut f, mut ints) = (f0, 0);
+        loop {
+            f = (f + P::I_MIN - 1) / (P::I_MIN + 1);
+            if f == 0 {
+                break;
+            }
+            ints += f;
+        }
+        for order in 0..3u64 {
+            let (st, a) = test_alloc();
+            let mut s = BTreeSet::<[u64; 4], _, Counted>::new_in(a);
+            for i in 0..size {
+                s.insert([i * 1_000_000, 0, 0, 0]).unwrap();
+            }
+            s.try_reserve(N).unwrap();
+            let u = s.node_usage();
+            // Empty: the `+1` leaf and the tier blocks of a small root.
+            let (want_l, want_t) = if size == 0 {
+                (f0 + 1, P::TIERS.1 - 1)
+            } else {
+                (f0, 0)
+            };
+            assert_eq!(
+                (u.spare_leaves, u.spare_internals, u.spare_root_blocks),
+                (want_l, ints, want_t)
+            );
+            st.budget.set(Some(0));
+            let mut x = 0x2545_f491_4f6c_dd1du64 ^ order;
+            for i in 0..N as u64 {
+                let k = match order {
+                    // Into the middle, ascending: min-fill splits.
+                    0 => i + 1,
+                    1 => u64::MAX - i,
+                    _ => {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        x
+                    }
+                };
+                s.insert([k, i, 0, 0]).expect("reserved");
+            }
+            st.budget.set(None);
+            if size == 10 && order == 0 {
+                // Near-tight: all but a couple of spare leaves used.
+                assert!(s.node_usage().spare_leaves <= 2);
+            }
+        }
+    }
 }

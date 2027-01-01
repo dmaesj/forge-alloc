@@ -198,10 +198,14 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     /// Reserve spare nodes so that the next `additional` insertions cannot
     /// fail for lack of memory (design §14).
     ///
-    /// "Insertions" are `insert`, the entry API's inserting calls, and
-    /// [`Self::try_replace_key`]; removals and lookups may be interleaved
-    /// freely. The spares cover small root-leaf growth, leaf and internal
-    /// splits and height growth.
+    /// "Insertions" are `insert`, the entry API's inserting calls,
+    /// [`Self::try_replace_key`], each pair of [`Self::try_extend`], and the
+    /// insertion of a [`Self::try_reserve_insert`] guard (the guard itself
+    /// is not covered: it reserves the worst case for any key and may
+    /// allocate). Removals and lookups may be interleaved freely;
+    /// [`Self::clear`] is the exception: it frees the spares and ends the
+    /// reservation. The spares cover small root-leaf growth, leaf and
+    /// internal splits and height growth.
     ///
     /// **Ensure at least, idempotent:** the call makes sure the spares cover
     /// `additional` further insertions from the tree as it is now, and
@@ -213,7 +217,9 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     ///
     /// **Cost:** O(height) plus one allocation per missing spare. The
     /// spares are a worst case for any keys: up to `additional` leaves, fewer
-    /// internal nodes per level as the levels narrow (design §14.3, §14.6).
+    /// internal nodes per level as the levels narrow, and never more nodes
+    /// per level than a minimum-fill tree of `len + additional` elements has
+    /// (design §14.3, §14.6).
     /// While spares are held, nodes freed by removals are kept as spares (up
     /// to the reserved count) and the root leaf does not shrink; call
     /// [`Self::release_reserve`] once the batch is done. Spares count in
