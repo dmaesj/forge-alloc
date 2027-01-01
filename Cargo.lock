@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "forge-containers"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "allocator-api2",
  "forge-alloc",

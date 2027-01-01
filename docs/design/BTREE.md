@@ -1,4 +1,4 @@
-# Design: fallible, allocator-parametric `BTreeMap` / `BTreeSet` (forge-containers 0.2.1)
+# Design: fallible, allocator-parametric `BTreeMap` / `BTreeSet` (forge-containers 0.2.2)
 
 Status: **r1, 2026-12-30: reviewed by Determ; D1-D3 accepted, Q3-Q15
 answered (§16, binding); B-2 (plain map/set core) implemented 2026-12-30, notes in §13.1, pending adversarial review.** Consumer:
@@ -861,6 +861,7 @@ re-review until only low findings).
 | B-5 | Small-leaf tiers (growth on insert, best-effort shrink on removal, §4.3), append split, bulk `drain_range` by tree split (§13.3), class-landing test (§4.5), search tuning by benchmark. |
 | B-6 | Benchmarks + gates incl. the 1/3/10-member churn report, Counted ≤ 1.08x Plain reported with ZKey Counted tree height and node count at 1k/100k/1M (§13.4), re-score bench (ZINCRBY on 1k members: `try_replace_key` vs remove + insert, §13.3), 1024 B target evaluation for large zsets, fuzz target, rustdoc/README/CHANGELOG, forge-containers 0.2.0 (full CI sequence locally before push, including `cargo doc -D warnings`). Done, results and the gate misses in §13.7; the fuzz target is deferred. |
 | B-7 | Bulk reservation for all-or-nothing multi-member commands: `try_reserve(n)` / `release_reserve()` on map and set, spares held in the tree, forge-containers 0.2.1. Design, bound and proof in §14. |
+| B-8 | Re-key fast paths for `try_replace_key` / `try_replace`: in place, shift within the leaf, insert into another leaf with room; Determ ZINCRBY bench; forge-containers 0.2.2. Design and numbers in §17. |
 
 ### 13.1 B-2 implementation notes (2026-12-30)
 
@@ -1976,3 +1977,144 @@ Answers:
 | Q14 | No borrowed `K`/`V`. `KBytes` is `!Send`/`!Sync` and frees through a static call: every element must drop before the tree's `A` | §7.3 (verified by test from B-2) |
 | Q15 | Last pair wins in `try_from_iter_in` (it costs nothing) | §6.3 |
 | gates | 1.15x std, Counted 1.08x Plain, memory ≤ std random / ≤ 0.65x std ascending, plus the 1/3/10-member churn report on `SpanHeap` | §12 |
+
+---
+
+## 17. Re-key fast paths (B-8)
+
+**Problem.** Determ measured ZINCRBY on a 10k-member Counted
+`BTreeSet<ZKey>`, each call moving the key up past exactly one neighbour:
+`try_replace` cost 2.46 µs per request against 2.35 µs for std's
+remove + insert (+5 %), and our micro-bench had `try_replace_key` at 209 ns
+against 165 ns for remove + insert. The slow path always does a soft
+removal, a second descent with `new_cmp`, a reservation step and an
+insertion, then repairs underflow. Target: at or below remove + insert on
+that workload, and at most about 1.1× in general.
+
+### 17.1 Cases
+
+`replace_key_impl` searches `old` as before, then tries the fast cases
+(`btree/rekey.rs`). **Planning** runs before `f` and only calls `new_cmp`;
+the tree is untouched, so a panic there changes nothing.
+
+| # | Case | Decided by | Write | Counts (Counted) | Allocates |
+|---|---|---|---|---|---|
+| 1 | **In place**: new key strictly between the old slot's in-order predecessor and successor (any level, tree ends included) | `new_cmp(succ) == Less`, `new_cmp(pred) == Greater` (1–2 calls) | overwrite the slot | none | no |
+| 2 | **Shift, one neighbour**: old slot in a leaf, new key past its in-leaf neighbour but before the next in-leaf key | `succ`/`pred`, then one probe of `leaf[idx ± 2]` (2–3 calls) | shift the slots between, write | none: a move within one leaf changes no subtree size | no |
+| 3 | **Shift, found by descent**: a `new_cmp` descent ends elsewhere in the old leaf | probes miss, descent | shift, write | none | no |
+| 4 | **Room**: the descent ends in another leaf with room | probes miss, descent | insert into that leaf, then remove the old slot as `remove` does (predecessor swap if internal, `fix_underflow`; freed nodes go to the spares) | the two `add_path` walks | no |
+| – | Slow path (unchanged): a probe or the descent meets an equal key (collision), the target leaf is full, or the descent lands next to the old slot | | soft removal, reserve, insert, repair | as before | only for a full target leaf |
+
+An old key in an internal node takes case 1 or 4, never a shift: its
+neighbours are in leaves. A single small root leaf takes cases 1–3. When the
+descent found a full target leaf other than the old slot's leaf, and the old
+slot is a leaf slot, the slow path reuses that edge (the soft removal does
+not touch that leaf) instead of descending again.
+
+**Commit.** After planning, the old pair is read out of its slot: the slot
+is *vacated* and its bits are never read again, since `f` may free the old
+pair's resources (a later typed read of, say, a freed `Box` would be
+undefined behaviour). `f` runs. With debug assertions, `new_cmp(&new_key)`
+must be `Equal`, as before. Then `Ord` confirms the new key against the
+target's two neighbours (at most two calls, `None` at a tree end skipped).
+If `Ord` disagrees (a lying `new_cmp`), the vacated slot is removed
+structurally and the pair is inserted where `Ord` says: a collision
+replaces the value, and a refused allocation returns `Err(Some(pair))`.
+These are the existing semantics. Otherwise the pair is written; no user
+code runs during the write.
+
+**Panics.** A guard (`Vacated`) holds the vacated position from the read
+until the commit. If `f`, `new_cmp` (the contract check) or `Ord` (the
+confirmation) unwinds, the guard removes the slot structurally
+(`remove_vacated`: a raw shift or a predecessor swap, the count walk and
+`fix_underflow`, with freed nodes recycled to the spares), and the unwind
+drops the pair `f` holds or returned. So the old entry is gone after `f`
+ran, and kept (untouched) if the unwind came before `f`, exactly as
+documented for the slow path. Every key and value is dropped once. The
+existing drop-order fixes for rust-lang/rust#47949 are kept: `new_cmp` is
+dropped while the result is still a local, and a collision's key is dropped
+last.
+
+**Reservations.** The fast cases never allocate and never take a spare. Only
+case 4's removal and the guard's removal free nodes, which go to the spares
+of a reservation in force. A fast re-key still counts as one of the `n`
+insertions of `try_reserve(n)` and consumes nothing. The bound of §14.3
+covers it: a fast re-key makes no split, and its removal only frees nodes.
+
+### 17.2 Comparator calls
+
+| | before (0.2.1) | after (0.2.2) |
+|---|---|---|
+| `old` lookup | one `Ord` descent | same |
+| before `f` | one `new_cmp` descent | 1–3 `new_cmp` probes; if they miss, a `new_cmp` descent; on the slow path possibly a second descent (skipped when the first found a full leaf other than the old leaf) |
+| after `f` | ≤ 2 `Ord` (neighbour check), + 1 `new_cmp` with debug assertions | same |
+| `new_cmp` disagrees with `Ord` | a full `Ord` search | same |
+
+"At most two `Ord` calls after `f`" still holds, so the existing
+panic-injection tests, which place the fuse at the first and second
+comparison after `f`, are unchanged. The probes add at most three
+`new_cmp` calls before `f`. That is the price of the one-neighbour case,
+and it is paid on every move that leaves the leaf.
+
+### 17.3 Measurements
+
+`cargo run -p forge-bench --release --example btree_report -- only=rekey`
+(the new `benches/common/zkey.rs` workload, also criterion group
+`btree/rekey_10k`). ZKey is an `f64` score followed by 6 member bytes
+(32 B), Global allocator, ns per re-score, the minimum of 5 runs of 2M
+operations. "One neighbour" moves a random member up past exactly its
+successor; "random" moves a random member to a random score. Measured on
+the same machine before the change (`dbcc161`) and after. The "after"
+numbers are the range over two runs.
+
+| workload (10k members) | method | Plain before | Plain after | Counted before | Counted after |
+|---|---|---|---|---|---|
+| one neighbour | `try_replace` | 248.8 | 134–136 | 260.8 | 135 |
+| one neighbour | remove + insert | 192.9 | 199 | 207.1 | 202–208 |
+| one neighbour | std remove + insert | 205.3 | 202–203 | – | – |
+| random | `try_replace` | 227.5 | 235–236 | 244.7 | 238–240 |
+| random | remove + insert | 205.9 | 208–211 | 218.3 | 215–224 |
+| random | std remove + insert | 217.2 | 215 | – | – |
+
+| B-6 workload (1k members, move by 0–3 neighbours) | Plain before | Plain after | Counted before | Counted after |
+|---|---|---|---|---|
+| `try_replace_key` | 149.3 | 98–99 | 160.2 | 101 |
+| remove + insert | 144.0 | 129–130 | 134.0 | 134–135 |
+
+Against the target:
+- **One neighbour (Determ's case), Counted:** 0.65–0.67× remove + insert,
+  and 0.67× std. It was 1.26×.
+- **B-6 1k workload:** 0.75×. It was 1.20×.
+- **Random, Counted:** 1.07–1.11×. **Random, Plain:** 1.12–1.13×. It was
+  1.11–1.18×. The remaining gap is the 2–3 wasted probe calls plus the two
+  confirming `Ord` calls, against remove + insert's none.
+  The gap is about 25 ns, at the edge of the 1.1× target. A move into a
+  full leaf still takes the slow path.
+
+### 17.4 Tests
+
+- `miri_rekey_fast_model` / `miri_counted_…`: random re-keys of every shape
+  (the same gap, one neighbour up or down, a few neighbours, past either
+  end, onto a stored key, anywhere) against a model. They run on trees of
+  1 to 300 drop-tracked 128 B keys: single small root leaf, one level, deep.
+  After each step they check the tree, the counts, the node blocks and that
+  every key and value is held exactly once. They assert that every path
+  (in place, shift, room, slow) was taken.
+- `miri_rekey_fast_cases` / counted: each case on purpose: an internal key
+  in place, both tree ends, a shift up and down, a shift found by the
+  descent, a room move, and a single small root leaf. Each asserts the path
+  taken, zero allocations, and unchanged node counts for cases 1–3.
+- `miri_rekey_fast_panics` / counted: an `Ord`/`new_cmp` fuse at **every**
+  comparison of the call (before and after `f`), and a panic in `f`, for
+  re-keys of every shape, with and without a reservation in force. They
+  check validity, exact counts, that the old entry is back iff `f` had not
+  run, exactly-once drops, and exact spares.
+- `miri_rekey_fast_under_reserve`: `try_reserve(n)`, then `n` re-keys of
+  every shape under a zero allocation budget. All succeed, fast and slow
+  paths mix, and cases 1–3 leave the spares untouched.
+- Mutation checks:
+  - a wrong shift length: caught;
+  - a guard that does not remove the slot: caught;
+  - a missing count walk on room: caught;
+  - skipping the `Ord` confirmation: caught (by the existing
+    lying-comparator tests).

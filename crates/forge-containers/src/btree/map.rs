@@ -19,6 +19,8 @@ use super::{Counting, Global, InsertError, Plain};
 
 #[path = "bulk.rs"]
 mod bulk;
+#[path = "rekey.rs"]
+pub(crate) mod rekey;
 #[path = "spares.rs"]
 mod spares;
 
@@ -1369,9 +1371,23 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     /// **Cost:** a lookup, plus only the node allocations the new position
     /// needs. That is **zero** unless the target leaf is full, and always zero
     /// (the call cannot fail) when the new key stays between the old key's
-    /// neighbours, e.g. the same key. The old entry is read out without
-    /// rebalancing, so the tree keeps its shape until the new pair is in. Then
+    /// neighbours, e.g. the same key. Fast cases (design §17), decided before
+    /// `f` runs: the new key stays between the old key's neighbours (written
+    /// in place, at any level); it moves within the old leaf (a shift, with
+    /// no count update in a Counted tree); or it lands in another leaf with
+    /// room (an insertion there, then the old slot is removed). A move past
+    /// one neighbour, the ZINCRBY-by-a-little shape, costs one lookup plus two
+    /// or three `new_cmp` calls. Otherwise the old entry is read out without
+    /// rebalancing, so the tree keeps its shape until the new pair is in; then
     /// any underflow is repaired, which never allocates.
+    ///
+    /// **Comparisons:** before `f`, the `Ord` search for `old`, then up to
+    /// three `new_cmp` calls against the old key's neighbours, then (if those
+    /// do not settle it) a `new_cmp` descent, and on the slow path possibly a
+    /// second one. After `f`, at most two `Ord` calls (the new key against
+    /// its two neighbours) plus, with debug assertions on, one `new_cmp` call
+    /// for the contract check. Only if `Ord` disagrees with `new_cmp` is the
+    /// new key searched again with `Ord`.
     ///
     /// ```
     /// use forge_containers::BTreeMap;
@@ -1448,6 +1464,18 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
         let Some(Search::Found(node, height, idx)) = self.search(old) else {
             return Ok(None);
         };
+        // Fast cases first (design §17): an in-place overwrite or a move
+        // within the leaf, decided before `f` runs.
+        // SAFETY: the position comes from the search above.
+        let (f, hint) =
+            match unsafe { self.replace_key_fast(node, height, idx, &mut new_cmp, f, check) } {
+                rekey::Fast::Done(out) => {
+                    // `out` stays a local while `new_cmp` drops (rust-lang/rust#47949).
+                    drop(new_cmp);
+                    return out;
+                }
+                rekey::Fast::Slow(f, hint) => (f, hint),
+            };
         // SAFETY: the position comes from the search above.
         let mut soft = unsafe { SoftRemoval::new(self, node, height, idx) };
         // If the old entry was internal, its slot now holds the predecessor
@@ -1467,7 +1495,13 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
             |s: &Option<Search>| matches!(s, Some(Search::GoDown(l, 0)) if Some(*l) == gap);
         // The new position in the soft-removed tree, whose shape is unchanged.
         // `None`: nothing to reserve (a collision, or the gap).
-        let found = soft.map.search_by(&mut new_cmp);
+        // The fast path's descent already found it when it is a full leaf
+        // other than the old (leaf) slot's: the soft removal left that leaf
+        // unchanged.
+        let found = match hint {
+            Some((leaf, at)) => Some(Search::GoDown(leaf, at)),
+            None => soft.map.search_by(&mut new_cmp),
+        };
         let at = match found {
             _ if in_gap(&found) => None,
             Some(Search::Found(..)) => None,

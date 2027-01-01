@@ -18,6 +18,9 @@ use forge_alloc::{Allocator, MoveStable};
 use forge_alloc::{HeapPages, SpanHeap};
 use forge_containers::btree::{BTreeMap, Counted, Counting, Global, Plain};
 
+#[path = "../benches/common/zkey.rs"]
+mod zkey;
+
 // ---------------------------------------------------------------- memory
 
 /// System allocator that tracks the bytes currently requested.
@@ -280,6 +283,11 @@ fn main() {
         return;
     }
     let arg = |p: &str| std::env::args().find_map(|a| a.strip_prefix(p).map(String::from));
+    if arg("only=").as_deref() == Some("rekey") {
+        rescore();
+        rekey();
+        return;
+    }
     let custom: Vec<usize> = arg("sizes=")
         .map(|s| {
             s.split(',')
@@ -311,6 +319,7 @@ fn main() {
     memory(&heap, sizes);
     churn(&heap);
     rescore();
+    rekey();
     shape(sizes);
 }
 
@@ -561,6 +570,47 @@ fn rescore_run<C: Counting>(method: &str) -> (f64, f64) {
 }
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+/// Determ's ZINCRBY shape (BTREE.md §17): a 10k-member ZKey set, each
+/// re-score moving one member past exactly one neighbour, and random moves.
+fn rekey() {
+    use zkey::Method;
+    println!("## Re-score, 10k-member ZKey set (f64 score + 6 B member), Global\n");
+    println!("| workload | method | Plain ns/op | Counted ns/op |");
+    println!("|---|---|---|---|");
+    let ops = 2_000_000;
+    type Timer = fn(usize, Method, u64) -> f64;
+    let workloads: [(&str, Timer, Timer); 2] = [
+        (
+            "one neighbour",
+            zkey::time_step::<Plain>,
+            zkey::time_step::<Counted>,
+        ),
+        (
+            "random",
+            zkey::time_random::<Plain>,
+            zkey::time_random::<Counted>,
+        ),
+    ];
+    for (w, p, c) in workloads {
+        for m in [Method::TryReplace, Method::RemoveInsert, Method::Std] {
+            let (mut bp, mut bc) = (f64::INFINITY, f64::INFINITY);
+            for _ in 0..5 {
+                bp = bp.min(p(10_000, m, ops));
+                if m != Method::Std {
+                    bc = bc.min(c(10_000, m, ops));
+                }
+            }
+            let bc = if m == Method::Std {
+                "-".to_string()
+            } else {
+                format!("{bc:.1}")
+            };
+            println!("| {w} | {m:?} | {bp:.1} | {bc} |");
+        }
+    }
+    println!();
+}
 
 // ---------------------------------------------------------------- shape
 

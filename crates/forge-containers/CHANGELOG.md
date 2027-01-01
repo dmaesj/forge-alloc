@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-31
+
+### Changed
+
+- `BTreeMap::try_replace_key` / `BTreeSet::try_replace` fast paths (milestone
+  B-8, `docs/design/BTREE.md` §17). Before `f` runs, the new position is
+  found by probing `new_cmp` against the old key's neighbours, then by a
+  descent. The fast cases:
+  - the new key stays between the old key's neighbours: written in place, at
+    any level;
+  - it moves within the old leaf: a shift, with no count update in a Counted
+    tree;
+  - it lands in another leaf with room: inserted there, then the old slot is
+    removed.
+
+  None of them allocates or takes a spare. Everything else (a full target
+  leaf, a collision) keeps the soft-removal path. Semantics are unchanged:
+  results, panic and drop behaviour, the debug `new_cmp` contract check, and
+  at most two `Ord` calls after `f`. Before `f`, up to three extra `new_cmp`
+  calls are made.
+  - On Determ's ZINCRBY shape (10k-member Counted ZKey set, each re-score
+    passing one neighbour) `try_replace` goes from 261 to 135 ns, against
+    about 205 ns for remove + insert. On random moves it is about 1.1x
+    remove + insert.
+
+### Added
+
+- forge-bench: the `btree/rekey_10k` criterion group and `btree_report
+  only=rekey`, Determ's ZINCRBY shape (one-neighbour and random re-scores,
+  `try_replace` vs remove + insert vs std, Plain and Counted).
+
 ## [0.2.1] - 2026-12-31
 
 ### Added

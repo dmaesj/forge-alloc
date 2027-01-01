@@ -12,6 +12,9 @@ use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criteri
 use forge_alloc::{Allocator, HeapPages, MoveStable, SpanHeap};
 use forge_containers::btree::{BTreeMap, Counted, Counting, Global, Plain};
 
+#[path = "common/zkey.rs"]
+mod zkey;
+
 fn sizes() -> Vec<usize> {
     if std::env::var_os("CODSPEED_ENV").is_some() {
         vec![1_000, 100_000]
@@ -234,5 +237,31 @@ fn rescore(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, maps, churn, rescore);
+/// Determ's ZINCRBY shape (BTREE.md §17): a 10k-member ZKey set (an f64
+/// score and 6 member bytes), each re-score moving one member past exactly
+/// one neighbour, and random moves: `try_replace` against remove and
+/// insert, and against std.
+fn rekey_10k(c: &mut Criterion) {
+    use zkey::Method;
+    let mut g = c.benchmark_group("btree/rekey_10k");
+    for m in [Method::TryReplace, Method::RemoveInsert, Method::Std] {
+        g.bench_function(format!("one_neighbour/{m:?}/Counted"), |b| {
+            b.iter_custom(|iters| zkey::step_duration::<Counted>(10_000, m, iters))
+        });
+        g.bench_function(format!("random/{m:?}/Counted"), |b| {
+            b.iter_custom(|iters| zkey::random_duration::<Counted>(10_000, m, iters))
+        });
+        if m != Method::Std {
+            g.bench_function(format!("one_neighbour/{m:?}/Plain"), |b| {
+                b.iter_custom(|iters| zkey::step_duration::<Plain>(10_000, m, iters))
+            });
+            g.bench_function(format!("random/{m:?}/Plain"), |b| {
+                b.iter_custom(|iters| zkey::random_duration::<Plain>(10_000, m, iters))
+            });
+        }
+    }
+    g.finish();
+}
+
+criterion_group!(benches, maps, churn, rescore, rekey_10k);
 criterion_main!(benches);

@@ -8420,3 +8420,452 @@ fn try_reserve_panic_adversarial_search() {
     // Non-vacuous: a good share of the covered calls unwound.
     assert!(total.1 * 10 > total.0, "{total:?}");
 }
+
+// ------------------------------------------------------------ re-key fast paths (B-8)
+
+/// Re-key path counts so far on this thread: in place, shift, room, slow.
+fn rekey_paths() -> [usize; 4] {
+    super::map::rekey::PATHS.with(|p| p.get())
+}
+
+/// Counts taken since `before`.
+fn paths_since(before: [usize; 4]) -> [usize; 4] {
+    let now = rekey_paths();
+    core::array::from_fn(|i| now[i] - before[i])
+}
+
+/// Apply a re-key to the model and check the result against it: a
+/// collision hands the displaced value back, else the move goes through.
+fn rekey_model(
+    model: &mut DModel,
+    from: u32,
+    to: u32,
+    res: super::map::ReplaceKeyResult<DKey, DVal>,
+) {
+    let v = model.remove(&DKey::mk(from)).expect("present");
+    match model.get_mut(&DKey::mk(to)) {
+        Some(slot) => {
+            let old = core::mem::replace(slot, v);
+            match res {
+                Ok(Some(Some(got))) => assert_eq!(got, old, "{from} -> {to}"),
+                _ => panic!("{from} -> {to}: expected a collision"),
+            }
+        }
+        None => {
+            assert!(matches!(res, Ok(Some(None))), "{from} -> {to}: not moved");
+            model.insert(DKey::mk(to), v);
+        }
+    }
+}
+
+/// A target for a re-key of `keys[r]` (sorted keys), drawn from the shapes
+/// the fast paths distinguish: the same gap, one neighbour up or down, a
+/// few neighbours, past either end of the tree, onto a stored key, anywhere.
+fn rekey_target(keys: &[u32], r: usize, rng: &mut impl FnMut() -> u64) -> u32 {
+    let from = keys[r];
+    let last = keys.len() - 1;
+    let small = (rng() % 3) as u32;
+    match rng() % 9 {
+        0 => from,
+        1 => keys
+            .get(r + 1)
+            .map_or(from + 1 + small, |&x| from + 1 + small % (x - from)),
+        2 => keys.get(r + 1).map_or(from + 3, |&x| x + 1),
+        3 if r > 0 => keys[r - 1].saturating_sub(1),
+        4 => keys
+            .get(r + 2 + small as usize)
+            .map_or(from + 7, |&x| x + 1),
+        5 => keys[last] + 1 + small,
+        6 => keys[0].saturating_sub(1 + small),
+        7 => keys[(rng() % keys.len() as u64) as usize],
+        _ => (rng() % u64::from(keys[last] + 50)) as u32,
+    }
+}
+
+/// Random re-keys of every shape against the model, with the tree, the
+/// counts and the object accounting checked after each step.
+fn rekey_fast_model<C: Counting>(sizes: &[u32], ops: usize) -> [usize; 4]
+where
+    DMap<C>: Stats<DKey, DVal>,
+{
+    let before = rekey_paths();
+    for &n in sizes {
+        for seed in 0..if cfg!(miri) { 2u64 } else { 3 } {
+            let (st, mut m, mut model) = spaced_map_in::<C>(n, 2, seed + 1);
+            let mut rng = adv_rng(seed ^ (u64::from(n) << 8));
+            for _ in 0..ops {
+                let keys: Vec<u32> = model.keys().map(|k| k.k).collect();
+                if keys.is_empty() {
+                    break;
+                }
+                let r = (rng() % keys.len() as u64) as usize;
+                let to = rekey_target(&keys, r, &mut rng);
+                let called = Cell::new(false);
+                let res = rescore_d(&mut m, keys[r], to, &called);
+                assert!(called.get());
+                rekey_model(&mut model, keys[r], to, res);
+                assert_clean(&st, &m, &model);
+            }
+            drop((m, model));
+            assert_eq!(st.live.get(), 0);
+        }
+    }
+    assert_eq!(live_objs(), 0);
+    paths_since(before)
+}
+
+#[test]
+fn miri_rekey_fast_model() {
+    sized(&[1, 3, 12, 40], &[2, 5, 30, 300], |s| {
+        let ops = if cfg!(miri) { 16 } else { 400 };
+        let p = rekey_fast_model::<Plain>(s, ops);
+        assert!(p.iter().all(|&c| c > 0), "every path taken: {p:?}");
+    });
+}
+
+#[test]
+fn miri_counted_rekey_fast_model() {
+    sized(&[1, 3, 12, 40], &[2, 5, 30, 300], |s| {
+        let ops = if cfg!(miri) { 12 } else { 400 };
+        let p = rekey_fast_model::<Counted>(s, ops);
+        assert!(p.iter().all(|&c| c > 0), "every path taken: {p:?}");
+    });
+}
+
+/// `k` values of every leaf, in order, and of the root.
+fn dleaves(m: &DMap<impl Counting>) -> (Vec<Vec<u32>>, Vec<u32>) {
+    unsafe fn walk(n: NodePtr, h: usize, out: &mut Vec<Vec<u32>>) {
+        // SAFETY: caller: a live node of a live tree.
+        unsafe {
+            if h == 0 {
+                out.push((0..DS::len(n)).map(|i| (*DS::key(n, i)).k).collect());
+                return;
+            }
+            for c in 0..=DS::len(n) {
+                walk(DS::edge(n, c), h - 1, out);
+            }
+        }
+    }
+    let (root, h) = m.raw_parts();
+    let mut out = Vec::new();
+    let Some(r) = root else {
+        return (out, Vec::new());
+    };
+    // SAFETY: test-only walk of a live tree.
+    let rk = unsafe {
+        walk(r, h, &mut out);
+        (0..DS::len(r)).map(|i| (*DS::key(r, i)).k).collect()
+    };
+    (out, rk)
+}
+
+/// One re-key that must take path `want` (0 in place, 1 shift, 2 room),
+/// allocate nothing, keep every node (except `room` merges) and match the
+/// model.
+fn expect_path<C: Counting>(
+    st: &State,
+    m: &mut DMap<C>,
+    model: &mut DModel,
+    from: u32,
+    to: u32,
+    want: usize,
+) where
+    DMap<C>: Stats<DKey, DVal>,
+{
+    let before = rekey_paths();
+    let allocs = st.allocs.get();
+    let nodes = m.node_usage();
+    let res = rescore_d(m, from, to, &Cell::new(false));
+    rekey_model(model, from, to, res);
+    let mut p = [0; 4];
+    p[want] = 1;
+    assert_eq!(paths_since(before), p, "{from} -> {to}");
+    assert_eq!(st.allocs.get(), allocs, "{from} -> {to} allocated");
+    if want < 2 {
+        let now = m.node_usage();
+        assert_eq!((now.leaves, now.internals), (nodes.leaves, nodes.internals));
+    }
+    assert_clean(st, m, model);
+}
+
+/// Each fast case on purpose: internal and leaf in place, tree ends, a
+/// shift up and down, a descent into the same leaf, a room move, and a
+/// single-leaf (small tier) root.
+fn rekey_fast_cases<C: Counting>()
+where
+    DMap<C>: Stats<DKey, DVal>,
+{
+    let (st, mut m, mut model) = spaced_map_in::<C>(60, 0, 0);
+    assert!(m.raw_parts().1 >= 1);
+    // Internal key, in place (keys are 8 apart).
+    let (_, root) = dleaves(&m);
+    expect_path(&st, &mut m, &mut model, root[0], root[0] + 3, 0);
+    // Tree ends.
+    let (min, max) = (
+        model.keys().next().unwrap().k,
+        model.keys().next_back().unwrap().k,
+    );
+    expect_path(&st, &mut m, &mut model, max, max + 1000, 0);
+    expect_path(&st, &mut m, &mut model, min, 1, 0);
+    // A leaf with at least 4 keys: shift up and down by one neighbour, then
+    // across it (found by the descent).
+    let (leaves, _) = dleaves(&m);
+    let l = leaves
+        .iter()
+        .find(|l| l.len() >= 4)
+        .expect("a leaf of 4")
+        .clone();
+    expect_path(&st, &mut m, &mut model, l[0], l[1] + 1, 1);
+    let (leaves, _) = dleaves(&m);
+    let l = leaves
+        .iter()
+        .find(|x| x.contains(&(l[1] + 1)))
+        .unwrap()
+        .clone();
+    let i = l.iter().position(|&k| k == l[1]).unwrap();
+    expect_path(&st, &mut m, &mut model, l[i], l[i - 1] - 1, 1);
+    let (leaves, _) = dleaves(&m);
+    let l = leaves.iter().find(|l| l.len() >= 4).unwrap().clone();
+    expect_path(&st, &mut m, &mut model, l[0], l[3] - 1, 1);
+    // Room: from a leaf into another leaf that has room, placed after its
+    // first key (so not next to the old slot).
+    let (leaves, _) = dleaves(&m);
+    let t = leaves
+        .iter()
+        .position(|l| l.len() < Plan::<DKey, DVal, C>::L_CAP && l.len() >= 2)
+        .expect("a leaf with room");
+    let s = if t == 0 { leaves.len() - 1 } else { 0 };
+    let src = leaves[s].clone();
+    expect_path(
+        &st,
+        &mut m,
+        &mut model,
+        src[src.len() / 2],
+        leaves[t][0] + 1,
+        2,
+    );
+    drop((m, model));
+    assert_eq!(st.live.get(), 0);
+
+    // A single small root leaf: in place and shifts.
+    let (st, mut m, mut model) = spaced_map_in::<C>(3, 0, 0);
+    assert_eq!(m.raw_parts().1, 0);
+    expect_path(&st, &mut m, &mut model, 108, 109, 0);
+    expect_path(&st, &mut m, &mut model, 100, 110, 1);
+    expect_path(&st, &mut m, &mut model, 116, 50, 1);
+    drop((m, model));
+    assert_eq!((st.live.get(), live_objs()), (0, 0));
+}
+
+#[test]
+fn miri_rekey_fast_cases() {
+    rekey_fast_cases::<Plain>();
+}
+
+#[test]
+fn miri_counted_rekey_fast_cases() {
+    rekey_fast_cases::<Counted>();
+}
+
+/// One comparison-counting step shared by `Ord` (`DKey`'s fuse) and the
+/// test's `new_cmp`.
+fn fuse_tick() {
+    CMP_FUSE.with(|f| match f.get() {
+        Some(0) => {
+            f.set(None);
+            panic!("cmp fuse");
+        }
+        Some(n) => f.set(Some(n - 1)),
+        None => {}
+    });
+}
+
+/// Panic injection at every comparison (`Ord` and `new_cmp`, before and
+/// after `f`) and in `f`, for re-keys of each shape, with and without a
+/// reservation in force: the map stays valid with exact counts, the old
+/// entry is back if `f` had not run and gone if it had, every key and value
+/// is dropped exactly once, and spares are exact. Returns how many
+/// injections fired after `f` (in the fast paths' `Ord` confirmation or
+/// later).
+#[allow(clippy::result_large_err)] // `DKey` is 128 B on purpose
+fn rekey_fast_panics<C: Counting>(n: u32, reserve: bool) -> usize
+where
+    DMap<C>: Stats<DKey, DVal>,
+{
+    let (_, proto, _) = spaced_map_in::<C>(n, 0, 0);
+    let keys: Vec<u32> = proto.iter().map(|(k, _)| k.k).collect();
+    drop(proto);
+    let mut after_f = 0;
+    let mut rng = adv_rng(u64::from(n));
+    let cases: Vec<(u32, u32)> = (0..keys.len())
+        .step_by(if cfg!(miri) { 3 } else { 1 })
+        .map(|r| (keys[r], rekey_target(&keys, r, &mut rng)))
+        .collect();
+    for (from, to) in cases {
+        for fuse in 0.. {
+            let (st, mut m, mut model) = spaced_map_in::<C>(n, 0, 0);
+            if reserve {
+                m.try_reserve(2).unwrap();
+            }
+            let called = Cell::new(false);
+            CMP_FUSE.with(|f| f.set(Some(fuse)));
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                m.try_replace_key(
+                    &DKey::mk(from),
+                    |k| {
+                        fuse_tick();
+                        to.cmp(&k.k)
+                    },
+                    |_, v| {
+                        called.set(true);
+                        (DKey::mk(to), v)
+                    },
+                )
+            }));
+            let fired = CMP_FUSE.with(|f| f.replace(None)).is_none();
+            match r {
+                Ok(res) => {
+                    assert!(!fired, "{from} -> {to}: fuse {fuse} fired without a panic");
+                    rekey_model(&mut model, from, to, res);
+                }
+                Err(_) => {
+                    assert!(fired);
+                    if called.get() {
+                        after_f += 1;
+                        model.remove(&DKey::mk(from));
+                    }
+                }
+            }
+            check(&m);
+            assert_same(&m, &model);
+            m.check_stats(&model);
+            let u = m.node_usage();
+            let pool = usize::from(m.reserve_armed());
+            assert_eq!(
+                st.live.get(),
+                u.leaves
+                    + u.internals
+                    + u.spare_leaves
+                    + u.spare_internals
+                    + u.spare_root_blocks
+                    + pool,
+                "{from} -> {to}: fuse {fuse}: node leak"
+            );
+            assert_eq!(live_objs(), 2 * (m.len() + model.len()));
+            let done = !fired;
+            drop((m, model));
+            assert_eq!(st.live.get(), 0);
+            assert_eq!(live_objs(), 0);
+            if done {
+                break;
+            }
+        }
+        // `f` itself panics, holding the old pair and a new key.
+        let (st, mut m, mut model) = spaced_map_in::<C>(n, 0, 0);
+        if reserve {
+            m.try_reserve(2).unwrap();
+        }
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            m.try_replace_key(
+                &DKey::mk(from),
+                |k| to.cmp(&k.k),
+                |k, v| {
+                    let _held = (k, v, DKey::mk(to));
+                    panic!("f")
+                },
+            )
+        }));
+        assert!(r.is_err());
+        model.remove(&DKey::mk(from));
+        check(&m);
+        assert_same(&m, &model);
+        m.check_stats(&model);
+        assert_eq!(live_objs(), 2 * (m.len() + model.len()));
+        drop((m, model));
+        assert_eq!((st.live.get(), live_objs()), (0, 0));
+    }
+    after_f
+}
+
+#[test]
+fn miri_rekey_fast_panics() {
+    sized(&[8], &[60, 200], |s| {
+        for &n in s {
+            assert!(rekey_fast_panics::<Plain>(n, false) > 0);
+            assert!(rekey_fast_panics::<Plain>(n, true) > 0);
+        }
+    });
+}
+
+#[test]
+fn miri_counted_rekey_fast_panics() {
+    sized(&[8], &[60, 200], |s| {
+        for &n in s {
+            assert!(rekey_fast_panics::<Counted>(n, false) > 0);
+            assert!(rekey_fast_panics::<Counted>(n, true) > 0);
+        }
+    });
+}
+
+/// `try_reserve(n)`, then `n` re-keys of every shape (fast and slow paths
+/// mixed) under a zero allocation budget: all succeed, and the fast paths
+/// take no spare.
+fn rekey_reserved<C: Counting>(sizes: &[u32], n_ops: usize) -> [usize; 4]
+where
+    DMap<C>: Stats<DKey, DVal>,
+{
+    let before = rekey_paths();
+    for &n in sizes {
+        for seed in 0..4u64 {
+            let (st, mut m, mut model) = spaced_map_in::<C>(n, 2, seed + 7);
+            let mut rng = adv_rng(seed * 31 + u64::from(n));
+            m.try_reserve(n_ops).unwrap();
+            let allocs = st.allocs.get();
+            st.budget.set(Some(0));
+            for _ in 0..n_ops {
+                let keys: Vec<u32> = model.keys().map(|k| k.k).collect();
+                let r = (rng() % keys.len() as u64) as usize;
+                let to = rekey_target(&keys, r, &mut rng);
+                let spares = spares_of(&m);
+                let p0 = rekey_paths();
+                let res = rescore_d(&mut m, keys[r], to, &Cell::new(false));
+                assert!(
+                    res.is_ok(),
+                    "{} -> {to}: refused under the reservation",
+                    keys[r]
+                );
+                if paths_since(p0)[3] == 0 && paths_since(p0)[2] == 0 {
+                    // In place or shift: no spare taken or given.
+                    assert_eq!(spares_of(&m), spares);
+                }
+                rekey_model(&mut model, keys[r], to, res);
+            }
+            st.budget.set(None);
+            assert_eq!(st.allocs.get(), allocs);
+            check(&m);
+            assert_same(&m, &model);
+            m.check_stats(&model);
+            m.release_reserve();
+            assert_clean(&st, &m, &model);
+            drop((m, model));
+            assert_eq!(st.live.get(), 0);
+        }
+    }
+    paths_since(before)
+}
+
+#[test]
+fn miri_rekey_fast_under_reserve() {
+    sized(&[5, 40], &[100, 800], |s| {
+        let p = rekey_reserved::<Plain>(s, if cfg!(miri) { 12 } else { 150 });
+        assert!(
+            p[0] + p[1] + p[2] > 0 && p[3] > 0,
+            "fast and slow mixed: {p:?}"
+        );
+        let p = rekey_reserved::<Counted>(s, if cfg!(miri) { 12 } else { 150 });
+        assert!(
+            p[0] + p[1] + p[2] > 0 && p[3] > 0,
+            "fast and slow mixed: {p:?}"
+        );
+    });
+}
