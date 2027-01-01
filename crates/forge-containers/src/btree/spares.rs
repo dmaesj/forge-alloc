@@ -56,6 +56,11 @@ impl Pool {
     fn tier_blocks(&self) -> usize {
         self.tiers.iter().filter(|t| t.is_some()).count()
     }
+
+    /// `true` if the pool holds a block for every tier in `mask`.
+    fn holds_tiers(&self, mask: u32) -> bool {
+        (0..MAX_TIERS).all(|i| mask & (1 << i) == 0 || self.tiers[i].is_some())
+    }
 }
 
 /// A tree's reservation: `None`, or the pool block (design §14.2).
@@ -93,14 +98,87 @@ pub(crate) struct Need {
 }
 
 /// `min(a, b, c)` for the per-level bound.
-fn min3(a: u128, b: u128, c: u128) -> u128 {
+#[inline(always)]
+fn min3<T: Ord>(a: T, b: T, c: T) -> T {
     a.min(b).min(c)
+}
+
+/// The largest `len + n` for which [`level_bounds`] may run in `u64`
+/// (design §18.1): every intermediate of [`level_bounds_narrow`] then fits.
+/// With `D = max(l_cap - l_min, i_cap - i_min, 3)`, the gap count
+/// `g = len + n + 1` must satisfy `g <= u64::MAX / D`.
+#[inline(always)]
+pub(crate) const fn narrow_max(
+    (l_cap, l_min): (usize, usize),
+    (i_cap, i_min): (usize, usize),
+) -> u64 {
+    let (dl, di) = ((l_cap - l_min) as u64, (i_cap - i_min) as u64);
+    let d = if dl > di { dl } else { di };
+    let d = if d > 3 { d } else { 3 };
+    u64::MAX / d - 1
 }
 
 /// Net node growth bound per level for `n` insertions into any tree with at
 /// most `len + n` elements (design §14.3): leaves, then the internal levels'
 /// sum. Pure arithmetic, O(height).
+///
+/// Bit-identical to [`level_bounds_wide`], the `u128` definition, for all
+/// inputs with `1 <= min < cap <= u32::MAX` on both levels. `len + n` up to
+/// [`narrow_max`] runs in `u64` (design §18.1); inlined with the `Plan`
+/// constants, every divisor is a compile-time constant, so the divisions
+/// become multiplies and shifts. Larger requests take the `u128` path.
+#[inline(always)]
 pub(crate) fn level_bounds(
+    len: usize,
+    n: usize,
+    leaf: (usize, usize),
+    internal: (usize, usize),
+) -> (usize, usize) {
+    match len.checked_add(n).map(u64::try_from) {
+        Some(Ok(big)) if big <= narrow_max(leaf, internal) => {
+            level_bounds_narrow(big, n as u64, leaf, internal)
+        }
+        _ => level_bounds_wide(len, n, leaf, internal),
+    }
+}
+
+/// [`level_bounds`] in `u64`, for `big = len + n <= narrow_max(..)`.
+/// The same formulas as [`level_bounds_wide`]; no intermediate overflows
+/// (design §18.1), so each result is the same integer.
+#[inline(always)]
+pub(crate) fn level_bounds_narrow(
+    big: u64,
+    n: u64,
+    (l_cap, l_min): (usize, usize),
+    (i_cap, i_min): (usize, usize),
+) -> (usize, usize) {
+    let (lc, lm, ic, im) = (l_cap as u64, l_min as u64, i_cap as u64, i_min as u64);
+    let gaps = big + 1;
+    let fmax0 = (gaps + lm) / (lm + 1);
+    let xmax0 = gaps * (lc - lm) / (lc + 1);
+    let b0 = min3(n, fmax0, (xmax0 + n + lm) / (lm + 1));
+    let mut internals: u64 = 0;
+    let mut fprev = fmax0;
+    loop {
+        let fmax = (fprev + im - 1) / (im + 1);
+        if fmax == 0 {
+            break;
+        }
+        let xmax = fprev * (ic - im) / (ic + 1);
+        internals += min3(n, fmax, (xmax + n + im - 1) / (im + 1));
+        fprev = fmax;
+    }
+    let clamp = |x: u64| usize::try_from(x).unwrap_or(usize::MAX);
+    (clamp(b0), clamp(internals))
+}
+
+/// The `u128` definition of [`level_bounds`] (design §14.3): never
+/// overflows, since `len + n < 2^65` and the caps are below `2^32`. The
+/// reference for the equivalence tests, and the fallback for requests past
+/// [`narrow_max`] (which no allocator could satisfy anyway).
+#[cold]
+#[inline(never)]
+pub(crate) fn level_bounds_wide(
     len: usize,
     n: usize,
     (l_cap, l_min): (usize, usize),
@@ -141,6 +219,7 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     }
 
     /// The spares `n` more insertions need from the current tree.
+    #[inline]
     pub(crate) fn spare_need(&self, n: usize) -> Need {
         if n == 0 {
             return Need {
@@ -224,7 +303,9 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     /// spares are a worst case for any keys: up to `additional` leaves, fewer
     /// internal nodes per level as the levels narrow, and never more nodes
     /// per level than a minimum-fill tree of `len + additional` elements has
-    /// (design §14.3, §14.6).
+    /// (design §14.3, §14.6). A call the spares already cover allocates
+    /// nothing and costs a few multiplies per level (design §18), so a
+    /// standing `try_reserve(1)` may be re-armed after every write.
     /// While spares are held, nodes freed by removals are kept as spares (up
     /// to the reserved count) and the root leaf does not shrink; call
     /// [`Self::release_reserve`] once the batch is done. Spares count in
@@ -253,6 +334,30 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
             return Ok(());
         }
         let need = self.spare_need(additional);
+        // Already covered (the standing-reservation case, design §18.2):
+        // the commit in `reserve_missing` would change nothing, since the
+        // targets are never below the counts and every held tier block
+        // already has its mask bit.
+        if let Some(cur) = self.spares.get() {
+            if cur.n_leaves >= need.leaves
+                && cur.n_internals >= need.internals
+                && (need.mask == 0 || cur.holds_tiers(need.mask))
+            {
+                debug_assert!(cur.t_leaves >= cur.n_leaves && cur.t_internals >= cur.n_internals);
+                debug_assert!(
+                    (0..MAX_TIERS).all(|i| cur.tiers[i].is_none() || cur.mask & (1 << i) != 0)
+                );
+                return Ok(());
+            }
+        }
+        self.reserve_missing(need)
+    }
+
+    /// The allocating part of [`Self::try_reserve`]: allocate what the pool
+    /// lacks for `need`, then commit it. Out of line, so the covered case
+    /// stays a short leaf function.
+    #[inline(never)]
+    fn reserve_missing(&mut self, need: Need) -> Result<(), AllocError> {
         let empty = Pool::EMPTY;
         let cur = self.spares.get().unwrap_or(&empty);
         let add_l = need.leaves.saturating_sub(cur.n_leaves);

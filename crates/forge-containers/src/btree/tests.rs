@@ -7172,6 +7172,158 @@ fn try_reserve_large_n_small_tree() {
     }
 }
 
+// ------------------------------------------------ level_bounds in u64 (B-9)
+
+/// `(leaf, internal)` `(cap, min)` pairs: the real plans of a spread of key
+/// sizes and both counting modes, plus synthetic extremes (smallest caps,
+/// `min = 1`, `min = cap - 1`, the `u16` cap limit).
+fn bound_caps() -> Vec<((usize, usize), (usize, usize))> {
+    fn plan<K, V, C: Counting>() -> ((usize, usize), (usize, usize)) {
+        (
+            (Plan::<K, V, C>::L_CAP, Plan::<K, V, C>::L_MIN),
+            (Plan::<K, V, C>::I_CAP, Plan::<K, V, C>::I_MIN),
+        )
+    }
+    vec![
+        plan::<u64, u64, Plain>(),
+        plan::<u64, u64, Counted>(),
+        plan::<[u64; 4], (), Plain>(),
+        plan::<[u64; 4], (), Counted>(),
+        plan::<u8, (), Plain>(),
+        plan::<(), (), Counted>(),
+        plan::<[u8; 1000], u64, Counted>(),
+        ((5, 2), (5, 2)),
+        ((2, 1), (3, 1)),
+        ((100, 1), (7, 6)),
+        ((7, 6), (100, 1)),
+        ((65_535, 32_767), (65_533, 32_766)),
+    ]
+}
+
+fn check_bounds(len: usize, n: usize, l: (usize, usize), i: (usize, usize)) {
+    assert_eq!(
+        super::map::spares::level_bounds(len, n, l, i),
+        super::map::spares::level_bounds_wide(len, n, l, i),
+        "len {len}, n {n}, leaf {l:?}, internal {i:?}"
+    );
+}
+
+/// The `u64` fast path of `level_bounds` is bit-identical to the `u128`
+/// definition (design §18.1) on a dense grid of small `len`, `n`.
+#[test]
+fn miri_level_bounds_narrow_matches_wide_grid() {
+    sized(&[12], &[400], |side| {
+        let side = side[0] as usize;
+        for (l, i) in bound_caps() {
+            for len in 0..side {
+                for n in 0..side {
+                    check_bounds(len, n, l, i);
+                }
+            }
+        }
+    });
+}
+
+/// The same at the edges: `len + n` at `narrow_max - 1`, `narrow_max` and
+/// `narrow_max + 1` (the narrow path called directly at the limit, where a
+/// debug build would trap on overflow), near `usize::MAX`, and random
+/// values of every magnitude.
+#[test]
+fn miri_level_bounds_narrow_matches_wide_edges() {
+    use super::map::spares::{level_bounds_narrow, level_bounds_wide, narrow_max};
+    let rounds = if cfg!(miri) { 200 } else { 200_000 };
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rnd = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let m = usize::MAX;
+    for (l, i) in bound_caps() {
+        let b = narrow_max(l, i);
+        for big in [b - 1, b, b + 1] {
+            let Ok(big) = usize::try_from(big) else {
+                continue;
+            };
+            for n in [0, 1, 2, big / 3, big / 2, big - 1, big] {
+                check_bounds(big - n, n, l, i);
+            }
+        }
+        // At the limit itself, the narrow path directly: the largest
+        // intermediates are at `n = big` (len 0) and `n = 0`.
+        for n in [0, 1, b / 2, b] {
+            let (lb, ib) = level_bounds_narrow(b, n, l, i);
+            if let (Ok(bu), Ok(nu)) = (usize::try_from(b), usize::try_from(n)) {
+                assert_eq!((lb, ib), level_bounds_wide(bu - nu, nu, l, i));
+            }
+        }
+        for (len, n) in [
+            (m, 0),
+            (m, 1),
+            (m - 1, 1),
+            (0, m),
+            (1, m),
+            (m, m),
+            (m / 2, m / 2),
+            (m / 2, m / 2 + 1),
+            (m / 2 + 1, m / 2 + 1),
+        ] {
+            check_bounds(len, n, l, i);
+        }
+        for _ in 0..rounds {
+            // A random magnitude for each operand, so small, mid and
+            // full-width values all occur.
+            let len = (rnd() >> (rnd() % 64)) as usize;
+            let n = (rnd() >> (rnd() % 64)) as usize;
+            check_bounds(len, n, l, i);
+            let s = (rnd() % 32) as usize;
+            let n2 = (rnd() % 64) as usize;
+            let len2 = usize::try_from(b)
+                .unwrap_or(m)
+                .saturating_sub(n2)
+                .wrapping_add(s)
+                .wrapping_sub(16);
+            check_bounds(len2, n2, l, i);
+        }
+    }
+}
+
+/// The standing-reservation shape (design §18.2): a `try_reserve(1)` re-armed
+/// after every insert or removal. Each re-arm allocates exactly what a fresh
+/// reservation from the same tree would lack, and an already-satisfied call
+/// allocates nothing and leaves the pool as it was.
+#[test]
+fn miri_try_reserve_standing_one() {
+    sized(&[60], &[3000], |steps| {
+        let steps = steps[0] as u64;
+        let (st, a) = test_alloc();
+        let mut s = BTreeSet::<[u64; 4], _, Counted>::new_in(a);
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        for step in 0..steps {
+            s.try_reserve(1).unwrap();
+            let (allocs, spares) = (st.allocs.get(), spares_of(s.as_map()));
+            s.try_reserve(1).unwrap();
+            assert_eq!((st.allocs.get(), spares_of(s.as_map())), (allocs, spares));
+            // What a reservation of 1 needs is what the pool holds at least.
+            let need = s.as_map().spare_need(1);
+            assert!(spares.0 >= need.leaves && spares.1 >= need.internals);
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            st.budget.set(Some(0));
+            if step % 4 == 3 && !s.is_empty() {
+                let k = *s.iter().nth((x % s.len() as u64) as usize).unwrap();
+                assert!(s.remove(&k));
+            } else {
+                s.insert([x % 100_000, step, 0, 0]).expect("reserved");
+            }
+            st.budget.set(None);
+            assert_exact(&st, s.as_map());
+        }
+    });
+}
+
 /// A map whose leaves are all full except the right-spine one, and the
 /// first keys of the full leaves (an insertion after one of them splits it).
 fn full_leaves_map<C: Counting>(

@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet as StdSet;
 
-use forge_containers::btree::{BTreeSet, Counting, Global};
+use forge_containers::btree::{BTreeSet, Counted, Counting, Global};
 
 /// 32 B: the score, the member length, up to 23 member bytes.
 #[derive(Clone, Copy, Debug)]
@@ -255,4 +255,70 @@ pub fn random_duration<C: Counting>(n: usize, method: Method, ops: u64) -> std::
     let d = t.elapsed();
     assert_eq!(w.set.len(), n);
     d
+}
+
+// ------------------------------------------------ standing reservation (B-9)
+
+/// Determ's expiry-tree shape (BTREE.md §18): a 10k-member Counted ZKey set
+/// with a standing `try_reserve(1)`, re-armed on every write.
+fn armed_set(n: usize) -> BTreeSet<ZKey, Global, Counted> {
+    let mut s = BTreeSet::<ZKey, Global, Counted>::default();
+    for r in 0..n as u64 {
+        assert!(s.insert(ZKey::new(r as f64 * GAP, r)).unwrap());
+    }
+    s.try_reserve(1).unwrap();
+    s
+}
+
+/// Time of `ops` calls of `try_reserve(1)` on an armed `n`-member set:
+/// the already-satisfied case (setup untimed).
+pub fn reserve_armed_duration(n: usize, ops: u64) -> std::time::Duration {
+    let mut s = armed_set(n);
+    let t = std::time::Instant::now();
+    for _ in 0..ops {
+        std::hint::black_box(&mut s).try_reserve(1).unwrap();
+    }
+    let d = t.elapsed();
+    assert_eq!(s.len(), n);
+    d
+}
+
+/// Time of `ops` rounds of `try_reserve(1)` then one insert of a fresh
+/// random-score member, starting from an armed `n`-member set; rebuilt
+/// (untimed) every `n` inserts, so the set stays between `n` and `2n`.
+pub fn reserve_insert_duration(n: usize, ops: u64) -> std::time::Duration {
+    let mut x = 0x2545_f491_4f6c_dd1d_u64;
+    let mut total = std::time::Duration::ZERO;
+    let mut done = 0;
+    while done < ops {
+        let mut s = armed_set(n);
+        let chunk = (ops - done).min(n as u64);
+        let t = std::time::Instant::now();
+        for i in 0..chunk {
+            s.try_reserve(1).unwrap();
+            // Odd ids: disjoint from the initial members.
+            let k = ZKey::new(
+                (xorshift(&mut x) % ((n as u64) << 39)) as f64,
+                2 * i + 1 + (1 << 40),
+            );
+            std::hint::black_box(s.insert(k).unwrap());
+        }
+        total += t.elapsed();
+        done += chunk;
+    }
+    total
+}
+
+/// Time of `ops` rounds of `try_reserve(additional)` on a fresh empty
+/// Counted ZKey set, including the set's drop (which frees the spares).
+pub fn reserve_empty_duration(additional: usize, ops: u64) -> std::time::Duration {
+    let t = std::time::Instant::now();
+    for _ in 0..ops {
+        let mut s = BTreeSet::<ZKey, Global, Counted>::default();
+        std::hint::black_box(&mut s)
+            .try_reserve(additional)
+            .unwrap();
+        drop(std::hint::black_box(s));
+    }
+    t.elapsed()
 }

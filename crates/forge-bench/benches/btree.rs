@@ -263,5 +263,22 @@ fn rekey_10k(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, maps, churn, rescore, rekey_10k);
+/// Determ's expiry-tree shape (BTREE.md §18): `try_reserve(1)` on an armed
+/// 10k-member Counted ZKey set (already satisfied), the same plus one
+/// insert, and `try_reserve(100)` on an empty set (with its drop).
+fn reserve_10k(c: &mut Criterion) {
+    let mut g = c.benchmark_group("btree/reserve_10k");
+    g.bench_function("armed_reserve_1", |b| {
+        b.iter_custom(|iters| zkey::reserve_armed_duration(10_000, iters))
+    });
+    g.bench_function("reserve_1_insert", |b| {
+        b.iter_custom(|iters| zkey::reserve_insert_duration(10_000, iters))
+    });
+    g.bench_function("empty_reserve_100", |b| {
+        b.iter_custom(|iters| zkey::reserve_empty_duration(100, iters))
+    });
+    g.finish();
+}
+
+criterion_group!(benches, maps, churn, rescore, rekey_10k, reserve_10k);
 criterion_main!(benches);

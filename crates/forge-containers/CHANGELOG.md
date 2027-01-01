@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2027-01-01
+
+### Changed
+
+- `BTreeMap::try_reserve` / `BTreeSet::try_reserve` are cheap when the
+  spares already cover the request (milestone B-9, `docs/design/BTREE.md`
+  §18). This is the standing-reservation case, where `try_reserve(1)` is
+  called again after every write.
+  - The §14.3 bound is now computed in `u64`, with the plan's capacities as
+    compile-time divisors, so the divisions become multiplies and shifts.
+    It falls back to the unchanged `u128` code only for `len + n` past
+    about `u64::MAX / 8`, requests that fail anyway. The result is
+    bit-identical for every input.
+  - A covered call returns before the allocating part, which is now out
+    of line.
+
+  The contract, the bound and the spares held are unchanged. On a
+  10k-member Counted ZKey set:
+  - an armed `try_reserve(1)`: 116–125 to 13 ns;
+  - `try_reserve(1)` plus one insert: 239–258 to 133–134 ns.
+
+### Added
+
+- forge-bench: the `btree/reserve_10k` criterion group and `btree_report
+  only=reserve`: an armed `try_reserve(1)`, the same plus one insert, and
+  `try_reserve(100)` on an empty set.
+
 ## [0.2.2] - 2026-12-31
 
 ### Changed

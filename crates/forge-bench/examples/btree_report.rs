@@ -288,6 +288,10 @@ fn main() {
         rekey();
         return;
     }
+    if arg("only=").as_deref() == Some("reserve") {
+        reserve();
+        return;
+    }
     let custom: Vec<usize> = arg("sizes=")
         .map(|s| {
             s.split(',')
@@ -320,6 +324,7 @@ fn main() {
     churn(&heap);
     rescore();
     rekey();
+    reserve();
     shape(sizes);
 }
 
@@ -608,6 +613,35 @@ fn rekey() {
             };
             println!("| {w} | {m:?} | {bp:.1} | {bc} |");
         }
+    }
+    println!();
+}
+
+// ---------------------------------------------------------------- reserve
+
+/// Determ's expiry-tree shape (BTREE.md §18): a standing `try_reserve(1)`
+/// on a 10k-member Counted ZKey set, re-armed on every write.
+fn reserve() {
+    println!("## Standing reservation, 10k-member Counted ZKey set, Global\n");
+    println!("| workload | ns/op |");
+    println!("|---|---|");
+    type Timer = fn(u64) -> std::time::Duration;
+    let cases: [(&str, u64, Timer); 3] = [
+        ("try_reserve(1), already armed", 20_000_000, |o| {
+            zkey::reserve_armed_duration(10_000, o)
+        }),
+        ("try_reserve(1) + insert", 2_000_000, |o| {
+            zkey::reserve_insert_duration(10_000, o)
+        }),
+        ("try_reserve(100) on an empty set (+ drop)", 200_000, |o| {
+            zkey::reserve_empty_duration(100, o)
+        }),
+    ];
+    for (w, ops, f) in cases {
+        let best = (0..5)
+            .map(|_| f(ops).as_nanos() as f64 / ops as f64)
+            .fold(f64::INFINITY, f64::min);
+        println!("| {w} | {best:.1} |");
     }
     println!();
 }

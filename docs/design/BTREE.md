@@ -1,4 +1,4 @@
-# Design: fallible, allocator-parametric `BTreeMap` / `BTreeSet` (forge-containers 0.2.2)
+# Design: fallible, allocator-parametric `BTreeMap` / `BTreeSet` (forge-containers 0.2.3)
 
 Status: **r1, 2026-12-30: reviewed by Determ; D1-D3 accepted, Q3-Q15
 answered (§16, binding); B-2 (plain map/set core) implemented 2026-12-30, notes in §13.1, pending adversarial review.** Consumer:
@@ -862,6 +862,7 @@ re-review until only low findings).
 | B-6 | Benchmarks + gates incl. the 1/3/10-member churn report, Counted ≤ 1.08x Plain reported with ZKey Counted tree height and node count at 1k/100k/1M (§13.4), re-score bench (ZINCRBY on 1k members: `try_replace_key` vs remove + insert, §13.3), 1024 B target evaluation for large zsets, fuzz target, rustdoc/README/CHANGELOG, forge-containers 0.2.0 (full CI sequence locally before push, including `cargo doc -D warnings`). Done, results and the gate misses in §13.7; the fuzz target is deferred. |
 | B-7 | Bulk reservation for all-or-nothing multi-member commands: `try_reserve(n)` / `release_reserve()` on map and set, spares held in the tree, forge-containers 0.2.1. Design, bound and proof in §14. |
 | B-8 | Re-key fast paths for `try_replace_key` / `try_replace`: in place, shift within the leaf, insert into another leaf with room; Determ ZINCRBY bench; forge-containers 0.2.2. Design and numbers in §17. |
+| B-9 | Cheap `try_reserve` when the spares already cover the request: `level_bounds` in `u64` with constant divisors, an inlined covered check; Determ standing-reservation bench; forge-containers 0.2.3. Design, proof and numbers in §18. |
 
 ### 13.1 B-2 implementation notes (2026-12-30)
 
@@ -2125,3 +2126,145 @@ Against the target:
   (in place, both probe shifts, the descent shift, room) is caught. Before
   this test, dropping one neighbour of a probe shift or of a descent
   shift went unnoticed (B-8 review).
+
+## 18. Cheap `try_reserve` when already covered (B-9)
+
+**Problem.** Determ keeps a standing `try_reserve(1)` on an expiry tree and
+calls it again after every write, so nearly every call finds the spares
+already sufficient. Each call still cost about 0.3 µs on their machine
+(+8 % CPU on SET EX), with `__udivti3` in the profile: `spare_need`
+evaluated the §14.3 bound in `u128`, a loop of 128-bit divisions per level,
+before finding that nothing was missing. Target: a covered call costs a
+few tens of ns at most, the uncovered path gets cheaper too, and the bound
+is unchanged, bit for bit.
+
+### 18.1 `level_bounds` in `u64`
+
+`level_bounds(len, n, leaf, internal)` (`btree/spares.rs`) now takes a
+`u64` path when `big = len + n` does not overflow and
+`big <= narrow_max(leaf, internal)`, and otherwise calls the unchanged
+`u128` code (`level_bounds_wide`, `#[cold]`, out of line). The `u64` path
+runs the same formulas on the same integers, so if no intermediate
+overflows, each result is the same number, and the final clamp to
+`usize` is the same too.
+
+**The limit.** Let `g = big + 1` (the gap count `F_-1`), `dl = l_cap -
+l_min`, `di = i_cap - i_min`, `D = max(dl, di, 3)`, and
+`narrow_max = u64::MAX / D - 1`, so `big <= narrow_max` gives
+`g <= u64::MAX / D`. The domain is `1 <= min < cap <= u32::MAX` on both
+levels (the plans have `cap <= u16::MAX` and `min >= 2`). Then:
+
+- `g * dl` and `fprev * di` are at most `g * D <= u64::MAX`, given
+  `fprev <= g` (below).
+- Every sum is below `2g + 2^32`: `gaps + l_min`, `xmax0 + n + l_min`
+  (`xmax0 = g * dl / (l_cap + 1) < g`, `n < g`), `fprev + i_min - 1`,
+  `xmax + n + i_min - 1` (`xmax < fprev <= g`). Since `D >= 3`,
+  `2g <= 2 * u64::MAX / 3`, and `2g + 2^32` fits.
+- `fmax0 = (g + l_min) / (l_min + 1) <= g` for `g >= 1`.
+  Each internal level has `fmax_j = (f + i_min - 1) / (i_min + 1)` with
+  `f = fmax_{j-1}`. It is at least 1 only if `f >= 2`. For `f >= 2` and
+  `i_min >= 1`, `fmax_j <= f / 2`: `2(f + i_min - 1) <= f (i_min + 1)`
+  rearranges to `f (i_min - 1) >= 2 (i_min - 1)`. So `fprev <= g` at every
+  level, and the running sum `internals <= sum_{j>=1} fmax_j < fmax0 <= g`.
+
+So nothing overflows below the limit. The tests check the limit itself
+in a debug build, where an overflow would trap: `level_bounds_narrow` is
+called at `big = narrow_max` with `n = big`, where the sums are largest.
+For the ZKey Counted plan, `D` is 8 and the limit is about `2^61`. On
+32-bit targets, `len + n < 2^33` always takes the `u64` path. A request
+past the limit needs far more spare leaves than fit in `isize::MAX` bytes, so it fails the
+`isize::MAX` byte check anyway. Only such requests pay for `u128`.
+
+**Constant divisors.** `level_bounds` and the `u64` body are
+`#[inline(always)]`, and `spare_need` is `#[inline]`. `spare_need` passes
+the `Plan::<K, V, C>` constants, so after monomorphization every divisor
+(`l_min + 1`, `l_cap + 1`, `i_min + 1`, `i_cap + 1`) and `narrow_max` are
+compile-time constants. LLVM turns the divisions into multiply-high and
+shift. `narrow_max` is a `const fn` and folds to an immediate.
+
+### 18.2 Covered check
+
+`try_reserve` is now a short front: `additional == 0` → `Ok`; compute
+`spare_need`; if a pool exists and
+`n_leaves >= need.leaves && n_internals >= need.internals` and every tier
+in `need.mask` has a block, return `Ok`. Otherwise it calls
+`reserve_missing` (`#[inline(never)]`), the old body unchanged. The early
+`Ok` is exactly what the old body did in this case. It allocated nothing
+(every `add_*` is 0). The commit then changed nothing: `t = max(t, n)`
+is a no-op, because a target is never below its count (counts only grow
+up to the target in `give_back_*`, and `try_reserve` raises the target
+to the count). The mask update is a no-op too, because a tier block is
+put in the pool only by `try_reserve`, which sets its bit, or by
+`give_back_leaf`, which requires the bit. Debug builds assert both. An
+unarmed tree never takes the early exit: `need.leaves >= 1` for `n >= 1`.
+
+**Why no looser early exit.** The suggested cheap over-approximation
+(`n + 1` leaves, and `n` per possible level for internals) would only help
+when the pool is well above the exact need. A standing `try_reserve(1)`
+holds exactly the need (one leaf, one internal per level), so the loose
+bound would never pass, and the exact bound now costs a few multiplies
+per level. Not added.
+
+**Public query.** Not added. Determ offered to call an "is the pool
+sufficient for `n` more" query instead. It would run the same check as
+the covered path, so it could save only the call overhead, a few ns.
+`try_reserve(n)` on a covered pool is now that query, plus its guarantee.
+
+### 18.3 Evidence: the divisions are gone
+
+`cargo rustc -p forge-bench --example btree_report --release -- --emit asm`
+(1.101, x86-64 Windows), the monomorphized
+`BTreeMap<ZKey, (), _, Counted>::try_reserve`:
+
+- 0 `div` / `idiv` instructions and no `__udivti3` call. The internal
+  level loop is `mul` by `0xCCCC_CCCC_CCCC_CCCD` and `0x2E8B_A2E8_BA2E_8BA3`
+  with shifts: the reciprocals of 5 and 11, that is `i_min + 1` and
+  `i_cap + 1` for `I_CAP = 10`, `I_MIN = 4`. The leaf divisors
+  (`L_CAP = 15`, `L_MIN = 7`: 8 and 16) are powers of two, so they are
+  plain shifts.
+- `narrow_max` is the immediate `2305843009213693950` (`u64::MAX / 8 - 1`).
+- The only calls are `level_bounds_wide` (past the limit),
+  `Pool::holds_tiers` (only when `need.mask != 0`) and `reserve_missing`.
+  The front's frame is 6 pushes and 72 B. With the allocating body inline (as in 0.2.2)
+  the function had an 840 B frame and saved XMM registers.
+
+### 18.4 Numbers
+
+`btree_report only=reserve` (min of 5 runs; Windows, x86-64, Global). Each
+range spans two separate runs; the first "after" row was 13.3 in both:
+
+| workload (10k-member Counted ZKey set) | before (0.2.2) | after (0.2.3) |
+|---|---|---|
+| `try_reserve(1)`, already armed | 115.6–124.8 | 13.3 |
+| `try_reserve(1)` + one random insert | 238.9–258.0 | 132.6–134.4 |
+| `try_reserve(100)` on an empty set (+ drop) | 941–1064 | 917–938 |
+
+The first row is Determ's standing case: about 9× faster. With the `u64`
+path alone it was 24.4 ns; splitting the allocating body out of line
+brought it to 13.3. The second row is the armed write: the insert takes
+a spare, and the re-arm allocates one leaf and computes the bound.
+`try_reserve(100)` from empty is dominated by its roughly 20 allocations
+and frees.
+
+### 18.5 Tests
+
+- `miri_level_bounds_narrow_matches_wide_grid`: `level_bounds` (the
+  dispatcher) equals `level_bounds_wide` for every `len, n < 400` (12 under
+  Miri; the Miri grid also runs natively) on 12 cap pairs: the real plans
+  of 1 B, 8 B, 32 B, ZST and 1008 B slots, Plain and Counted, and synthetic
+  extremes: `(2, 1)`, `min = 1`, `min = cap - 1`, and caps at the `u16`
+  limit.
+- `miri_level_bounds_narrow_matches_wide_edges`: for each pair, `len + n`
+  at `narrow_max - 1`, `narrow_max` and `narrow_max + 1`, split 7 ways
+  between `len` and `n`. The `u64` body is also called directly at the
+  limit. The test covers `len`, `n` and both near `usize::MAX`, 200 000
+  random pairs of random magnitude, and random pairs within ±16 of the
+  limit (200 each under Miri).
+- `miri_try_reserve_standing_one`: a Counted `[u64; 4]` set re-arms
+  `try_reserve(1)` after every insert or removal, 3000 steps (60 under
+  Miri). A repeat call allocates nothing and leaves the spares unchanged;
+  the pool covers `spare_need(1)`; each insert succeeds under a zero
+  allocation budget; live blocks and `heap_bytes` are exact.
+- The existing `try_reserve` tests all pass unchanged. They cover the
+  idempotence, the covered paths, fault injection, overflow and the
+  worst-case sweeps.

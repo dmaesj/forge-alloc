@@ -22,7 +22,7 @@ mod bulk;
 #[path = "rekey.rs"]
 pub(crate) mod rekey;
 #[path = "spares.rs"]
-mod spares;
+pub(crate) mod spares;
 
 use spares::Spares;
 
