@@ -70,8 +70,12 @@ impl<'a, K: Ord, V, A: Allocator, C: Counting> Entry<'a, K, V, A, C> {
     /// Run `f` on the value if the key is present.
     #[must_use]
     pub fn and_modify<F: FnOnce(&mut V)>(mut self, f: F) -> Self {
-        if let Entry::Occupied(e) = &mut self {
-            f(e.get_mut());
+        match &mut self {
+            Entry::Occupied(e) => f(e.get_mut()),
+            // Drop the unused `f` while `self` is a local: a capture whose
+            // `Drop` unwinds at the return would leak the entry's key
+            // (rust-lang/rust#47949).
+            Entry::Vacant(_) => drop(f),
         }
         self
     }
@@ -163,7 +167,13 @@ impl<'a, K: Ord, V, A: Allocator, C: Counting> VacantEntry<'a, K, V, A, C> {
         let Self { map, key, at } = self;
         let res = match map.reserve_for(at) {
             Ok(r) => r,
-            Err(_) => return Err(InsertError::new(key)),
+            Err(_) => {
+                // `f` never runs: drop it while `key` is a local, so a
+                // capture whose `Drop` unwinds does not leak the key
+                // (rust-lang/rust#47949).
+                drop(f);
+                return Err(InsertError::new(key));
+            }
         };
         // The guard gives the reserved nodes back if `f` panics: to the
         // spares of a reservation in force (design §14), which may have

@@ -1554,6 +1554,9 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
         // With the map repaired, and `out` still a local so that it is
         // dropped (not leaked, rust-lang/rust#47949) if `K::drop` unwinds.
         drop(dead_key);
+        // The same for `new_cmp`: a parameter is dropped after the return
+        // value is built, so a capture whose `Drop` unwinds would leak `out`.
+        drop(new_cmp);
         out
     }
 

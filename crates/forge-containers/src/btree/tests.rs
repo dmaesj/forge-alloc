@@ -7677,6 +7677,77 @@ fn miri_unwinding_key_drop_leaks_no_value() {
     }
 }
 
+/// B-7 final review: the same leak through a closure parameter. A closure
+/// that is not called (or not consumed) is dropped after the return value
+/// is built; if a capture's `Drop` unwinds there, the value being returned
+/// leaks (rust-lang/rust#47949). Sites: `try_replace_key`'s `new_cmp` on a
+/// collision (the displaced value), `or_insert_with` refused (the key in the
+/// error), `and_modify` on a vacant entry (the entry's key).
+#[test]
+fn miri_unwinding_closure_drop_leaks_nothing() {
+    for site in 0..3 {
+        let (st, a) = test_alloc();
+        let mut m = PMap::<15, Plain>::new_in(a);
+        let n = if site == 1 { 0 } else { 20 };
+        for i in 0..n {
+            m.insert(Pk::mk(i), Pv::of(u64::from(i))).unwrap();
+        }
+        let cap = Pk::<15>::mk(99);
+        let panicked = unwinds(|| match site {
+            0 => {
+                // Move 3 onto 7: `dead_key` drops first (fuse 1 -> 0), then
+                // `new_cmp`'s capture unwinds.
+                let _ = m.try_replace_key(
+                    &Pk::mk(3),
+                    move |x| {
+                        std::hint::black_box(&cap);
+                        7.cmp(&x.0)
+                    },
+                    |k, v| {
+                        drop(k);
+                        let nk = Pk::mk(7);
+                        pk_fuses(None, Some(1));
+                        (nk, v)
+                    },
+                );
+            }
+            1 => {
+                st.budget.set(Some(0));
+                let e = m.entry(Pk::mk(1));
+                pk_fuses(None, Some(0));
+                let _ = e.or_insert_with(move || {
+                    std::hint::black_box(&cap);
+                    Pv::of(1)
+                });
+            }
+            _ => {
+                let e = m.entry(Pk::mk(50));
+                pk_fuses(None, Some(0));
+                drop(e.and_modify(move |_| {
+                    std::hint::black_box(&cap);
+                }));
+            }
+        });
+        pk_disarm();
+        st.budget.set(None);
+        assert!(panicked, "site {site} did not unwind");
+        let len = match site {
+            0 => 19,
+            1 => 0,
+            _ => 20,
+        };
+        assert_eq!(m.len(), len, "site {site}");
+        if site == 0 {
+            assert_eq!(pval(&m, 7), Some(3));
+        }
+        check(&m);
+        assert_eq!(pk_live(), 2 * m.len(), "site {site}: leaked");
+        drop(m);
+        assert_eq!(st.live.get(), 0);
+        assert_eq!(pk_live(), 0, "site {site}");
+    }
+}
+
 /// [`reserve_fuzz`] with every covered call also run in a panicking
 /// variant: `Ord` and element `Drop` unwinding at a random point, value
 /// closures, `Default`, `new_cmp`, re-key closures, guard searches and

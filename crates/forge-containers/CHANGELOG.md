@@ -46,10 +46,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A key `Drop` that panicked as a call returned leaked the value being
   returned (rustc does not drop a return value when a later local's drop
   unwinds, rust-lang/rust#47949): `remove` (map, `OccupiedEntry`,
-  `ReservedInsert`), `insert` onto a present key (map and guard), the
-  `try_replace_key` collision, and the refused pair of `try_extend` (map and
-  set) when dropping the rest of the iterator panicked. The unused key is now
-  dropped while the result is still a local.
+  `ReservedInsert`), `insert` onto a present key (map and `ReservedInsert`),
+  the `try_replace_key` collision, and the refused pair of `try_extend` (map
+  and set) when dropping the rest of the iterator panicked. The same leak
+  through an unused closure whose captures' `Drop` panicked: `new_cmp` of a
+  `try_replace_key` collision or refusal (the value or pair being returned),
+  `or_insert_with` / `or_insert_with_key` when the allocation
+  was refused (the key in the error), and `and_modify` on a vacant entry (the
+  entry's key). The unused key, the rest of the iterator or the closure is
+  now dropped while the result is still a local.
 
 ## [0.2.0] - 2026-12-31
 
