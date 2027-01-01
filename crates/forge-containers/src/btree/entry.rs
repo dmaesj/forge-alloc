@@ -172,7 +172,7 @@ impl<'a, K: Ord, V, A: Allocator, C: Counting> VacantEntry<'a, K, V, A, C> {
         // SAFETY: as in `insert`; `f` could not touch the map (it is
         // exclusively borrowed by this entry).
         let (n, i) = unsafe { map.insert_reserved(self.at, self.key, value, &mut res) };
-        res.release::<K, V, C, A>(map.allocator());
+        map.recycle_reserve(&mut res);
         // SAFETY: as in `insert`.
         Ok(unsafe { &mut *Slots::<K, V>::val(n, i) })
     }

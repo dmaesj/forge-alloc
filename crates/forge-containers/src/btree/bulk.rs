@@ -205,7 +205,7 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     /// # Safety
     /// `n` is a live node of level `h`, already unlinked from the tree or
     /// about to be.
-    unsafe fn free_subtree(&self, n: NodePtr, h: usize) {
+    unsafe fn free_subtree(&mut self, n: NodePtr, h: usize) {
         // SAFETY: caller; recursion depth is the height.
         unsafe {
             if h == 0 {

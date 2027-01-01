@@ -1,17 +1,17 @@
-# Design: fallible, allocator-parametric `BTreeMap` / `BTreeSet` (forge-containers 0.2.0)
+# Design: fallible, allocator-parametric `BTreeMap` / `BTreeSet` (forge-containers 0.2.1)
 
 Status: **r1, 2026-12-30: reviewed by Determ; D1-D3 accepted, Q3-Q15
-answered (§15, binding); B-2 (plain map/set core) implemented 2026-12-30, notes in §13.1, pending adversarial review.** Consumer:
+answered (§16, binding); B-2 (plain map/set core) implemented 2026-12-30, notes in §13.1, pending adversarial review.** Consumer:
 Determ / determ-kv (zset, expiry, WATCH, streams), determ-cache.
 Supersedes: `docs/design/BTREE_API_SUBSET_DETERM.md` (2026-12-29). Where the
-two disagree, **this document wins**; §14 lists every difference.
+two disagree, **this document wins**; §15 lists every difference.
 
 Conventions: "height" `h` = number of internal levels above the leaves (a
 tree whose root is a leaf has `h = 0`; a tree has `h + 1` levels). Sizes are
 for 64-bit targets. "Class" = a `SpanHeap` size class
 (`crates/forge-alloc/src/layout/span_heap/class.rs`). Every point where this
 design departs from the agreed spec is tagged **[D#]**; every point Determ
-decided is cited as "Determ Q#"; the answers are collected in §15.
+decided is cited as "Determ Q#"; the answers are collected in §16.
 
 ---
 
@@ -860,6 +860,7 @@ re-review until only low findings).
 | B-4 | `Counted`: count maintenance, `rank` (lower bound), `index_of`, `nth`, `nth_mut`, `range_by_index`, `count_range`, `drain_range_by_index`; model tests vs indices. |
 | B-5 | Small-leaf tiers (growth on insert, best-effort shrink on removal, §4.3), append split, bulk `drain_range` by tree split (§13.3), class-landing test (§4.5), search tuning by benchmark. |
 | B-6 | Benchmarks + gates incl. the 1/3/10-member churn report, Counted ≤ 1.08x Plain reported with ZKey Counted tree height and node count at 1k/100k/1M (§13.4), re-score bench (ZINCRBY on 1k members: `try_replace_key` vs remove + insert, §13.3), 1024 B target evaluation for large zsets, fuzz target, rustdoc/README/CHANGELOG, forge-containers 0.2.0 (full CI sequence locally before push, including `cargo doc -D warnings`). Done, results and the gate misses in §13.7; the fuzz target is deferred. |
+| B-7 | Bulk reservation for all-or-nothing multi-member commands: `try_reserve(n)` / `release_reserve()` on map and set, spares held in the tree, forge-containers 0.2.1. Design, bound and proof in §14. |
 
 ### 13.1 B-2 implementation notes (2026-12-30)
 
@@ -867,7 +868,7 @@ Code: `crates/forge-containers/src/btree/` (`node.rs` raw layout and slot
 primitives, `map.rs`, `set.rs`, `entry.rs`, `tests.rs`). As designed, with
 these specifics:
 
-- `height` is a `usize` (the struct is still 3 words with a ZST allocator).
+- `height` is a `usize` (the struct was 3 words with a ZST allocator; 4 since the §14 spare-pool pointer).
 - Internal nodes record `cap = I_CAP` in the header, so value and edge offsets
   come from the header alone and do not depend on `C`; the public iterators
   (B-3) can therefore be generic over `K, V` only.
@@ -1597,7 +1598,280 @@ The B-6 review also added
   1.04-1.10x).
 
 
-## 14. Reconciliation with `BTREE_API_SUBSET_DETERM.md`
+## 14. Bulk reservation (B-7)
+
+**Problem.** A multi-member ZADD / ZINCRBY stages its members, then
+applies them. Today member k can hit `AllocError` after members
+`0..k-1` were applied. Determ needs a reserve step that can fail, then a
+commit that cannot.
+
+### 14.1 API
+
+```rust
+impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocError>;
+    pub fn release_reserve(&mut self);
+}
+// BTreeSet: the same two methods.
+```
+
+- **Guarantee.** After `try_reserve(n)` returns `Ok`, the next `n`
+  insertion calls cannot fail for lack of memory. Insertion calls are:
+  `insert` (map and set), `VacantEntry::insert` and the `Entry::or_*`
+  family, `BTreeSet::replace`, `try_replace_key` / `BTreeSet::try_replace`.
+  This covers small root-leaf tier growth, leaf and internal splits and
+  height growth, on Plain and Counted trees. Removals and lookups may be
+  interleaved freely (14.4); they never consume the guarantee.
+- **Ensure-at-least, idempotent.** `try_reserve(n)` means "make sure the
+  spares cover `n` further insertions from the tree as it is now". It
+  computes the requirement `R(len, n)` per node kind (14.3) and allocates
+  only the shortfall against the spares already held. Calling it twice in
+  a row allocates nothing the second time; `try_reserve(a)` then
+  `try_reserve(b)` covers `max(a, b)`. It never frees spares (like
+  `Vec::reserve`, it never shrinks). `try_reserve(0)` does nothing.
+- **Err is transactional.** On `Err` the blocks this call allocated are
+  freed and the spares are exactly as before the call, still counted by
+  `node_usage` / `heap_bytes`. Earlier guarantees still hold. Determ's
+  error path calls `release_reserve` to return everything.
+- **Not consumed:** an insert of a key already present (a value replace)
+  and a `try_replace_key` whose new position has room allocate nothing
+  and take no spare. The guarantee counts calls, so such calls still count
+  toward `n`; the spares they did not use stay for later.
+- **`release_reserve`** frees every spare and disarms recycling (14.4),
+  then runs the best-effort root-leaf shrink that the reservation
+  suppressed. `clear` and `Drop` (and `into_iter`) release the spares too.
+- **Accounting.** `heap_bytes` includes the spares; `NodeUsage` gains
+  `spare_leaves`, `spare_internals` and `spare_root_blocks`.
+- **Guards and re-keys draw from the pool first.** `try_reserve_insert`,
+  `try_replace_key` and every single insertion take the nodes they need
+  from the spares and allocate only the rest. Unused nodes of a
+  `ReservedInsert` guard, or of a re-key that changed its mind, go back to
+  the spares (14.4). `try_reserve_insert` is not itself covered: it
+  reserves the worst case for any key (1 leaf + `height + 1` internal
+  nodes), which can exceed the spares.
+- **Cost of the call:** O(height) arithmetic plus one allocation per
+  missing spare. No tree walk.
+
+### 14.2 The pool
+
+Held in the tree, typed by node kind:
+
+- **Leaves:** full-capacity (`L_CAP`) leaf blocks, a linked chain
+  through the unused block's first word (as `Reserve`).
+- **Internal nodes:** `I_CAP` blocks, the same way.
+- **Root tier blocks:** at most one block per small tier (`TIERS` below
+  `L_CAP`), in a fixed array indexed by tier, plus a bit mask of the tiers
+  the reservation asked for.
+
+For each kind the tree also keeps a **target**: the pool size right
+after the last `try_reserve` (leaves, internal nodes, the tier mask;
+a later `try_reserve` only raises it).
+
+The chains, counts, targets and tier slots live in one small block
+(`Pool`, about 220 B on 64-bit) from the tree's own allocator, allocated
+by the first `try_reserve` that needs a spare and freed by
+`release_reserve` / `clear` / `Drop`. The map itself gains one word
+(`Option<NonNull<Pool>>`): 4 words with a ZST allocator, up from 3. The
+pool is **armed** exactly while that block exists. The block is counted
+by `heap_bytes` (not by the `NodeUsage` node counts).
+
+Taking from the pool:
+- A split takes a spare leaf / internal node before allocating.
+- A small root leaf that is full grows into the **smallest spare tier
+  block above its capacity**; failing that, a spare full leaf (the root
+  becomes `L_CAP`, a valid tier); failing both, it allocates the next
+  tier as before. An empty tree's first root takes the smallest spare
+  tier block, else a spare leaf, else allocates tier 0. Skipping tiers is
+  allowed: I7 only needs the root capacity to be a tier.
+- Shrink never takes spares, and does not run at all while the pool is
+  armed: the reservation expects growth.
+
+When the root leaves the small state (it reaches `L_CAP` or the tree
+gains height), tier spares left over are of no further use unless the
+tree empties again; they stay in their slots, are counted, and are freed
+by `release_reserve`, `clear` or `Drop`. (They are at most one block per
+tier, a few hundred bytes.) They are not converted: a tier block cannot
+serve as a leaf or internal node, and converting would mean freeing and
+allocating, which a reservation must not do.
+
+Tier slots are a memory optimisation, not a correctness need: a spare
+full leaf can always stand in for a root block, and the bound keeps one
+for that (the `+1`, 14.3). Without tier spares a 3-member zset reserving
+2 more would grow straight into a full leaf (496 B for ZKey) instead of
+the next tier.
+
+### 14.3 The bound
+
+Notation: level `j` (0 = leaves); `cap_j`, `min_j` are `L_CAP`, `L_MIN`
+for `j = 0` and `I_CAP`, `I_MIN` above. `F_j` is the number of nodes on
+level `j`, `E_j` the number of elements in them. Define `F_-1 = len + 1`
+(the gaps between leaf elements). Then `E_j = F_{j-1} - F_j` at every
+level (a node with `e` elements has `e + 1` children; the leaf level
+holds `len` minus the `F_0 - 1` internal elements).
+
+**Fill invariant.** By I6 (relaxed for the right spine, §13.5) every node
+holds at least `min_j` elements except the one right-spine node of each
+level, which holds at least 1. During `try_replace_key` the
+soft-removed leaf may be one short (14.5), so on the leaf level at most
+the spine node and that leaf are below `min`, and together they are
+short by at most `min_0`:
+
+- leaves: `E_0 >= min_0 * (F_0 - 1)`
+- internal: `E_j >= min_j * (F_j - 1) + 1` (if `F_j >= 1`)
+
+With `E_j = F_{j-1} - F_j` these give upper bounds on the node count of
+any valid tree with at most `L` elements:
+
+- `Fmax_0 = floor((L + 1 + min_0) / (min_0 + 1))`
+- `Fmax_j = floor((Fmax_{j-1} + min_j - 1) / (min_j + 1))` for `j >= 1`,
+  stopping at the first level where this is 0 (no node can exist there,
+  so the tree cannot grow that tall).
+
+**Lemma (net growth per level).** Take any sequence of operations in
+which at most `m` insertion calls happen, with any removals in between.
+Let `G_j = F_j(end) - F_j(start)`. Then
+
+1. `G_j <= m`: a node on level `j` is created only by a split of a level-`j`
+   node, or as a new root; each insertion call splits at most one node per
+   level and adds at most one root.
+2. `G_j <= Fmax_j(L)` where `L` bounds `len` throughout (`G_j <= F_j(end)`).
+3. `G_j <= floor((X_j + m + min_j - d_j) / (min_j + 1))`, with
+   `X_j = E_j(start) - min_j * F_j(start)` (the excess over minimum fill
+   at the start), `d_0 = 0` and `d_j = 1` above.
+
+*Proof of 3.* Elements enter level `j` only as the element an insertion
+places (leaves) or the median a split below pushes up: at most `m`
+(each insertion's split chain passes a level once). Each split of a
+level-`j` node (`S` of them) sends one element up. A merge on level `j`
+frees one node and pulls at most one separator down into level `j`;
+whole-subtree frees (bulk drain) and root collapses free nodes without
+adding elements; rotations and multi-element shifts move elements
+sideways with no net change per level; removals only take elements
+out. So with `fr` nodes freed on level `j`:
+`E_j(end) <= E_j(start) + m - S + fr` and `F_j(end) = F_j(start) + S - fr`,
+i.e. `G_j = S - fr`. The fill invariant at the end,
+`E_j(end) >= min_j * (F_j(end) - 1) + d_j`, gives
+`E_j(start) + m - G_j >= min_j * (F_j(start) + G_j - 1) + d_j`,
+which rearranges to 3. (`d_j` is the `+1` of the internal invariant,
+absent on the leaf level because of the soft-removal slack.) ∎
+
+The end state may be mid-operation (the node being requested is the
+last one the insertion needs); the count is taken as if that insertion
+had completed, which only adds the requested node.
+
+`X_j` is not known without a walk, so it is bounded from `L` alone:
+`F_j >= F_{j-1} / (cap_j + 1)` (no node holds more than `cap_j`), hence
+`X_j = F_{j-1} - (min_j + 1) F_j <= F_{j-1} * (cap_j - min_j) / (cap_j + 1)
+<= Fmax_{j-1} * (cap_j - min_j) / (cap_j + 1)`, with `Fmax_-1 = L + 1`.
+
+**Requirement `R(len, n)`.** With `L = len + n` and `m = n`, per level
+
+`b_j = min(n, Fmax_j, floor((Xmax_j + n + min_j - d_j) / (min_j + 1)))`
+
+- spare leaves: `b_0`, plus 1 if the tree is empty, its root is a small
+  tier, or the pool holds tier slots (see below);
+- spare internal nodes: `sum_{j >= 1} b_j`;
+- tier blocks: if the tree is empty or its root is a small leaf of
+  capacity `c`: every tier `t < L_CAP`, `t > c`, whose predecessor tier
+  (0 for the first) is below `len + n` (growth into `t` happens only when
+  `len` reaches the tier below it).
+
+Everything depends on `(len, n)` and the root state only, so
+`try_reserve` is O(height).
+
+**Why the pool never runs dry (with recycling).** While the pool is
+armed, a node the tree frees (merge, root collapse, emptying, a bulk
+drain, an unused guard node, the old block of a tier growth) goes back
+to the pool if that kind is below its target (tier blocks: if the tier
+is in the mask and its slot is empty); otherwise it is freed. Consider
+a covered insertion that needs a node of some kind at time `t`, and the
+last time `s <= t` at which the pool of that kind was at its target `T`
+(at the latest, right after `try_reserve`). Between `s` and `t` no node
+of that kind was freed to the allocator, so the pool lost exactly the
+net growth of the tree in that kind: `T - pool(t) = G(s, t)`. By the
+lemma applied from the state at `s` (at most `n` insertions, `len <= L`,
+and the bounds above depend only on `L` and `n`), `G(s, t) <= b <= T`
+including the node being requested. Hence `pool(t) >= 1`.
+
+*The leaf `+1`.* Full-leaf blocks in the tree number `F_0 - [root is
+small]`, so their growth from `s` to `t` is at most `G_0 + [root small
+at s]`. A small root can exist in the window only if it exists at
+reserve time (the tree is empty, or its root is small) or is made from a
+tier spare: shrink is off while armed, and an empty armed tree's first
+root comes from the pool (an empty tree has returned all its leaves, so
+the leaf pool is at its target, at least 1). Otherwise no `+1` is
+reserved: `try_reserve(1)` on a large tree holds 1 leaf and `height + 1`
+internal nodes, exactly what one insertion can need.
+
+*Tier blocks.* The tier-`t` block is always either in its slot or the
+current root (a growth returns the old block, an emptying returns the
+root). A growth from a full root of capacity `c` happens with
+`len = c < len0 + n`, so `next(c)` is in the mask (or is `L_CAP`, served
+by a leaf, the `+1`). When a slot is empty anyway, a spare leaf stands
+in.
+
+**Tightness.** Per level the bound is the minimum of three true limits;
+`b_0 = n` is reached by a tree whose leaves are all full, with each
+insertion landing in a different leaf (the
+`miri_try_reserve_full_tree_worst_case` test builds this and checks that
+every insertion split a leaf). On the internal levels, `n` is reached
+while a level holds at least `n` full nodes, as on the lower levels of a
+large tree. A tighter bound would need the tree's actual fill (`X_j`),
+which costs a walk of the tree. Mutation checks: lowering the leaf bound
+by one, the internal bound by one per level, or halving the fill term
+each makes the tests fail. So does disabling recycling. Disabling tier
+recycling fails only the memory test (`..._tier_blocks_recycle`), as
+expected from 14.2.
+
+### 14.4 Recycling and removals
+
+Recycling makes the guarantee independent of interleaved removals (a
+re-key's own removal, ZREM between members, a collapse of the root and a
+regrowth). Without it, a remove + insert pair could cost a split per
+level each time (merge two minimal nodes into a full one, then split it
+again) while the net node count stays flat. The cost: while armed, the
+tree keeps up to its target of freed nodes instead of returning them.
+Call `release_reserve` after the commit to return them.
+
+### 14.5 Interplay
+
+- `try_replace_key`: the soft removal happens before the position is
+  reserved, so the reservation sees a leaf one short; the bound allows for
+  it (the leaf-level slack above). Nodes freed by its repair are recycled.
+- `ReservedInsert`: built from spares first; its unused nodes return to
+  the pool on drop. Removals inside it never shrink (as before).
+- Shrink: suppressed while armed; `release_reserve` runs it once.
+- `try_clone` / `try_from_iter_in` build a new tree without spares.
+
+### 14.6 Cost (ZKey, 32 B `Counted` set)
+
+`BTreeSet<[u64; 4], Global, Counted>`, random members (the
+`try_reserve_cost_table` test, `--nocapture`). `L_CAP` 15, `I_CAP` 10,
+leaf 496 B, internal node 512 B. Bytes are layout sizes of the spares
+plus the pool block (216 B). "Naive" is `n * (height + 2)` nodes.
+
+| members | height | n | spare leaves | spare internal | spare bytes | naive nodes |
+|---|---|---|---|---|---|---|
+| 1k | 2 | 1 | 1 | 3 | 2,248 | 4 |
+| 1k | 2 | 10 | 10 | 16 | 13,368 | 40 |
+| 1k | 2 | 100 | 82 | 35 | 58,808 | 400 |
+| 100k | 5 | 1 | 1 | 6 | 3,784 | 7 |
+| 100k | 5 | 10 | 10 | 45 | 28,216 | 70 |
+| 100k | 5 | 100 | 100 | 300 | 203,416 | 700 |
+
+At `n = 1` the reservation is exactly the one-insertion worst case (the
+naive count). It falls to 65 % (1k, n = 10) and 29 % (1k, n = 100) of naive
+(79 % and 57 % at 100k): the upper levels are too narrow to split `n`
+times. The lower levels of a large tree are wide enough for `n` splits
+each, so there the saving comes from the top levels only.
+
+**Determ usage note.** A single-member ZADD does not need `try_reserve`:
+`insert` already fails atomically. Reserving for `n = 1` allocates and
+frees `height + 2` nodes plus the pool block per command. For a
+multi-member command, call `try_reserve(members)` once, apply, then
+`release_reserve()`.
+
+## 15. Reconciliation with `BTREE_API_SUBSET_DETERM.md`
 
 | Old subset doc (2026-12-29) | This design | Winner |
 |---|---|---|
@@ -1613,7 +1887,7 @@ The B-6 review also added
 | `try_*` returning `AllocError` | `InsertError<T>` converting into `AllocError` [D2] | this doc (accepted) |
 | keys become determ-kv's own byte type | table uses `KBytes` = 24 B (and a 16 B variant) | same |
 
-## 15. Deviations and Determ's answers (r1, binding)
+## 16. Deviations and Determ's answers (r1, binding)
 
 Deviations from the agreed spec, **all accepted by Determ**:
 

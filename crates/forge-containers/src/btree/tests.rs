@@ -337,8 +337,8 @@ fn empty_tree_allocates_nothing_and_last_removal_frees_root() {
 #[test]
 fn size_and_zst_allocator() {
     use core::mem::size_of;
-    assert_eq!(size_of::<BTreeMap<u64, u64>>(), 3 * size_of::<usize>());
-    assert_eq!(size_of::<BTreeSet<[u8; 40]>>(), 3 * size_of::<usize>());
+    assert_eq!(size_of::<BTreeMap<u64, u64>>(), 4 * size_of::<usize>());
+    assert_eq!(size_of::<BTreeSet<[u8; 40]>>(), 4 * size_of::<usize>());
     // Default and `new` agree.
     let m: BTreeMap<u8, u8> = BTreeMap::default();
     assert!(m.is_empty());
@@ -6022,4 +6022,677 @@ where
         }
     }
     assert!(in_research > 0 && internal > 0);
+}
+
+// ------------------------------------------------------------ bulk reservation (B-7)
+
+/// `(spare leaves, spare internals, spare root blocks)`.
+fn spares_of<K, V, A: Allocator, C: Counting>(m: &BTreeMap<K, V, A, C>) -> (usize, usize, usize) {
+    let u = m.node_usage();
+    (u.spare_leaves, u.spare_internals, u.spare_root_blocks)
+}
+
+/// Live blocks are exactly the tree's nodes, its spares and the pool block;
+/// `heap_bytes` under identity classes is exactly the live bytes.
+fn assert_exact<K, V, C: Counting>(st: &State, m: &BTreeMap<K, V, TestAlloc, C>) {
+    let u = m.node_usage();
+    let spares = u.spare_leaves + u.spare_internals + u.spare_root_blocks;
+    let pool = usize::from(m.reserve_armed());
+    assert_eq!(
+        st.live.get(),
+        u.leaves + u.internals + spares + pool,
+        "live blocks"
+    );
+    assert_eq!(
+        m.heap_bytes(|l| l.size().get()),
+        st.bytes.get(),
+        "heap_bytes"
+    );
+}
+
+/// Run `f` with the Miri sizes always, and with the full sizes natively.
+fn sized(miri: &[u32], full: &[u32], f: impl Fn(&[u32])) {
+    f(miri);
+    if !cfg!(miri) {
+        f(full);
+    }
+}
+
+/// Random tree of `size` keys from `0..space`, random `n`, `try_reserve(n)`,
+/// then `n` random insertions (insert, entry insert, re-key; duplicates
+/// included) mixed with removals and range drains, under a zero budget.
+fn reserve_covers<K: MakeKey, C: Counting>(sizes: &[u32], rounds: u64, max_n: u64) {
+    for &size in sizes {
+        for seed in 0..rounds {
+            let mut rng = adv_rng(seed.wrapping_mul(0x9e37_79b9) ^ u64::from(size));
+            let space = 4 * size + 64;
+            let (st, a) = test_alloc();
+            let mut m = BTreeMap::<K, u64, _, C>::new_in(a);
+            let mut model = StdMap::<u32, u64>::new();
+            while (m.len() as u32) < size {
+                let k = (rng() % u64::from(space)) as u32;
+                m.insert(K::mk(k), 0).unwrap();
+                model.insert(k, 0);
+            }
+            // Thin it sometimes, so fills vary between minimal and full.
+            if rng() % 2 == 0 {
+                let keep = rng() % 4 + 1;
+                m.retain(|_, _| rng() % 5 < keep);
+                let kept: StdMap<u32, u64> = model
+                    .keys()
+                    .filter(|&&k| m.get(&K::mk(k)).is_some())
+                    .map(|&k| (k, 0))
+                    .collect();
+                model = kept;
+            }
+            let n = (rng() % (max_n + 1)) as usize;
+            m.try_reserve(n).unwrap();
+            assert_exact(&st, &m);
+            let allocs = st.allocs.get();
+            st.budget.set(Some(0));
+            let mut done = 0;
+            let mut tick = 0u64;
+            while done < n {
+                tick += 1;
+                let k = (rng() % u64::from(space + 2 * n as u32)) as u32;
+                match rng() % 10 {
+                    0 => {
+                        m.remove(&K::mk(k));
+                        model.remove(&k);
+                    }
+                    1 if tick % 5 == 0 => {
+                        let hi = k + (rng() % 24) as u32;
+                        drop(m.drain_range(K::mk(k)..K::mk(hi)));
+                        model.retain(|&x, _| !(k..hi).contains(&x));
+                    }
+                    2 | 3 => {
+                        // Re-key an existing member to a fresh key.
+                        done += 1;
+                        let Some(&from) = model
+                            .range(k..)
+                            .next()
+                            .or(model.iter().next())
+                            .map(|(f, _)| f)
+                        else {
+                            assert!(m.insert(K::mk(k), tick).unwrap().is_none());
+                            model.insert(k, tick);
+                            continue;
+                        };
+                        let mut to = k;
+                        while model.contains_key(&to) {
+                            to += 1;
+                        }
+                        let probe = K::mk(to);
+                        let r = m.try_replace_key(
+                            &K::mk(from),
+                            |x| probe.cmp(x),
+                            |_, v| (K::mk(to), v),
+                        );
+                        assert!(matches!(r, Ok(Some(None))), "re-key refused");
+                        let v = model.remove(&from).unwrap();
+                        model.insert(to, v);
+                    }
+                    4 => {
+                        done += 1;
+                        match m.entry(K::mk(k)) {
+                            Entry::Vacant(e) => {
+                                e.insert(tick).expect("reserved");
+                            }
+                            Entry::Occupied(mut e) => {
+                                e.insert(tick);
+                            }
+                        }
+                        model.insert(k, tick);
+                    }
+                    _ => {
+                        done += 1;
+                        m.insert(K::mk(k), tick).expect("reserved");
+                        model.insert(k, tick);
+                    }
+                }
+            }
+            st.budget.set(None);
+            assert_eq!(st.allocs.get(), allocs, "covered calls allocated");
+            check(&m);
+            assert_eq!(m.len(), model.len());
+            assert!(m
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .eq(model.iter().map(|(&k, &v)| (K::mk(k), v))));
+            assert_exact(&st, &m);
+            m.release_reserve();
+            assert_eq!(spares_of(&m), (0, 0, 0));
+            assert!(!m.reserve_armed());
+            assert_exact(&st, &m);
+            drop(m);
+            assert_eq!(st.live.get(), 0);
+        }
+    }
+}
+
+#[test]
+fn miri_try_reserve_covers_inserts() {
+    sized(&[0, 1, 3, 9, 40], &[0, 2, 5, 16, 60, 300, 2000], |s| {
+        let rounds = if cfg!(miri) { 2 } else { 12 };
+        reserve_covers::<Big, Plain>(s, rounds, 30);
+        reserve_covers::<u32, Plain>(s, rounds, 70);
+    });
+}
+
+#[test]
+fn miri_counted_try_reserve_covers_inserts() {
+    sized(&[0, 1, 3, 9, 40], &[0, 2, 5, 16, 60, 300, 2000], |s| {
+        let rounds = if cfg!(miri) { 2 } else { 12 };
+        reserve_covers::<Big, Counted>(s, rounds, 30);
+        reserve_covers::<u32, Counted>(s, rounds, 70);
+    });
+}
+
+/// Pure insertions (the ZADD shape): the worst case for splits.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn try_reserve_covers_ascending_and_descending_runs() {
+    for size in [0u32, 1, 7, 100, 1000, 5000] {
+        for n in [1usize, 2, 10, 100, 500] {
+            for dir in 0..3 {
+                let (st, a) = test_alloc();
+                let mut m = BTreeMap::<Big, u32, _, Counted>::new_in(a);
+                for i in 0..size {
+                    m.insert(Big::mk(i * 2 + 1_000_000), i).unwrap();
+                }
+                m.try_reserve(n).unwrap();
+                st.budget.set(Some(0));
+                for i in 0..n as u32 {
+                    let k = match dir {
+                        0 => 3_000_000 + i,
+                        1 => 999_999 - i,
+                        _ => 1_000_000 + 2 * (i % size.max(1)) + 1 + 2 * size * (i / size.max(1)),
+                    };
+                    m.insert(Big::mk(k), i).expect("reserved");
+                }
+                st.budget.set(None);
+                check(&m);
+                assert_exact(&st, &m);
+            }
+        }
+    }
+}
+
+/// `try_reserve` under every allocation budget: each refusal keeps the tree
+/// and the spares exactly as they were (counts, bytes, no leak); the
+/// existing reservation still holds.
+fn reserve_faults<C: Counting>(sizes: &[u32]) {
+    for &size in sizes {
+        for pre in [0usize, 3] {
+            let (st, mut m, _) = even_map_in::<C>(size);
+            m.try_reserve(pre).unwrap();
+            let before = fingerprint(&m);
+            let spares = spares_of(&m);
+            let (live, bytes) = (st.live.get(), st.bytes.get());
+            let n = 25;
+            let mut budget = 0;
+            loop {
+                st.budget.set(Some(budget));
+                let r = m.try_reserve(n);
+                st.budget.set(None);
+                if r.is_ok() {
+                    break;
+                }
+                assert!(fingerprint(&m) == before, "tree changed");
+                assert_eq!(spares_of(&m), spares, "spares changed");
+                assert_eq!((st.live.get(), st.bytes.get()), (live, bytes), "leak");
+                assert_exact(&st, &m);
+                budget += 1;
+            }
+            assert!(budget > 0);
+            assert_exact(&st, &m);
+            // After a refusal the earlier reservation is intact: `pre`
+            // inserts still cannot fail (checked on a failed top-up).
+            let (st2, mut m2, _) = even_map_in::<C>(size);
+            m2.try_reserve(pre).unwrap();
+            st2.budget.set(Some(0));
+            assert!(m2.try_reserve(n.max(pre + 20)).is_err() || pre == 0 && size == 0);
+            for i in 0..pre as u32 {
+                m2.insert(Big::mk(2 * i + 1), 0).expect("reserved");
+            }
+            st2.budget.set(None);
+            check(&m2);
+            m2.release_reserve();
+            assert_exact(&st2, &m2);
+            assert_eq!(
+                st2.live.get(),
+                m2.node_usage().leaves + m2.node_usage().internals
+            );
+            // Determ's error path: release after a refused top-up.
+            m.release_reserve();
+            assert_eq!(
+                st.live.get(),
+                m.node_usage().leaves + m.node_usage().internals
+            );
+            drop(m);
+            assert_eq!(st.live.get(), 0);
+        }
+    }
+}
+
+#[test]
+fn miri_try_reserve_fault_injection() {
+    sized(&[0, 4, 30], &[1, 100, 700], reserve_faults::<Plain>);
+}
+
+#[test]
+fn miri_counted_try_reserve_fault_injection() {
+    sized(&[0, 4, 30], &[1, 100, 700], reserve_faults::<Counted>);
+}
+
+#[test]
+fn try_reserve_overflow_fails_without_allocating() {
+    let (st, mut m, _) = even_map(50);
+    m.try_reserve(5).unwrap();
+    let (allocs, spares) = (st.allocs.get(), spares_of(&m));
+    assert!(m.try_reserve(usize::MAX).is_err());
+    assert!(m.try_reserve(usize::MAX / 2).is_err());
+    assert_eq!((st.allocs.get(), spares_of(&m)), (allocs, spares));
+    assert_exact(&st, &m);
+}
+
+/// "Ensure at least": a repeat allocates nothing; a smaller request
+/// nothing; a larger one only the difference, landing on the same pool as
+/// a fresh reservation of the larger count.
+#[test]
+fn miri_try_reserve_is_idempotent() {
+    sized(&[0, 3, 40], &[1000], |sizes| {
+        for &size in sizes {
+            let (st, mut m, _) = even_map(size);
+            assert!(m.try_reserve(0).is_ok());
+            assert_eq!(spares_of(&m), (0, 0, 0));
+            assert!(!m.reserve_armed());
+            m.try_reserve(10).unwrap();
+            let (allocs, s10) = (st.allocs.get(), spares_of(&m));
+            m.try_reserve(10).unwrap();
+            m.try_reserve(4).unwrap();
+            m.try_reserve(0).unwrap();
+            assert_eq!((st.allocs.get(), spares_of(&m)), (allocs, s10));
+            m.try_reserve(30).unwrap();
+            let s30 = spares_of(&m);
+            let (st2, mut fresh, _) = even_map(size);
+            fresh.try_reserve(30).unwrap();
+            assert_eq!(s30, spares_of(&fresh));
+            assert_eq!(
+                st.allocs.get() - allocs,
+                s30.0 + s30.1 + s30.2 - s10.0 - s10.1 - s10.2
+            );
+            assert_exact(&st, &m);
+            assert_exact(&st2, &fresh);
+        }
+    });
+}
+
+/// A value replace (duplicate key, map or set) and a re-key with room take
+/// no spare.
+#[test]
+fn miri_try_reserve_duplicate_takes_no_spare() {
+    let (st, mut m, _) = even_map(40);
+    m.try_reserve(5).unwrap();
+    let spares = spares_of(&m);
+    let allocs = st.allocs.get();
+    st.budget.set(Some(0));
+    for i in 0..40 {
+        assert_eq!(m.insert(Big::mk(2 * i), 7).unwrap(), Some(u64::from(i)));
+    }
+    st.budget.set(None);
+    assert_eq!((spares_of(&m), st.allocs.get()), (spares, allocs));
+    let (st, a) = test_alloc();
+    let mut s = BTreeSet::<u32, _, Counted>::new_in(a);
+    for i in 0..100 {
+        s.insert(i).unwrap();
+    }
+    s.try_reserve(3).unwrap();
+    let spares = s.node_usage();
+    st.budget.set(Some(0));
+    for i in 0..100 {
+        assert!(!s.insert(i).unwrap());
+        assert_eq!(s.replace(i).unwrap(), Some(i));
+    }
+    st.budget.set(None);
+    let after = s.node_usage();
+    assert_eq!(
+        (
+            after.spare_leaves,
+            after.spare_internals,
+            after.spare_root_blocks
+        ),
+        (
+            spares.spare_leaves,
+            spares.spare_internals,
+            spares.spare_root_blocks
+        )
+    );
+}
+
+/// `release_reserve`, `clear`, `Drop` and `into_iter` return every spare.
+#[test]
+fn miri_try_reserve_release_clear_drop() {
+    sized(&[0, 2, 50], &[900], |sizes| {
+        for &size in sizes {
+            for end in 0..4 {
+                let (st, mut m, _) = even_map_in::<Counted>(size);
+                let nodes = st.live.get();
+                m.try_reserve(20).unwrap();
+                assert!(st.live.get() > nodes);
+                assert_exact(&st, &m);
+                match end {
+                    0 => {
+                        m.release_reserve();
+                        assert_eq!(st.live.get(), nodes);
+                        m.release_reserve();
+                        assert_eq!(st.live.get(), nodes);
+                    }
+                    1 => {
+                        m.clear();
+                        assert_eq!(st.live.get(), 0);
+                        assert_eq!(spares_of(&m), (0, 0, 0));
+                    }
+                    2 => {
+                        drop(m);
+                        assert_eq!(st.live.get(), 0);
+                        continue;
+                    }
+                    _ => {
+                        assert_eq!(m.into_iter().count(), size as usize);
+                        assert_eq!(st.live.get(), 0);
+                        continue;
+                    }
+                }
+                assert_exact(&st, &m);
+                drop(m);
+                assert_eq!(st.live.get(), 0);
+            }
+        }
+    });
+}
+
+/// Removals while armed keep freed nodes (up to the reservation) and never
+/// shrink the root leaf; `release_reserve` frees them and shrinks. Guards
+/// and re-keys draw from the spares and give unused nodes back.
+#[test]
+fn miri_try_reserve_shrink_and_guards() {
+    // Small root leaf: growth uses the tier spares; removals do not shrink.
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<u32, u32, _>::new_in(a);
+    m.try_reserve(Plan::<u32, u32, Plain>::L_CAP + 3).unwrap();
+    assert!(spares_of(&m).2 > 0, "tier spares for an empty tree");
+    assert_exact(&st, &m);
+    let allocs = st.allocs.get();
+    st.budget.set(Some(0));
+    for i in 0..Plan::<u32, u32, Plain>::L_CAP as u32 + 3 {
+        m.insert(i, i).expect("reserved");
+    }
+    st.budget.set(None);
+    assert_eq!(st.allocs.get(), allocs);
+    check(&m);
+    assert_exact(&st, &m);
+    let live = st.live.get();
+    for i in 3..Plan::<u32, u32, Plain>::L_CAP as u32 + 3 {
+        m.remove(&i);
+    }
+    check(&m);
+    // Nodes freed by the collapse are kept, not returned.
+    assert_eq!(st.live.get(), live);
+    let cap = m.node_usage().root_leaf_cap;
+    assert_eq!(
+        cap,
+        Some(Plan::<u32, u32, Plain>::L_CAP),
+        "no shrink while armed"
+    );
+    assert_exact(&st, &m);
+    m.release_reserve();
+    let u = m.node_usage();
+    assert!(
+        u.root_leaf_cap < Some(Plan::<u32, u32, Plain>::L_CAP),
+        "release shrinks"
+    );
+    assert_eq!(st.live.get(), u.leaves + u.internals);
+    assert_exact(&st, &m);
+
+    // Guards draw from the spares and give unused nodes back.
+    let (st, mut m, _) = even_map_in::<Counted>(if cfg!(miri) { 60 } else { 800 });
+    m.try_reserve(40).unwrap();
+    let spares = spares_of(&m);
+    let allocs = st.allocs.get();
+    st.budget.set(Some(0));
+    for i in 0..10 {
+        let g = m.try_reserve_insert().expect("from spares");
+        assert_eq!(g.insert(Big::mk(4 * i + 1), 0), None);
+    }
+    // A guard dropped unused returns everything it took.
+    let g = m.try_reserve_insert().expect("from spares");
+    drop(g);
+    st.budget.set(None);
+    assert_eq!(st.allocs.get(), allocs);
+    let now = spares_of(&m);
+    assert!(now.0 <= spares.0 && now.1 <= spares.1);
+    check(&m);
+    assert_exact(&st, &m);
+    // Re-keys within the reservation: removals inside give nodes back.
+    st.budget.set(Some(0));
+    let called = Cell::new(false);
+    for i in 0..20u32 {
+        let r = rescore(&mut m, 2 * i, 100_001 + 2 * i, &called);
+        assert!(matches!(r, Ok(Some(None))));
+    }
+    st.budget.set(None);
+    check(&m);
+    assert_exact(&st, &m);
+    m.release_reserve();
+    let u = m.node_usage();
+    assert_eq!(st.live.get(), u.leaves + u.internals);
+    drop(m);
+    assert_eq!(st.live.get(), 0);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn try_reserve_heap_bytes_matches_span_heap() {
+    use forge_alloc::{HeapPages, SpanHeap};
+    let hp = HeapPages::new();
+    let heap = SpanHeap::new(&hp);
+    let class =
+        |l: NonZeroLayout| SpanHeap::<&HeapPages>::class_size(l).expect("node fits a size class");
+    for size in [0u32, 5, 60, 3000] {
+        let mut s = BTreeSet::<[u64; 4], _, Counted>::new_in(heap.clone());
+        for i in 0..u64::from(size) {
+            s.insert([i * 7 % 10_007, i, 0, 0]).unwrap();
+        }
+        for n in [1, 10, 100, 1000] {
+            s.try_reserve(n).unwrap();
+            assert_eq!(s.heap_bytes(class), heap.stats().in_use);
+            for i in 0..n as u64 / 2 {
+                s.insert([20_000 + i, i, 0, 0]).unwrap();
+            }
+            assert_eq!(s.heap_bytes(class), heap.stats().in_use);
+        }
+        s.release_reserve();
+        assert_eq!(s.heap_bytes(class), heap.stats().in_use);
+        drop(s);
+        assert_eq!(heap.stats().in_use, 0);
+    }
+}
+
+/// Memory cost of a reservation on the ZKey (32 B) Counted set, against the
+/// naive `n * (height + 2)`. Printed with `--nocapture`; the design note
+/// (§14.6) quotes this table.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn try_reserve_cost_table() {
+    type Z = BTreeSet<[u64; 4], Global, Counted>;
+    let leaf = Plan::<[u64; 4], (), Counted>::LEAF_LAYOUT.size().get();
+    let int = Plan::<[u64; 4], (), Counted>::INTERNAL_LAYOUT.size().get();
+    std::println!(
+        "L_CAP {}, I_CAP {}, leaf {leaf} B, internal {int} B",
+        Plan::<[u64; 4], (), Counted>::L_CAP,
+        Plan::<[u64; 4], (), Counted>::I_CAP
+    );
+    std::println!(
+        "| members | height | n | spare leaves | spare internals | bytes | naive nodes |"
+    );
+    for size in [1_000u64, 100_000] {
+        let mut s = Z::default();
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        while s.len() < size as usize {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            s.insert([x % (size * 10), x, 0, 0]).unwrap();
+        }
+        let h = s.node_usage().height;
+        for n in [1usize, 10, 100] {
+            s.try_reserve(n).unwrap();
+            let u = s.node_usage();
+            let bytes = s.heap_bytes(|l| l.size().get()) - u.leaves * leaf - u.internals * int;
+            std::println!(
+                "| {size} | {h} | {n} | {} | {} | {bytes} | {} |",
+                u.spare_leaves,
+                u.spare_internals,
+                n * (h + 2)
+            );
+            assert!(u.spare_leaves + u.spare_internals <= n * (h + 2) + 1);
+            s.release_reserve();
+        }
+    }
+}
+
+/// `(first key, len, cap)` of every leaf, in key order.
+fn leaves_of<K: Clone, V, A: Allocator, C: Counting>(
+    m: &BTreeMap<K, V, A, C>,
+) -> Vec<(K, usize, usize)> {
+    unsafe fn walk<K: Clone, V>(n: NodePtr, h: usize, out: &mut Vec<(K, usize, usize)>) {
+        // SAFETY: caller: a live node of a live tree.
+        unsafe {
+            if h == 0 {
+                out.push((
+                    (*S::<K, V>::key(n, 0)).clone(),
+                    S::<K, V>::len(n),
+                    S::<K, V>::cap(n),
+                ));
+                return;
+            }
+            for c in 0..=S::<K, V>::len(n) {
+                walk::<K, V>(S::<K, V>::edge(n, c), h - 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let (root, h) = m.raw_parts();
+    if let Some(r) = root {
+        // SAFETY: test-only walk of a live tree.
+        unsafe { walk::<K, V>(r, h, &mut out) };
+    }
+    out
+}
+
+/// The worst case the bound is tight for: every leaf full, and each
+/// insertion lands in a different full leaf, so each one splits a leaf (and
+/// cascades up full ancestors). Keys are `1000 * i`; a leaf is filled with
+/// `first + 1, first + 2, ..`, and visit `r` of leaf `l` inserts
+/// `first + 500 + r`.
+fn reserve_full_tree<C: Counting>(sizes: &[u32], ns: &[u32]) {
+    for &size in sizes {
+        for &n in ns {
+            for order in 0..3u32 {
+                let (st, a) = test_alloc();
+                let mut m = BTreeMap::<Big, u64, _, C>::new_in(a);
+                for i in 0..size {
+                    m.insert(Big::mk(1000 * i), 0).unwrap();
+                }
+                let mut leaves = leaves_of(&m);
+                // The last leaf is on the right spine; fill the others.
+                leaves.pop();
+                for (first, len, cap) in &leaves {
+                    for d in 1..=(cap - len) as u32 {
+                        m.insert(Big::mk(first.0 + d), 0).unwrap();
+                    }
+                }
+                let firsts: Vec<u32> = leaves.iter().map(|l| l.0 .0).collect();
+                assert!(leaves_of(&m)
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .all(|(_, len, cap)| len == cap));
+                m.try_reserve(n as usize).unwrap();
+                let before = m.node_usage().leaves;
+                st.budget.set(Some(0));
+                let nl = firsts.len().max(1) as u32;
+                for j in 0..n {
+                    let pick = match order {
+                        0 => j,
+                        1 => n - 1 - j,
+                        // 7919 is a prime above every `n`: a permutation.
+                        _ => j * 7919 % n,
+                    };
+                    let (l, r) = (pick % nl, pick / nl);
+                    let k = firsts
+                        .get(l as usize)
+                        .map_or(1000 * size + r, |f| f + 500 + r);
+                    m.insert(Big::mk(k), 1).expect("reserved");
+                }
+                st.budget.set(None);
+                if n <= firsts.len() as u32 {
+                    // Non-vacuous: every insertion split a leaf.
+                    assert_eq!(
+                        m.node_usage().leaves,
+                        before + n as usize,
+                        "size {size} n {n} order {order} firsts {firsts:?}"
+                    );
+                }
+                check(&m);
+                assert_exact(&st, &m);
+            }
+        }
+    }
+}
+
+#[test]
+fn miri_try_reserve_full_tree_worst_case() {
+    // Miri: every `n` up to the leaf count of the 50-key tree.
+    reserve_full_tree::<Plain>(&[0, 1, 7, 50], &[1, 2, 5, 9, 17]);
+    reserve_full_tree::<Counted>(&[1, 50], &[1, 3, 9]);
+    sized(&[], &[3, 200, 1000, 6000], |s| {
+        let ns = [1, 2, 3, 5, 9, 17, 40, 130, 400];
+        reserve_full_tree::<Plain>(s, &ns);
+        reserve_full_tree::<Counted>(s, &ns);
+    });
+}
+
+/// A small root that grows, empties and regrows under a reservation keeps
+/// using the small tier blocks (recycled into their slots), not full leaves.
+#[test]
+fn miri_try_reserve_tier_blocks_recycle() {
+    type P = Plan<u32, u32, Plain>;
+    let (t, nt) = P::TIERS;
+    assert!(nt >= 3, "want two small tiers");
+    let (st, a) = test_alloc();
+    let mut m = BTreeMap::<u32, u32, _>::new_in(a);
+    let grow = t[0] as u32 + 1; // into tier 1
+    m.try_reserve(3 * grow as usize).unwrap();
+    let spares = spares_of(&m);
+    assert!(spares.2 >= 2);
+    let allocs = st.allocs.get();
+    st.budget.set(Some(0));
+    for round in 0..3 {
+        for i in 0..grow {
+            m.insert(i, round).expect("reserved");
+        }
+        assert_eq!(m.node_usage().root_leaf_cap, Some(t[1]), "round {round}");
+        for i in 0..grow {
+            m.remove(&i);
+        }
+        assert!(m.is_empty());
+        assert_eq!(spares_of(&m), spares, "blocks back in their slots");
+        assert_exact(&st, &m);
+    }
+    st.budget.set(None);
+    assert_eq!(st.allocs.get(), allocs);
+    m.release_reserve();
+    assert_eq!(st.live.get(), 0);
 }

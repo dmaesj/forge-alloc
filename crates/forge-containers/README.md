@@ -29,6 +29,9 @@ into bump / slab / hardening stacks. `forge-containers` gives you **containers**
   - `try_replace_key` re-keys one entry (a sorted-set re-score) allocating
     only what the new position needs, and `try_reserve_insert` reserves an
     insertion up front so remove-then-insert cannot fail halfway;
+  - `try_reserve(n)` makes the next `n` insertions infallible (a
+    multi-member ZADD reserves once, then applies every member with no
+    failure path); `release_reserve` returns the spares;
   - `Counted` trees add O(log n) `rank`, `nth`, `index_of`, `count_range`,
     `range_by_index` and `drain_range_by_index`; `Plain` trees (the default)
     pay nothing for them;

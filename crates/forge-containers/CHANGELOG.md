@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-31
+
+### Added
+
+- Bulk reservation (milestone B-7, `docs/design/BTREE.md` §14):
+  `BTreeMap::try_reserve(n)` / `BTreeSet::try_reserve(n)` and
+  `release_reserve()`. After `Ok`, the next `n` insertions (`insert`, entry
+  inserts, `BTreeSet::replace`, `try_replace_key` / `try_replace`) cannot fail
+  for lack of memory, with removals interleaved freely. This covers root-leaf
+  tier growth, leaf and internal splits and height growth, on `Plain` and
+  `Counted` trees. The call means "ensure at least `n`" and is idempotent, like
+  `Vec::reserve`. On `Err` the spares held before the call are kept unchanged.
+  Inserting a key that is already present takes no spare.
+  - Spares are held in the tree, typed by node kind: full leaves, internal
+    nodes, small root-tier blocks. Insertions, `try_reserve_insert` guards and
+    re-keys draw from them before allocating. While spares are held, freed
+    nodes are kept up to the reserved count and the root leaf does not
+    shrink. `release_reserve`, `clear`, `Drop` and `into_iter` free them.
+  - The bound is a provable worst case per level, computed from `len` and `n`
+    in O(height), with no tree walk. On a 1k-member ZKey set it is 117 nodes
+    for `n = 100`, against 400 for the naive `n * (height + 2)`.
+- `NodeUsage::spare_leaves`, `spare_internals` and `spare_root_blocks`;
+  `heap_bytes` counts the spares and the pool block.
+
+### Changed
+
+- `BTreeMap` / `BTreeSet` are one word larger: 4 words with a ZST allocator.
+  The new word points to the spare pool and is null when no reservation is
+  held.
+- Internal: node frees go through the spare pool. No behaviour change when no
+  reservation is held.
+
 ## [0.2.0] - 2026-12-31
 
 ### Added

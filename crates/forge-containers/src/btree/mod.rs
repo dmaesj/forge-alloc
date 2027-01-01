@@ -38,6 +38,10 @@
 //!   (usually nothing); [`BTreeMap::try_reserve_insert`] reserves the nodes
 //!   of one insertion up front, after which removals plus one insertion
 //!   cannot fail.
+//! - **Bulk reservation** for all-or-nothing batches:
+//!   [`BTreeMap::try_reserve`]`(n)` holds spare nodes in the tree so the next
+//!   `n` insertions cannot fail for memory; [`BTreeMap::release_reserve`]
+//!   returns them (design §14).
 //! - **Panics** in `Ord`, `Drop` or user closures leave the tree valid and
 //!   drop each element at most once; no memory is lost beyond what the
 //!   panicking code itself held.

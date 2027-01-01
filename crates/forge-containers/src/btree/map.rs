@@ -19,6 +19,10 @@ use super::{Counting, Global, InsertError, Plain};
 
 #[path = "bulk.rs"]
 mod bulk;
+#[path = "spares.rs"]
+mod spares;
+
+use spares::Spares;
 
 /// An ordered map whose nodes come from the allocator `A`.
 ///
@@ -33,6 +37,8 @@ pub struct BTreeMap<K, V, A: Allocator = Global, C: Counting = Plain> {
     len: usize,
     /// Internal levels above the leaves (0 when the root is a leaf).
     height: usize,
+    /// Spare nodes from [`Self::try_reserve`] (design §14).
+    spares: Spares,
     alloc: A,
     _m: PhantomData<(K, V, C)>,
 }
@@ -180,14 +186,6 @@ impl<'a, K, V, A: Allocator, C: Counting> ReserveGuard<'a, K, V, A, C> {
         Ok(())
     }
 
-    /// Reserve a root-leaf block of tier capacity `cap`.
-    fn add_root(&mut self, cap: usize) -> Result<(), AllocError> {
-        debug_assert!(self.reserve.root.is_none());
-        let block = self.alloc.allocate(Plan::<K, V, C>::leaf_layout(cap))?;
-        self.reserve.root = Some((block.cast(), cap));
-        Ok(())
-    }
-
     fn add_internal(&mut self) -> Result<(), AllocError> {
         let block = self.alloc.allocate(Plan::<K, V, C>::INTERNAL_LAYOUT)?;
         Reserve::push(&mut self.reserve.internals, block.cast());
@@ -237,6 +235,7 @@ impl<K, V, A: Allocator + MoveStable, C: Counting> BTreeMap<K, V, A, C> {
             root: None,
             len: 0,
             height: 0,
+            spares: Spares::new(),
             alloc,
             _m: PhantomData,
         }
@@ -274,9 +273,10 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
         self.len == 0
     }
 
-    /// Remove every element and free every node. The map keeps its
-    /// allocator.
+    /// Remove every element and free every node, spares included (design
+    /// §14). The map keeps its allocator.
     pub fn clear(&mut self) {
+        self.free_spares();
         let root = self.root.take();
         let height = mem::replace(&mut self.height, 0);
         let len = mem::replace(&mut self.len, 0);
@@ -463,7 +463,7 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
                 // SAFETY: caller; `res` holds exactly the nodes this insert
                 // needs.
                 let pos = unsafe { self.insert_reserved(at, key, value, &mut res) };
-                res.release::<K, V, C, A>(&self.alloc);
+                self.recycle_reserve(&mut res);
                 Ok(pos)
             }
             Err(AllocError) => Err(InsertError::new((key, value))),
@@ -514,44 +514,49 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     /// (design §6.2): none if the leaf has room; otherwise one leaf, one
     /// internal node per consecutive full ancestor, and one more internal
     /// node if the split chain reaches the root. An empty tree needs one
-    /// leaf. On failure every node already obtained is freed and the tree
-    /// is untouched. Reads headers only; runs no user code.
-    pub(crate) fn reserve_for(&self, at: Option<(NodePtr, usize)>) -> Result<Reserve, AllocError> {
-        let mut guard = ReserveGuard::<K, V, A, C>::new(&self.alloc);
-        match at {
-            None => guard.add_root(Plan::<K, V, C>::first_tier())?,
-            Some((leaf, _)) => {
-                // SAFETY: `leaf` and its ancestors are live nodes (I4, I5).
-                unsafe {
-                    let cap = S::<K, V>::cap(leaf);
-                    if S::<K, V>::len(leaf) == cap && cap < Plan::<K, V, C>::L_CAP {
-                        // A full small root leaf grows by one tier instead
-                        // of splitting (only the root can be small, I7).
-                        debug_assert!(S::<K, V>::parent(leaf).is_none());
-                        guard.add_root(Plan::<K, V, C>::next_tier(cap))?;
-                    } else if S::<K, V>::len(leaf) == cap {
-                        guard.add_leaf()?;
-                        let mut n = leaf;
-                        loop {
-                            match S::<K, V>::parent(n) {
-                                None => {
-                                    guard.add_internal()?;
-                                    break;
-                                }
-                                Some(p) => {
-                                    if S::<K, V>::len(p) < Plan::<K, V, C>::I_CAP {
-                                        break;
-                                    }
-                                    guard.add_internal()?;
-                                    n = p;
-                                }
-                            }
+    /// root block; a full small root the next tier. Spares (design §14) are
+    /// used first. On failure every node already obtained is freed and the
+    /// tree and its spares are untouched. Reads headers only; runs no user
+    /// code.
+    pub(crate) fn reserve_for(
+        &mut self,
+        at: Option<(NodePtr, usize)>,
+    ) -> Result<Reserve, AllocError> {
+        let Some((leaf, _)) = at else {
+            // A first root: any spare root block, else tier 0.
+            return self.reserve_nodes(Some(None), 0, 0);
+        };
+        // SAFETY: `leaf` and its ancestors are live nodes (I4, I5).
+        unsafe {
+            let cap = S::<K, V>::cap(leaf);
+            if S::<K, V>::len(leaf) < cap {
+                return Ok(Reserve::new());
+            }
+            if cap < Plan::<K, V, C>::L_CAP {
+                // A full small root leaf grows by a tier instead of
+                // splitting (only the root can be small, I7).
+                debug_assert!(S::<K, V>::parent(leaf).is_none());
+                return self.reserve_nodes(Some(Some(cap)), 0, 0);
+            }
+            let mut internals = 0;
+            let mut n = leaf;
+            loop {
+                match S::<K, V>::parent(n) {
+                    None => {
+                        internals += 1;
+                        break;
+                    }
+                    Some(p) => {
+                        if S::<K, V>::len(p) < Plan::<K, V, C>::I_CAP {
+                            break;
                         }
+                        internals += 1;
+                        n = p;
                     }
                 }
             }
+            self.reserve_nodes(None, 1, internals)
         }
-        Ok(guard.into_inner())
     }
 
     /// Insert `(key, value)` at leaf edge `at` (or as the first element if
@@ -1015,6 +1020,10 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     /// the tree is held (never inside a [`ReservedInsert`] guard or a
     /// re-key in progress).
     pub(crate) fn maybe_shrink(&mut self) {
+        // A reservation expects growth: no shrink while armed (§14.2).
+        if self.spares.armed() {
+            return;
+        }
         let Some(root) = self.root else { return };
         if self.height != 0 {
             return;
@@ -1039,22 +1048,23 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
         }
     }
 
-    unsafe fn free_leaf(&self, n: NodePtr) {
+    /// Free a leaf the tree no longer uses (kept as a spare while a
+    /// reservation wants it, design §14.4).
+    unsafe fn free_leaf(&mut self, n: NodePtr) {
         // SAFETY: caller: `n` is a leaf of this tree, no longer referenced;
         // its layout follows from its recorded capacity (I10).
         unsafe {
-            let layout = Plan::<K, V, C>::leaf_layout(S::<K, V>::cap(n));
-            self.alloc.deallocate(n.cast(), layout);
+            let cap = S::<K, V>::cap(n);
+            self.give_back_leaf(n, cap);
         }
     }
 
-    unsafe fn free_internal(&self, n: NodePtr) {
+    /// Free an internal node the tree no longer uses (or keep it as a
+    /// spare, as [`Self::free_leaf`]).
+    unsafe fn free_internal(&mut self, n: NodePtr) {
         // SAFETY: caller: `n` is an internal node of this tree, no longer
         // referenced (I10).
-        unsafe {
-            self.alloc
-                .deallocate(n.cast(), Plan::<K, V, C>::INTERNAL_LAYOUT)
-        };
+        unsafe { self.give_back_internal(n) };
     }
 
     // ------------------------------------------------------------- iteration
@@ -1287,8 +1297,10 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     /// **Cost:** the worst case for any key is allocated up front: 1 leaf
     /// plus `height + 1` internal nodes, mostly freed on drop. A single small
     /// root leaf (or an empty map) needs just one block of the next
-    /// capacity tier instead. To move one
-    /// entry, prefer [`Self::try_replace_key`], which allocates only what the
+    /// capacity tier instead. Spares from [`Self::try_reserve`] are used
+    /// first and unused nodes go back to them on drop; the guard itself may
+    /// still allocate (it reserves the worst case for any key, which can
+    /// exceed the spares). To move one entry, prefer [`Self::try_replace_key`], which allocates only what the
     /// new position needs (usually nothing).
     ///
     /// ```
@@ -1307,10 +1319,10 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     ///
     /// `AllocError` if the reservation fails; the map is unchanged.
     pub fn try_reserve_insert(&mut self) -> Result<ReservedInsert<'_, K, V, A, C>, AllocError> {
-        let mut guard = ReserveGuard::<K, V, A, C>::new(&self.alloc);
-        match self.root {
-            // A first root of tier 0.
-            None => guard.add_root(Plan::<K, V, C>::first_tier())?,
+        // Spares first (design Â§14.5); only the rest is allocated.
+        let reserve = match self.root {
+            // A first root of tier 0 (or any spare root block).
+            None => self.reserve_nodes(Some(None), 0, 0)?,
             // SAFETY: the root is live.
             Some(r)
                 if self.height == 0 && unsafe { S::<K, V>::cap(r) } < Plan::<K, V, C>::L_CAP =>
@@ -1319,16 +1331,11 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
                 // the guard never shrink it, and if they empty the tree the
                 // block becomes the new root.
                 // SAFETY: as above.
-                guard.add_root(Plan::<K, V, C>::next_tier(unsafe { S::<K, V>::cap(r) }))?;
+                let cap = unsafe { S::<K, V>::cap(r) };
+                self.reserve_nodes(Some(Some(cap)), 0, 0)?
             }
-            Some(_) => {
-                guard.add_leaf()?;
-                for _ in 0..=self.height {
-                    guard.add_internal()?;
-                }
-            }
-        }
-        let reserve = guard.into_inner();
+            Some(_) => self.reserve_nodes(None, 1, self.height + 1)?,
+        };
         Ok(ReservedInsert::new(self, reserve))
     }
 
@@ -1516,7 +1523,7 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
                     // `new_cmp` disagreed with `Ord`; insert normally. Free
                     // the reservation for the wrong leaf first, so it does
                     // not compete with the real one near OOM.
-                    soft.res.release::<K, V, C, A>(&soft.map.alloc);
+                    soft.map.recycle_reserve(&mut soft.res);
                     // SAFETY: `at2` comes from the search just above.
                     match unsafe { soft.map.insert_vacant(at2, k, v) } {
                         Ok(_) => Ok(Some(None)),
@@ -1547,7 +1554,7 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
         if let Some(l) = u.leaf_layout {
             total += u.leaves * class(l);
         }
-        total
+        total + self.spare_bytes(&class)
     }
 
     /// Node counts and layouts of the tree (see [`NodeUsage`]).
@@ -1560,7 +1567,11 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
             leaf_layout: None,
             internal_layout: Plan::<K, V, C>::INTERNAL_LAYOUT,
             height: self.height,
+            spare_leaves: 0,
+            spare_internals: 0,
+            spare_root_blocks: 0,
         };
+        (u.spare_leaves, u.spare_internals, u.spare_root_blocks) = self.spare_counts();
         let Some(root) = self.root else { return u };
         if self.height == 0 {
             // SAFETY: live root leaf.
@@ -1627,6 +1638,13 @@ pub struct NodeUsage {
     /// Internal levels above the leaves: 0 for a single leaf or an empty
     /// tree. A lookup in a non-empty tree visits `height + 1` nodes.
     pub height: usize,
+    /// Spare full-leaf blocks held by a reservation
+    /// ([`BTreeMap::try_reserve`]); not counted in `leaves`.
+    pub spare_leaves: usize,
+    /// Spare internal-node blocks held by a reservation.
+    pub spare_internals: usize,
+    /// Spare small root-leaf blocks (at most one per capacity tier).
+    pub spare_root_blocks: usize,
 }
 
 /// Where a range bound falls inside one node.
@@ -2188,6 +2206,7 @@ impl<K, V, A: Allocator, C: Counting> IntoIterator for BTreeMap<K, V, A, C> {
     /// the iteration leaves them.
     fn into_iter(self) -> IntoIter<K, V, A, C> {
         let mut me = mem::ManuallyDrop::new(self);
+        me.free_spares();
         let root = me.root.take();
         let dying = {
             // SAFETY: the tree is detached from `me`, which is never dropped;
@@ -2357,7 +2376,7 @@ impl<'a, K, V, A: Allocator, C: Counting> ReservedInsert<'a, K, V, A, C> {
 
 impl<K, V, A: Allocator, C: Counting> Drop for ReservedInsert<'_, K, V, A, C> {
     fn drop(&mut self) {
-        self.reserve.release::<K, V, C, A>(&self.map.alloc);
+        self.map.recycle_reserve(&mut self.reserve);
         // The guard held no position; removals inside it did not shrink.
         self.map.maybe_shrink();
     }
@@ -2447,7 +2466,7 @@ impl<K, V, A: Allocator, C: Counting> Drop for SoftRemoval<'_, K, V, A, C> {
         // shape since `new` if the pair is still here, so the slots are as
         // `new` left them. Otherwise the tree is valid except for underflow
         // in `leaf` (insertions never free nodes, so `leaf` is live).
-        self.res.release::<K, V, C, A>(&self.map.alloc);
+        self.map.recycle_reserve(&mut self.res);
         unsafe {
             if let Some((k, v)) = self.kv.take() {
                 if self.height == 0 {

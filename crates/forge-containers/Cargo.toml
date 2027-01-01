@@ -1,6 +1,6 @@
 [package]
 name        = "forge-containers"
-version     = "0.2.0"
+version     = "0.2.1"
 description = "Containers for the forge-alloc memory family: fallible, allocator-generic BTreeMap/BTreeSet with order statistics, and an over-aligned zero-copy column buffer"
 edition.workspace      = true
 rust-version.workspace = true

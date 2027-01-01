@@ -281,6 +281,38 @@ impl<K, A: Allocator, C: Counting> BTreeSet<K, A, C> {
         })
     }
 
+    /// Reserve spare nodes so that the next `additional` insertions
+    /// (`insert`, `replace`, [`Self::try_replace`]) cannot fail for lack of
+    /// memory. "Ensure at least", idempotent; on `Err` the spares held
+    /// before the call are kept unchanged. See [`BTreeMap::try_reserve`].
+    ///
+    /// ```
+    /// use forge_containers::btree::{BTreeSet, Counted, Global};
+    ///
+    /// let mut zset: BTreeSet<(u64, u64), Global, Counted> = BTreeSet::default();
+    /// let members = [(5, 1), (3, 2), (9, 3)];
+    /// zset.try_reserve(members.len())?; // the only step that can fail
+    /// for m in members {
+    ///     zset.insert(m).expect("reserved");
+    /// }
+    /// zset.release_reserve();
+    /// assert_eq!(zset.rank(&(5, 1)), 1);
+    /// # Ok::<(), forge_containers::btree::AllocError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// `AllocError` if a spare cannot be allocated; see
+    /// [`BTreeMap::try_reserve`].
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocError> {
+        self.map.try_reserve(additional)
+    }
+
+    /// Free every spare node; see [`BTreeMap::release_reserve`].
+    pub fn release_reserve(&mut self) {
+        self.map.release_reserve();
+    }
+
     /// Exact heap footprint; see [`BTreeMap::heap_bytes`].
     pub fn heap_bytes(&self, class: impl Fn(NonZeroLayout) -> usize) -> usize {
         self.map.heap_bytes(class)
