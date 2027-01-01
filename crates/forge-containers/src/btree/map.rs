@@ -415,7 +415,12 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
             Some(Search::Found(n, _, i)) => {
                 // SAFETY: the slot is initialized; `replace` hands the old
                 // value back without dropping it here.
-                return Ok(Some(unsafe { ptr::replace(S::<K, V>::val(n, i), value) }));
+                let old = unsafe { ptr::replace(S::<K, V>::val(n, i), value) };
+                // Drop the unused key while `old` is still a local: a
+                // `K::drop` unwinding at the return would leak the value
+                // being returned (rust-lang/rust#47949).
+                drop(key);
+                return Ok(Some(old));
             }
             Some(Search::GoDown(leaf, i)) => {
                 // SAFETY: `leaf` is live (it came from the search).
@@ -697,7 +702,11 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
         K: Borrow<Q>,
         Q: ?Sized + Ord,
     {
-        self.remove_entry(key).map(|(_, v)| v)
+        let (k, v) = self.remove_entry(key)?;
+        // Not `.map(|(_, v)| v)`: a `K::drop` unwinding there leaks the
+        // value being returned (rust-lang/rust#47949); a local is dropped.
+        drop(k);
+        Some(v)
     }
 
     /// Remove `key`, returning the stored key and its value.
@@ -1276,8 +1285,15 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     where
         K: Ord,
     {
-        for (k, v) in iter {
-            self.insert(k, v)?;
+        let mut iter = iter.into_iter();
+        while let Some((k, v)) = iter.next() {
+            if let Err(e) = self.insert(k, v) {
+                // Drop the rest first, with the error a local: an item
+                // `Drop` unwinding at the return would leak the returned
+                // pair (rust-lang/rust#47949).
+                drop(iter);
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -1494,8 +1510,11 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
             // No shrink: the gap exists only above a leaf (height > 0).
             return Ok(Some(None));
         }
+        // The new key of a collision, dropped last (below).
+        let mut dead_key = None;
         let out = match found {
             Some(Search::Found(n, _, i)) => {
+                dead_key = Some(k);
                 // SAFETY: the slot is initialized.
                 Ok(Some(Some(unsafe { ptr::replace(S::<K, V>::val(n, i), v) })))
             }
@@ -1532,6 +1551,9 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
         drop(soft);
         // A collision removed an entry; no position is held any more.
         self.maybe_shrink();
+        // With the map repaired, and `out` still a local so that it is
+        // dropped (not leaked, rust-lang/rust#47949) if `K::drop` unwinds.
+        drop(dead_key);
         out
     }
 
@@ -2329,7 +2351,11 @@ impl<'a, K, V, A: Allocator, C: Counting> ReservedInsert<'a, K, V, A, C> {
         K: Borrow<Q>,
         Q: ?Sized + Ord,
     {
-        self.map.remove_entry_keep(key).map(|(_, v)| v)
+        let (k, v) = self.map.remove_entry_keep(key)?;
+        // As in `BTreeMap::remove`: the value must not leak if `K::drop`
+        // unwinds.
+        drop(k);
+        Some(v)
     }
 
     /// See [`BTreeMap::remove_entry`].
@@ -2361,7 +2387,11 @@ impl<'a, K, V, A: Allocator, C: Counting> ReservedInsert<'a, K, V, A, C> {
         let at = match self.map.search(&key) {
             Some(Search::Found(n, _, i)) => {
                 // SAFETY: the slot is initialized.
-                return Some(unsafe { ptr::replace(S::<K, V>::val(n, i), value) });
+                let old = unsafe { ptr::replace(S::<K, V>::val(n, i), value) };
+                // As in `BTreeMap::insert`: the old value must not leak if
+                // `K::drop` unwinds (the guard still recycles its nodes).
+                drop(key);
+                return Some(old);
             }
             Some(Search::GoDown(leaf, i)) => Some((leaf, i)),
             None => None,

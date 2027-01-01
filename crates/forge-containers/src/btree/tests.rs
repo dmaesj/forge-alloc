@@ -6467,19 +6467,46 @@ fn guards_within(size: u32) {
     let (st, mut m, _) = even_map_in::<Counted>(size);
     m.try_reserve(40).unwrap();
     let spares = spares_of(&m);
-    let allocs = st.allocs.get();
+    let u0 = m.node_usage();
+    let (live, allocs) = (st.live.get(), st.allocs.get());
     st.budget.set(Some(0));
     for i in 0..10 {
+        let before = spares_of(&m);
+        let u = m.node_usage();
         let g = m.try_reserve_insert().expect("from spares");
         assert_eq!(g.insert(Big::mk(4 * i + 1), 0), None);
+        // The guard's unused nodes all went back: the pool lost exactly
+        // what the tree gained, per kind.
+        let after = spares_of(&m);
+        let v = m.node_usage();
+        assert_eq!(before.0 - after.0, v.leaves - u.leaves, "leaves");
+        assert_eq!(before.1 - after.1, v.internals - u.internals, "internals");
     }
     // A guard dropped unused returns everything it took.
+    let before = spares_of(&m);
     let g = m.try_reserve_insert().expect("from spares");
     drop(g);
+    assert_eq!(spares_of(&m), before, "an unused guard returns every node");
     st.budget.set(None);
     assert_eq!(st.allocs.get(), allocs);
+    // B-7 third review: exact conservation, not just `now <= spares`.
+    // Nothing was allocated or freed; every node the tree gained came out
+    // of the pool (per kind; no root tier block is involved).
+    assert_eq!(st.live.get(), live, "no block freed");
     let now = spares_of(&m);
-    assert!(now.0 <= spares.0 && now.1 <= spares.1);
+    let u1 = m.node_usage();
+    assert_eq!(spares.2, 0);
+    assert_eq!(now.2, 0);
+    assert_eq!(now.0 + u1.leaves, spares.0 + u0.leaves, "leaves conserved");
+    assert_eq!(
+        now.1 + u1.internals,
+        spares.1 + u0.internals,
+        "internal nodes conserved"
+    );
+    assert!(
+        u1.leaves > u0.leaves,
+        "non-vacuous: the guards split leaves"
+    );
     check(&m);
     assert_exact(&st, &m);
     // Re-keys within the reservation: removals inside give nodes back.
@@ -7239,4 +7266,1006 @@ fn miri_try_reserve_try_clone_copies_no_spares() {
             assert_exact(&st, &m);
         }
     });
+}
+
+// ------------------------------- B-7 third review: panic windows under §14
+
+std::thread_local! {
+    /// `Some(n)`: the n-th following `Pk` comparison unwinds.
+    static PK_CMP: Cell<Option<usize>> = const { Cell::new(None) };
+    /// `Some(n)`: the n-th following `Pk` / `Pv` drop unwinds (unless the
+    /// thread is already unwinding).
+    static PK_DROP: Cell<Option<usize>> = const { Cell::new(None) };
+    /// `Pv::default` unwinds while set.
+    static PV_DEFAULT_BOMB: Cell<bool> = const { Cell::new(false) };
+    /// Live `Pk` and `Pv` objects.
+    static PK_LIVE: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Unwind without the panic hook (the fuzz unwinds thousands of times).
+fn unwind() -> ! {
+    std::panic::resume_unwind(Box::new(()))
+}
+
+/// Count `fuse` down; `true` (and disarmed) when it fires.
+fn burn(fuse: &'static std::thread::LocalKey<Cell<Option<usize>>>) -> bool {
+    fuse.with(|f| match f.get() {
+        Some(0) => {
+            f.set(None);
+            true
+        }
+        Some(n) => {
+            f.set(Some(n - 1));
+            false
+        }
+        None => false,
+    })
+}
+
+fn pk_born() {
+    PK_LIVE.with(|l| l.set(l.get() + 1));
+}
+
+fn pk_dies() {
+    PK_LIVE.with(|l| l.set(l.get().checked_sub(1).expect("double drop")));
+    if burn(&PK_DROP) && !std::thread::panicking() {
+        unwind();
+    }
+}
+
+fn pk_live() -> usize {
+    PK_LIVE.with(Cell::get)
+}
+
+fn pk_fuses(cmp: Option<usize>, drop: Option<usize>) {
+    PK_CMP.with(|f| f.set(cmp));
+    PK_DROP.with(|f| f.set(drop));
+}
+
+fn pk_disarm() {
+    pk_fuses(None, None);
+    PV_DEFAULT_BOMB.with(|b| b.set(false));
+}
+
+std::thread_local! {
+    /// A covered call refused inside [`unwinds`] (a counterexample).
+    static REFUSED: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Inside [`unwinds`]: record a refused covered call and unwind; `unwinds`
+/// then fails the test (a plain `panic!` there would be caught).
+fn refuse(what: &str) -> ! {
+    REFUSED.with(|r| *r.borrow_mut() = Some(what.into()));
+    unwind()
+}
+
+/// `true` if `f` unwound; fails the test if `f` called [`refuse`].
+fn unwinds(f: impl FnOnce()) -> bool {
+    let r = catch_unwind(AssertUnwindSafe(f)).is_err();
+    pk_disarm();
+    if let Some(what) = REFUSED.with(|r| r.borrow_mut().take()) {
+        panic!("{what}");
+    }
+    r
+}
+
+/// A key whose `Ord` and `Drop` unwind on a fuse. `W = 15`: 128 B, caps
+/// of 5 (deep trees); `W = 0`: small, with root-leaf tiers.
+#[derive(Debug)]
+struct Pk<const W: usize>(u32, [u64; W]);
+
+impl<const W: usize> Clone for Pk<W> {
+    fn clone(&self) -> Self {
+        Self::mk(self.0)
+    }
+}
+impl<const W: usize> Drop for Pk<W> {
+    fn drop(&mut self) {
+        pk_dies();
+    }
+}
+impl<const W: usize> PartialEq for Pk<W> {
+    fn eq(&self, o: &Self) -> bool {
+        self.0 == o.0
+    }
+}
+impl<const W: usize> Eq for Pk<W> {}
+impl<const W: usize> PartialOrd for Pk<W> {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl<const W: usize> Ord for Pk<W> {
+    fn cmp(&self, o: &Self) -> Ordering {
+        if burn(&PK_CMP) {
+            unwind();
+        }
+        self.0.cmp(&o.0)
+    }
+}
+impl<const W: usize> MakeKey for Pk<W> {
+    fn mk(k: u32) -> Self {
+        pk_born();
+        Pk(k, [0; W])
+    }
+}
+
+/// A value whose `Drop` (and `Default`) can unwind.
+#[derive(Debug, PartialEq)]
+struct Pv(u64);
+
+impl Pv {
+    fn of(v: u64) -> Self {
+        pk_born();
+        Pv(v)
+    }
+}
+impl Drop for Pv {
+    fn drop(&mut self) {
+        pk_dies();
+    }
+}
+/// The value `or_default` inserts.
+const PV_DEFAULT: u64 = u64::MAX;
+impl Default for Pv {
+    fn default() -> Self {
+        if PV_DEFAULT_BOMB.with(Cell::get) {
+            unwind();
+        }
+        Pv::of(PV_DEFAULT)
+    }
+}
+
+type PMap<const W: usize, C> = BTreeMap<Pk<W>, Pv, TestAlloc, C>;
+
+fn pval<const W: usize, C: Counting>(m: &PMap<W, C>, k: u32) -> Option<u64> {
+    m.get(&Pk::mk(k)).map(|v| v.0)
+}
+
+/// `full_leaves_map` with `Pk` keys: every leaf full except the right-spine
+/// one, and the first key of each full leaf.
+fn full_pk_map<C: Counting>(size: u32) -> (Rc<State>, PMap<15, C>, Vec<u32>) {
+    let (st, a) = test_alloc();
+    let mut m = PMap::<15, C>::new_in(a);
+    for i in 0..size {
+        m.insert(Pk::mk(1000 * i), Pv::of(0)).unwrap();
+    }
+    let mut leaves = leaves_of(&m);
+    leaves.pop();
+    for (first, len, cap) in &leaves {
+        for d in 1..=(cap - len) as u32 {
+            m.insert(Pk::mk(first.0 + d), Pv::of(0)).unwrap();
+        }
+    }
+    let firsts = leaves.iter().map(|l| l.0 .0).collect();
+    (st, m, firsts)
+}
+
+/// Every window in which user code runs while a covered call holds nodes
+/// taken from the spares (design §14.1, B-7 third review): the call
+/// unwinds, the nodes go back to the pool exactly, the map stays valid and
+/// the reservation still covers a splitting insertion.
+fn panic_windows_keep_spares<C: Counting>(size: u32) {
+    const WINDOWS: usize = 11;
+    for w in 0..WINDOWS {
+        let (st, mut m, firsts) = full_pk_map::<C>(size);
+        assert!(firsts.len() >= 3);
+        // `try_reserve(1)` on a large tree holds exactly one insertion's
+        // worst case, which is also what a guard takes.
+        m.try_reserve(1).unwrap();
+        let spares = spares_of(&m);
+        let len = m.len();
+        // `t` lands in a full leaf (a split); `from` is in another full
+        // leaf, so removing it frees no node.
+        let t = firsts[0] + 500;
+        let from = firsts[1];
+        st.budget.set(Some(0));
+        let mut removed = false;
+        let panicked = unwinds(|| match w {
+            0 => {
+                let _ = m.entry(Pk::mk(t)).or_insert_with(|| unwind());
+            }
+            1 => {
+                let _ = m.entry(Pk::mk(t)).or_insert_with_key(|_| unwind());
+            }
+            2 => {
+                PV_DEFAULT_BOMB.with(|b| b.set(true));
+                let _ = m.entry(Pk::mk(t)).or_default();
+            }
+            3..=6 => {
+                removed = true;
+                let probe = Pk::<15>::mk(t);
+                let _ = m.replace_key_impl(
+                    &Pk::mk(from),
+                    |x| {
+                        // 6: the debug check of `new_cmp` unwinds.
+                        if w == 6 && x.0 == t {
+                            unwind();
+                        }
+                        probe.cmp(x)
+                    },
+                    |old, v| match w {
+                        3 => unwind(),
+                        4 => {
+                            // The old key's `Drop` unwinds inside `f`.
+                            pk_fuses(None, Some(0));
+                            drop(old);
+                            (Pk::mk(t), v)
+                        }
+                        5 => {
+                            // `Ord` unwinds in the neighbour check.
+                            pk_fuses(Some(0), None);
+                            (Pk::mk(t), v)
+                        }
+                        _ => (Pk::mk(t), v),
+                    },
+                    true,
+                );
+            }
+            7 => {
+                // The guard's own search unwinds.
+                let g = m.try_reserve_insert().expect("from spares");
+                let k = Pk::mk(t);
+                pk_fuses(Some(0), None);
+                g.insert(k, Pv::of(1));
+            }
+            8 => {
+                // A removal inside the guard unwinds in the key's `Drop`.
+                removed = true;
+                let mut g = m.try_reserve_insert().expect("from spares");
+                let probe = Pk::<15>::mk(from);
+                pk_fuses(None, Some(0));
+                let _ = g.remove(&probe);
+            }
+            9 => {
+                // The guard's insertion onto a present key: the key passed
+                // in is dropped while the guard still holds the spares.
+                let g = m.try_reserve_insert().expect("from spares");
+                let k = Pk::mk(from);
+                let v = Pv::of(1);
+                pk_fuses(None, Some(0));
+                let _ = g.insert(k, v);
+            }
+            _ => {
+                // A plain insertion's search (nothing taken yet).
+                let k = Pk::mk(t);
+                let v = Pv::of(1);
+                pk_fuses(Some(3), None);
+                let _ = m.insert(k, v);
+            }
+        });
+        pk_disarm();
+        assert!(panicked, "window {w} did not unwind");
+        assert_eq!(spares_of(&m), spares, "window {w}: the spares came back");
+        assert_eq!(m.len(), len - usize::from(removed), "window {w}");
+        check(&m);
+        assert_exact(&st, &m);
+        assert_eq!(pk_live(), 2 * m.len(), "window {w}: leak or double drop");
+        let leaves = m.node_usage().leaves;
+        m.insert(Pk::mk(t), Pv::of(2))
+            .unwrap_or_else(|_| panic!("window {w}: reservation short"));
+        // Non-vacuous: the insertion split a full leaf.
+        assert_eq!(m.node_usage().leaves, leaves + 1, "window {w}");
+        st.budget.set(None);
+        check(&m);
+        assert_exact(&st, &m);
+        drop(m);
+        assert_eq!(st.live.get(), 0);
+        assert_eq!(pk_live(), 0);
+    }
+}
+
+#[test]
+fn miri_try_reserve_panic_windows_keep_spares() {
+    sized(&[40], &[40, 400], |s| {
+        for &size in s {
+            panic_windows_keep_spares::<Plain>(size);
+            panic_windows_keep_spares::<Counted>(size);
+        }
+    });
+}
+
+/// F-2, `try_extend`: on a refused insertion the rest of the iterator is
+/// dropped; an item `Drop` unwinding there must not leak the pair the error
+/// was carrying (map and set).
+#[test]
+fn miri_try_extend_unwinding_rest_leaks_no_pair() {
+    let (st, a) = test_alloc();
+    let mut m = PMap::<15, Plain>::new_in(a);
+    st.budget.set(Some(0));
+    let items = vec![(Pk::mk(1), Pv::of(1)), (Pk::mk(2), Pv::of(2))];
+    let panicked = unwinds(|| {
+        pk_fuses(None, Some(0));
+        let _ = m.try_extend(items);
+    });
+    assert!(panicked);
+    assert!(m.is_empty());
+    assert_eq!(pk_live(), 0, "the refused pair leaked");
+    let mut s = BTreeSet::<Pk<15>, _>::new_in(TestAlloc(st.clone()));
+    let keys = vec![Pk::mk(1), Pk::mk(2)];
+    let panicked = unwinds(|| {
+        pk_fuses(None, Some(0));
+        let _ = s.try_extend(keys);
+    });
+    assert!(panicked);
+    assert_eq!(pk_live(), 0, "the refused key leaked");
+    st.budget.set(None);
+    drop((m, s));
+    assert_eq!(st.live.get(), 0);
+}
+
+/// B-7 third review F-2: a key `Drop` that unwinds as a call returns must
+/// not leak the value being returned (rust-lang/rust#47949: a return value
+/// is not dropped when a later local's drop unwinds). Every site that drops
+/// a key after computing its owned result: `remove` (map, entry, guard),
+/// `insert` onto a present key (map, guard) and the re-key collision.
+#[test]
+fn miri_unwinding_key_drop_leaks_no_value() {
+    fn map(n: u32) -> (Rc<State>, PMap<15, Plain>) {
+        let (st, a) = test_alloc();
+        let mut m = PMap::<15, Plain>::new_in(a);
+        for i in 0..n {
+            m.insert(Pk::mk(i), Pv::of(u64::from(i))).unwrap();
+        }
+        (st, m)
+    }
+    for site in 0..6 {
+        let (st, mut m) = map(20);
+        let probe = Pk::<15>::mk(7);
+        let mut gone = 0;
+        let panicked = unwinds(|| match site {
+            0 => {
+                gone = 1;
+                pk_fuses(None, Some(0));
+                drop(m.remove(&probe));
+            }
+            1 => {
+                gone = 1;
+                let e = m.entry(Pk::mk(7));
+                pk_fuses(None, Some(0));
+                if let Entry::Occupied(e) = e {
+                    drop(e.remove());
+                }
+            }
+            2 => {
+                gone = 1;
+                let mut g = m.try_reserve_insert().unwrap();
+                pk_fuses(None, Some(0));
+                drop(g.remove(&probe));
+            }
+            3 => {
+                let (k, v) = (Pk::mk(7), Pv::of(100));
+                pk_fuses(None, Some(0));
+                drop(m.insert(k, v));
+            }
+            4 => {
+                let g = m.try_reserve_insert().unwrap();
+                let (k, v) = (Pk::mk(7), Pv::of(100));
+                pk_fuses(None, Some(0));
+                drop(g.insert(k, v));
+            }
+            _ => {
+                // Move 3 onto 7: the new key is dropped last.
+                gone = 1;
+                let _ = m.try_replace_key(
+                    &Pk::mk(3),
+                    |x| probe.cmp(x),
+                    |k, v| {
+                        drop(k);
+                        let nk = Pk::mk(7);
+                        pk_fuses(None, Some(0));
+                        (nk, v)
+                    },
+                );
+            }
+        });
+        pk_disarm();
+        assert!(panicked, "site {site} did not unwind");
+        drop(probe);
+        assert_eq!(m.len(), 20 - gone, "site {site}");
+        let want = match site {
+            3 | 4 => Some(100),
+            5 => Some(3),
+            _ => None,
+        };
+        assert_eq!(pval(&m, 7), want, "site {site}");
+        check(&m);
+        assert_eq!(pk_live(), 2 * m.len(), "site {site}: a value leaked");
+        drop(m);
+        assert_eq!(st.live.get(), 0);
+        assert_eq!(pk_live(), 0, "site {site}");
+    }
+}
+
+/// [`reserve_fuzz`] with every covered call also run in a panicking
+/// variant: `Ord` and element `Drop` unwinding at a random point, value
+/// closures, `Default`, `new_cmp`, re-key closures, guard searches and
+/// removals, `try_extend` iterators. A covered call that unwinds counts as
+/// one of the `n` (design §14.1); removals and drains unwind too. After
+/// every step the map equals the model (each outcome checked against what
+/// the unwinding call may legally have done), the accounting is exact and
+/// no key or value leaked or dropped twice. Returns (covered calls while
+/// armed, of which unwound).
+#[allow(clippy::too_many_lines)]
+fn reserve_panic_fuzz<const W: usize, C: Counting>(
+    seed: u64,
+    steps: usize,
+    space: u32,
+) -> (usize, usize) {
+    let mut stats = (0usize, 0usize);
+    let mut rng = adv_rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xfa11);
+    let (st, a) = test_alloc();
+    let mut m = PMap::<W, C>::new_in(a);
+    let mut model = StdMap::<u32, u64>::new();
+    let mut owed: Vec<usize> = Vec::new();
+    let lcap = Plan::<Pk<W>, Pv, C>::L_CAP as u64;
+    // `RESERVE_FUZZ_TRACE=1`: log every step (with `RESERVE_FUZZ_SEED`).
+    let trace = std::env::var("RESERVE_FUZZ_TRACE").is_ok();
+    if trace {
+        std::eprintln!("fuzz seed {seed} W {W} counted {}", C::COUNTED);
+    }
+    for step in 0..steps {
+        owed.retain(|&r| r > 0);
+        let armed = !owed.is_empty();
+        st.budget.set(armed.then_some(0));
+        let tick = 8 * step as u64;
+        let sp0 = spares_of(&m);
+        let len0 = m.len();
+        let keys0: Vec<u32> = model.keys().copied().collect();
+        // The step released the reservation, or may have removed and
+        // re-inserted a key (exempt from the "no insertion" check).
+        let mut released = false;
+        let key = |rng: &mut dyn FnMut() -> u64, model: &StdMap<u32, u64>| -> u32 {
+            let lo = model.keys().next().copied().unwrap_or(space / 2);
+            let hi = model.keys().next_back().copied().unwrap_or(space / 2);
+            match rng() % 4 {
+                0 => (rng() % u64::from(space)) as u32,
+                1 => hi.saturating_add(1 + (rng() % 3) as u32),
+                2 => lo.saturating_sub(1 + (rng() % 3) as u32),
+                _ => {
+                    let at = (rng() % u64::from(space)) as u32;
+                    model.range(at..).next().map_or(at, |(&k, _)| k) ^ 1
+                }
+            }
+        };
+        // This step's fuses: none, or one of the next few comparisons or
+        // drops.
+        let cmp = (rng() % 3 == 0).then(|| (rng() % 10) as usize);
+        let drp = (rng() % 3 == 0).then(|| (rng() % 4) as usize);
+        let who = format!("seed {seed} step {step}");
+        // Covered calls made this step (an unwinding one included).
+        let mut counted = 0usize;
+        let mut panicked = false;
+        // A panicking call that changed nothing must cost no spare.
+        let mut must_be_pristine = false;
+        let pick = rng() % 100;
+        if trace {
+            let h = m.node_usage().height;
+            std::eprintln!(
+                "step {step} pick {pick} cmp {cmp:?} drop {drp:?} len {len0} h {h} spares {sp0:?} owed {owed:?}"
+            );
+        }
+        match pick {
+            0..=7 => {
+                st.budget.set(None);
+                let n = match rng() % 6 {
+                    0 => 0,
+                    1 => (rng() % (4 * lcap + 4)) as usize,
+                    _ => (rng() % 12) as usize,
+                };
+                let before = spares_of(&m);
+                let fault = rng() % 4 == 0;
+                if fault {
+                    st.budget.set(Some((rng() % 4) as usize));
+                }
+                match m.try_reserve(n) {
+                    Ok(()) => owed.push(n),
+                    Err(_) => {
+                        assert!(fault);
+                        assert_eq!(spares_of(&m), before, "refused top-up changed spares");
+                    }
+                }
+            }
+            8 if rng() % 4 == 0 => {
+                m.release_reserve();
+                owed.clear();
+                released = true;
+            }
+            9..=12 => {
+                // Removal: `Ord` or the removed key's `Drop` may unwind.
+                let k = key(&mut rng, &model);
+                let probe = Pk::<W>::mk(k);
+                panicked = unwinds(|| {
+                    pk_fuses(cmp, drp);
+                    let _ = m.remove(&probe);
+                });
+                pk_disarm();
+                drop(probe);
+                if pval(&m, k).is_none() {
+                    model.remove(&k);
+                } else {
+                    assert!(panicked, "{who}: remove kept the key");
+                }
+            }
+            13..=14 => {
+                let first = rng() % 2 == 0;
+                panicked = unwinds(|| {
+                    let p = if first { m.pop_first() } else { m.pop_last() };
+                    pk_fuses(None, drp);
+                    drop(p);
+                });
+                let k = if first {
+                    model.keys().next()
+                } else {
+                    model.keys().next_back()
+                };
+                if let Some(&k) = k {
+                    model.remove(&k);
+                }
+            }
+            15..=17 => {
+                // Drain; element drops may unwind (yielded or in bulk).
+                let lo = key(&mut rng, &model);
+                let hi = lo.saturating_add((rng() % (3 * lcap + 3)) as u32);
+                let take = (rng() % 3) as usize;
+                let (plo, phi) = (Pk::<W>::mk(lo), Pk::<W>::mk(hi));
+                panicked = unwinds(|| {
+                    let mut d = m.drain_range(&plo..&phi);
+                    pk_fuses(None, drp);
+                    for _ in 0..take {
+                        drop(d.next());
+                    }
+                    drop(d);
+                });
+                pk_disarm();
+                drop((plo, phi));
+                model.retain(|&x, _| !(lo..hi).contains(&x));
+            }
+            18 => {
+                while let Some(p) = m.pop_last() {
+                    drop(p);
+                }
+                model.clear();
+            }
+            19 => {
+                // `retain`: the predicate or an element `Drop` may unwind.
+                let keep = rng() % 4 + 1;
+                let bomb = (rng() % 2 == 0).then(|| rng() % 8);
+                let mut r2 = adv_rng(rng());
+                let gone = RefCell::new(Vec::new());
+                let calls = Cell::new(0u64);
+                panicked = unwinds(|| {
+                    pk_fuses(None, drp);
+                    m.retain(|k, _| {
+                        calls.set(calls.get() + 1);
+                        if bomb == Some(calls.get()) {
+                            unwind();
+                        }
+                        let keep_it = r2() % 5 < keep;
+                        if !keep_it {
+                            gone.borrow_mut().push(k.0);
+                        }
+                        keep_it
+                    });
+                });
+                for k in gone.into_inner() {
+                    model.remove(&k);
+                }
+            }
+            20..=27 => {
+                // Re-key, with `new_cmp`, `f`, `Ord` and drops unwinding.
+                counted = 1;
+                let to = key(&mut rng, &model);
+                let from = model
+                    .range(key(&mut rng, &model)..)
+                    .next()
+                    .or(model.iter().next())
+                    .map(|(&f, _)| f);
+                let Some(from) = from else {
+                    let v = tick;
+                    let (pk, pvv) = (Pk::mk(to), Pv::of(v));
+                    panicked = unwinds(|| {
+                        pk_fuses(cmp, None);
+                        m.insert(pk, pvv)
+                            .unwrap_or_else(|_| refuse(&format!("covered insert ({who})")));
+                    });
+                    if !panicked {
+                        model.insert(to, v);
+                    }
+                    must_be_pristine = panicked;
+                    pk_disarm();
+                    finish_step(&mut owed, counted, panicked, armed, &mut stats);
+                    settle(
+                        &st,
+                        &m,
+                        &model,
+                        step,
+                        armed,
+                        (sp0, must_be_pristine, len0),
+                        (&keys0, released),
+                    );
+                    continue;
+                };
+                let mode = rng() % 5;
+                // A re-key onto its own key adds no key but may take spares.
+                released |= to == from;
+                let f_ran = Cell::new(false);
+                let probe = Pk::<W>::mk(to);
+                let old = Pk::<W>::mk(from);
+                let mut out = None;
+                panicked = unwinds(|| {
+                    pk_fuses(cmp, None);
+                    out = Some(m.replace_key_impl(
+                        &old,
+                        |x| {
+                            if mode == 1 && x.0 == to {
+                                unwind();
+                            }
+                            probe.cmp(x)
+                        },
+                        |k, v| {
+                            f_ran.set(true);
+                            match mode {
+                                2 => unwind(),
+                                3 => {
+                                    pk_fuses(None, drp.or(Some(0)));
+                                    drop(k);
+                                }
+                                4 => {
+                                    // Drop `k` first: unwinding out of a
+                                    // closure with a return value built
+                                    // leaks it (rust-lang/rust#47949).
+                                    drop(k);
+                                    pk_fuses(cmp.or(Some(1)), drp);
+                                }
+                                _ => drop(k),
+                            }
+                            (Pk::mk(to), v)
+                        },
+                        true,
+                    ));
+                });
+                pk_disarm();
+                drop((probe, old));
+                let moved = model[&from];
+                match out {
+                    Some(Ok(r)) => {
+                        assert!(!panicked);
+                        assert!(r.is_some());
+                        model.remove(&from);
+                        model.insert(to, moved);
+                    }
+                    Some(Err(_)) if armed => panic!("covered re-key refused ({who})"),
+                    Some(Err(_)) => panic!("unbudgeted re-key refused ({who})"),
+                    None if !f_ran.get() => must_be_pristine = true,
+                    None => {
+                        // The old entry is gone; the new pair went in only
+                        // onto a present key (the collision's key drop).
+                        model.remove(&from);
+                        match (model.get(&to).copied(), pval(&m, to)) {
+                            (Some(was), Some(now)) if now == was || now == moved => {
+                                model.insert(to, now);
+                            }
+                            (None, None) => {}
+                            (was, now) => panic!("{who}: re-key left {to}: {was:?} -> {now:?}"),
+                        }
+                    }
+                }
+            }
+            28..=33 => {
+                // Entry API.
+                counted = 1;
+                let k = key(&mut rng, &model);
+                let v = tick;
+                let mode = rng() % 7;
+                let pk = Pk::<W>::mk(k);
+                panicked = unwinds(|| {
+                    pk_fuses(cmp, drp);
+                    match mode {
+                        0 => {
+                            let _ = m.entry(pk).or_insert_with(|| unwind());
+                        }
+                        1 => {
+                            let _ = m.entry(pk).or_insert_with_key(|_| unwind());
+                        }
+                        2 => {
+                            PV_DEFAULT_BOMB.with(|b| b.set(true));
+                            let _ = m.entry(pk).or_default();
+                        }
+                        3 => {
+                            *m.entry(pk)
+                                .or_insert_with(|| Pv::of(v))
+                                .unwrap_or_else(|_| refuse(&format!("covered entry ({who})"))) =
+                                Pv::of(v);
+                        }
+                        4 => {
+                            let _ = m.entry(pk).and_modify(|_| unwind());
+                        }
+                        5 => {
+                            let _ = m
+                                .entry(pk)
+                                .or_default()
+                                .unwrap_or_else(|_| refuse(&format!("covered entry ({who})")));
+                        }
+                        _ => match m.entry(pk) {
+                            Entry::Vacant(e) => {
+                                e.insert(Pv::of(v))
+                                    .unwrap_or_else(|_| refuse(&format!("covered entry ({who})")));
+                            }
+                            Entry::Occupied(mut e) => drop(e.insert(Pv::of(v))),
+                        },
+                    }
+                });
+                pk_disarm();
+                let now = pval(&m, k);
+                let was = model.get(&k).copied();
+                if !panicked {
+                    let want = match mode {
+                        3 | 6 => Some(v),
+                        4 => was,
+                        _ => Some(was.unwrap_or(PV_DEFAULT)),
+                    };
+                    assert_eq!(now, want, "{who}: entry mode {mode}");
+                } else {
+                    // Either nothing happened, or the value was written and
+                    // an old value's drop unwound.
+                    assert!(
+                        now == was || now == Some(v),
+                        "{who}: entry {was:?} -> {now:?}"
+                    );
+                    must_be_pristine = now == was;
+                }
+                if let Some(now) = now {
+                    model.insert(k, now);
+                }
+            }
+            34..=38 => {
+                // Guard: a removal and an insertion inside it may unwind.
+                let k = key(&mut rng, &model);
+                let rk = key(&mut rng, &model);
+                let do_remove = rng() % 2 == 0;
+                let do_insert = rng() % 3 != 0;
+                // Removing a key and inserting it again adds no key but
+                // takes spares.
+                released |= do_remove && do_insert && k == rk;
+                let v = tick + 1;
+                let mut refused = false;
+                let called = Cell::new(false);
+                let (pk, prk) = (Pk::<W>::mk(k), Pk::<W>::mk(rk));
+                let pv = Pv::of(v);
+                panicked = unwinds(|| match m.try_reserve_insert() {
+                    Err(_) => refused = true,
+                    Ok(mut g) => {
+                        pk_fuses(cmp, drp);
+                        if do_remove {
+                            let _ = g.remove(&prk);
+                        }
+                        if do_insert {
+                            called.set(true);
+                            drop(g.insert(pk, pv));
+                        }
+                    }
+                });
+                pk_disarm();
+                drop(prk);
+                if refused {
+                    assert!(armed);
+                    assert_eq!(spares_of(&m), sp0, "refused guard took spares");
+                }
+                counted = usize::from(called.get());
+                if do_remove && pval(&m, rk).is_none() {
+                    model.remove(&rk);
+                }
+                let (was, now) = (model.get(&k).copied(), pval(&m, k));
+                if called.get() && !panicked {
+                    assert_eq!(now, Some(v), "{who}: guard insert");
+                } else {
+                    assert!(
+                        now == was || now == Some(v),
+                        "{who}: guard {was:?} -> {now:?}"
+                    );
+                }
+                if let Some(now) = now {
+                    model.insert(k, now);
+                }
+                must_be_pristine = panicked && m.len() == len0 && now == was;
+            }
+            39..=44 => {
+                // `try_extend`: the iterator, `Ord` or an old value's drop
+                // may unwind; each yielded item is a covered call. Armed,
+                // at most as many items as some open guarantee still owes.
+                let most = owed.iter().max().map_or(4, |&r| r.min(4)) as u64;
+                let items: Vec<(u32, u64)> = (0..rng() % most + 1)
+                    .map(|i| (key(&mut rng, &model), tick + i))
+                    .collect();
+                let stop = (rng() % 2 == 0).then(|| (rng() % items.len() as u64) as usize);
+                let yielded = Cell::new(0usize);
+                let src = items.clone();
+                panicked = unwinds(|| {
+                    pk_fuses(cmp, drp);
+                    let it = src.into_iter().map(|(k, v)| {
+                        if stop == Some(yielded.get()) {
+                            unwind();
+                        }
+                        yielded.set(yielded.get() + 1);
+                        (Pk::mk(k), Pv::of(v))
+                    });
+                    m.try_extend(it)
+                        .unwrap_or_else(|_| refuse(&format!("covered extend ({who})")));
+                });
+                pk_disarm();
+                let y = yielded.get();
+                counted = y;
+                for &(k, v) in &items[..y.saturating_sub(1)] {
+                    model.insert(k, v);
+                }
+                if let Some(&(k, v)) = y.checked_sub(1).map(|i| &items[i]) {
+                    let (was, now) = (model.get(&k).copied(), pval(&m, k));
+                    assert!(
+                        now == was || now == Some(v),
+                        "{who}: extend {was:?} -> {now:?}"
+                    );
+                    if !panicked {
+                        assert_eq!(now, Some(v));
+                    }
+                    if let Some(now) = now {
+                        model.insert(k, now);
+                    }
+                }
+            }
+            45..=49 => {
+                // Set-style replace: `Ord` or the old pair's drop unwinds.
+                counted = 1;
+                let k = key(&mut rng, &model);
+                let v = tick;
+                let (pk, pv) = (Pk::<W>::mk(k), Pv::of(v));
+                panicked = unwinds(|| {
+                    pk_fuses(cmp, None);
+                    let r = m
+                        .replace_entry(pk, pv)
+                        .unwrap_or_else(|_| refuse(&format!("covered replace ({who})")));
+                    pk_fuses(None, drp);
+                    drop(r);
+                });
+                pk_disarm();
+                let (was, now) = (model.get(&k).copied(), pval(&m, k));
+                assert!(
+                    now == was || now == Some(v),
+                    "{who}: replace {was:?} -> {now:?}"
+                );
+                if let Some(now) = now {
+                    model.insert(k, now);
+                }
+                must_be_pristine = panicked && now == was;
+            }
+            _ => {
+                counted = 1;
+                let k = key(&mut rng, &model);
+                let v = tick;
+                let (pk, pv) = (Pk::<W>::mk(k), Pv::of(v));
+                panicked = unwinds(|| {
+                    pk_fuses(cmp, drp);
+                    let old = m
+                        .insert(pk, pv)
+                        .unwrap_or_else(|_| refuse(&format!("covered insert ({who})")));
+                    drop(old);
+                });
+                pk_disarm();
+                let (was, now) = (model.get(&k).copied(), pval(&m, k));
+                assert!(
+                    now == was || now == Some(v),
+                    "{who}: insert {was:?} -> {now:?}"
+                );
+                if let Some(now) = now {
+                    model.insert(k, now);
+                }
+                must_be_pristine = panicked && now == was;
+            }
+        }
+        pk_disarm();
+        finish_step(&mut owed, counted, panicked, armed, &mut stats);
+        settle(
+            &st,
+            &m,
+            &model,
+            step,
+            armed,
+            (sp0, must_be_pristine, len0),
+            (&keys0, released),
+        );
+    }
+    check(&m);
+    drop(m);
+    assert_eq!(st.live.get(), 0);
+    assert_eq!(pk_live(), 0);
+    stats
+}
+
+/// Count this step's covered calls against every open guarantee (an
+/// unwinding call counts as one).
+fn finish_step(
+    owed: &mut [usize],
+    counted: usize,
+    panicked: bool,
+    armed: bool,
+    stats: &mut (usize, usize),
+) {
+    for r in owed.iter_mut() {
+        *r = r.saturating_sub(counted);
+    }
+    if armed && counted > 0 {
+        stats.0 += counted;
+        stats.1 += usize::from(panicked);
+    }
+}
+
+/// End-of-step checks for [`reserve_panic_fuzz`]: `before` is the spares,
+/// the "must be pristine" flag and the length at the start of the step;
+/// `keys` the keys then, and whether the step released the reservation.
+fn settle<const W: usize, C: Counting>(
+    st: &State,
+    m: &PMap<W, C>,
+    model: &StdMap<u32, u64>,
+    step: usize,
+    armed: bool,
+    (sp0, pristine, len0): ((usize, usize, usize), bool, usize),
+    (keys0, released): (&[u32], bool),
+) {
+    st.budget.set(None);
+    if pristine && armed {
+        assert_eq!(m.len(), len0);
+        assert_eq!(
+            spares_of(m),
+            sp0,
+            "step {step}: an unwound call kept spares"
+        );
+    }
+    // Only an insertion takes spares: a step that added no key (removals,
+    // drains, unwound calls, value replaces) leaves every kind at least
+    // where it was, whatever unwound.
+    if !released && model.keys().all(|k| keys0.binary_search(k).is_ok()) {
+        let sp = spares_of(m);
+        assert!(
+            sp.0 >= sp0.0 && sp.1 >= sp0.1 && sp.2 >= sp0.2,
+            "step {step}: spares lost without an insertion: {sp0:?} -> {sp:?}"
+        );
+    }
+    assert_eq!(m.len(), model.len(), "step {step}");
+    assert_eq!(pk_live(), 2 * m.len(), "step {step}: leak or double drop");
+    assert_exact(st, m);
+    if step % 8 == 0 {
+        check(m);
+    }
+    assert!(
+        m.iter()
+            .map(|(k, v)| (k.0, v.0))
+            .eq(model.iter().map(|(&k, &v)| (k, v))),
+        "step {step}: map differs from the model"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn try_reserve_panic_adversarial_search() {
+    let iters: u64 = std::env::var("RESERVE_FUZZ_ITERS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(40);
+    let mut total = (0, 0);
+    let only: Option<u64> = std::env::var("RESERVE_FUZZ_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    for seed in only.map_or(0..iters, |s| s..s + 1) {
+        for s in [
+            reserve_panic_fuzz::<15, Plain>(seed, 500, 120),
+            reserve_panic_fuzz::<15, Counted>(seed, 500, 400),
+            reserve_panic_fuzz::<0, Plain>(seed, 500, 300),
+            reserve_panic_fuzz::<0, Counted>(seed, 400, 2000),
+        ] {
+            total = (total.0 + s.0, total.1 + s.1);
+        }
+    }
+    std::eprintln!("covered calls {}, unwound {}", total.0, total.1);
+    // Non-vacuous: a good share of the covered calls unwound.
+    assert!(total.1 * 10 > total.0, "{total:?}");
 }

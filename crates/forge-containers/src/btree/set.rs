@@ -263,8 +263,15 @@ impl<K, A: Allocator, C: Counting> BTreeSet<K, A, C> {
     where
         K: Ord,
     {
-        for k in iter {
-            self.insert(k)?;
+        let mut iter = iter.into_iter();
+        while let Some(k) = iter.next() {
+            if let Err(e) = self.insert(k) {
+                // As in `BTreeMap::try_extend`: the rest is dropped while
+                // the error is a local, so an unwinding `Drop` leaks
+                // nothing.
+                drop(iter);
+                return Err(e);
+            }
         }
         Ok(())
     }

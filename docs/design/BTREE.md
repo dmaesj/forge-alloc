@@ -1643,6 +1643,24 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
   and a `try_replace_key` whose new position has room allocate nothing
   and take no spare. The guarantee counts calls, so such calls still count
   toward `n`; the spares they did not use stay for later.
+- **Unwinding calls count.** A covered call that panics (in `Ord`, a value
+  closure, `V::default`, `new_cmp`, the re-key closure `f`, or a key or
+  value `Drop`) counts as one of the `n`. The bound holds under that
+  definition: such a call inserts at most one element (14.3 counts
+  insertions, `m <= n`), and no node is lost on the way out. Every window
+  in which user code runs while a call holds nodes taken from the spares
+  returns them through `recycle_reserve` (to the pool while armed):
+  `or_insert_with` / `or_insert_with_key` / `or_default` (the `Recycle`
+  guard), `try_replace_key` (`SoftRemoval`'s drop, before it repairs the
+  underflow) and `ReservedInsert` (its drop, also when its search, a
+  removal's key `Drop` or the dropped key of a present-key insertion
+  unwinds). `insert`, `VacantEntry::insert`, `BTreeSet::replace` and each
+  `try_extend` item run user code only before taking spares (the search)
+  or after the insertion (the old value's or unused key's `Drop`). Nodes
+  that removals, drains and `retain` free go to the pool as they are
+  unlinked, before any element `Drop` that can unwind (a bulk drain drops
+  the elements in place and cuts the range out even while unwinding).
+  The `reserve_panic_fuzz` search exercises each of these windows.
 - **`release_reserve`** frees every spare and disarms recycling (14.4),
   then runs the best-effort root-leaf shrink that the reservation
   suppressed. `clear` and `Drop` (and `into_iter`) release the spares too.
@@ -1753,7 +1771,14 @@ frees one node and pulls at most one separator down into level `j`;
 whole-subtree frees (bulk drain) and root collapses free nodes without
 adding elements; rotations and multi-element shifts move elements
 sideways with no net change per level; removals only take elements
-out. So with `fr` nodes freed on level `j`:
+out. The bulk-drain cut moves one element up: the largest kept element
+of the lower side becomes the separator in the lowest common ancestor of
+the two boundary paths. But the paths leave that ancestor through
+different edges `e < f`, so its keys `e..f` lie in the range, at least
+one of them, and the cut removes them there. The ancestor's level
+changes by `1 - (f - e) <= 0` elements and the level the element left
+only loses one, so the cut adds no element to any level. So with `fr`
+nodes freed on level `j`:
 `E_j(end) <= E_j(start) + m - S + fr` and `F_j(end) = F_j(start) + S - fr`,
 i.e. `G_j = S - fr`. The fill invariant at the end,
 `E_j(end) >= min_j * (F_j(end) - 1) + d_j`, gives

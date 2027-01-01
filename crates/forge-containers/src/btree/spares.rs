@@ -214,6 +214,11 @@ impl<K, V, A: Allocator, C: Counting> BTreeMap<K, V, A, C> {
     /// covers `max(a, b)`. It never frees spares; `try_reserve(0)` does
     /// nothing. Inserting a key that is already present replaces the value
     /// and uses no spare (it still counts as one of the `additional` calls).
+    /// A covered call that unwinds (a panic in `Ord`, a value closure,
+    /// `Default`, `new_cmp`, the re-key closure or a key or value `Drop`)
+    /// also counts as one: it inserts at most one element, every spare it
+    /// took goes back to the pool, and the map stays valid, so the rest of
+    /// the `additional` calls stay covered.
     ///
     /// **Cost:** O(height) plus one allocation per missing spare. The
     /// spares are a worst case for any keys: up to `additional` leaves, fewer

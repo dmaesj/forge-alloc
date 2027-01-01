@@ -241,7 +241,11 @@ impl<'a, K, V, A: Allocator, C: Counting> OccupiedEntry<'a, K, V, A, C> {
 
     /// Remove the entry, returning the value.
     pub fn remove(self) -> V {
-        self.remove_entry().1
+        let (k, v) = self.remove_entry();
+        // Not `.1` on the pair: a `K::drop` unwinding at the end of the
+        // call would leak the value (rust-lang/rust#47949).
+        drop(k);
+        v
     }
 
     /// Remove the entry, returning the stored key and the value.

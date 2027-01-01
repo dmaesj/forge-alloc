@@ -41,6 +41,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Internal: node frees go through the spare pool. No behaviour change when no
   reservation is held.
 
+### Fixed
+
+- A key `Drop` that panicked as a call returned leaked the value being
+  returned (rustc does not drop a return value when a later local's drop
+  unwinds, rust-lang/rust#47949): `remove` (map, `OccupiedEntry`,
+  `ReservedInsert`), `insert` onto a present key (map and guard), the
+  `try_replace_key` collision, and the refused pair of `try_extend` (map and
+  set) when dropping the rest of the iterator panicked. The unused key is now
+  dropped while the result is still a local.
+
 ## [0.2.0] - 2026-12-31
 
 ### Added
