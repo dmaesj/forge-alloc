@@ -1270,6 +1270,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(owner.inner.remote.queue_capacity, MAX_QUEUE_CAPACITY);
+        // Exactly `u32::MAX` fits a u32 but must still be clamped: depth
+        // `u32::MAX` is the closed sentinel.
+        let exact: SlabOwner<u64, InlineBacked<512>> = SlabOwner::with_batch_policy(
+            8,
+            InlineBacked::<512>::new(),
+            BatchPolicy::Fixed(64),
+            u32::MAX as usize,
+        )
+        .unwrap();
+        assert_eq!(exact.inner.remote.queue_capacity, MAX_QUEUE_CAPACITY);
         let remote = owner.remote();
         let layout = NonZeroLayout::for_type::<u64>().unwrap();
         let p = owner.allocate(layout).unwrap();

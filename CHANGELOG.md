@@ -47,6 +47,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The queue link is written through a pointer derived from the slab, not
     the caller's, so a remote free through a pointer valid for fewer than
     4 bytes (for example from a `&mut u8` to a 1-byte `T`) is sound.
+  - A remote free now writes the slot's first 4 bytes during the call,
+    from the freeing thread (in 0.4.2 the slot was untouched until the
+    owner drained it). So no reference to the slot, such as a `&T` or
+    `&mut T` function argument, may be live across `deallocate` /
+    `try_deallocate`; both safety sections say so. This is the second
+    stricter point of the safety contract.
   - Drained slots are reused in a different order: oldest-freed first
     (the drain walks the queue newest-first onto the LIFO freelist), where
     0.4.2 reused the newest-freed first.

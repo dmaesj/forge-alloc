@@ -1,7 +1,7 @@
 //! Loom concurrency models for the `layout` module.
 //!
-//! Miri is single-threaded and catches Stacked Borrows + raw UB on one
-//! interleaving. Loom permutes the legal interleavings of a
+//! Miri catches Stacked / Tree Borrows violations, raw UB and data races,
+//! but on the one schedule (per seed) it runs. Loom permutes the legal interleavings of a
 //! tiny model program through C11's `Acquire/Release/Relaxed` semantics
 //! and checks invariants on every one. It catches **concurrency bugs**
 //! that miri's single-threaded execution cannot: missing acquire fences,

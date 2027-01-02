@@ -192,6 +192,7 @@ fn main() {
     drop(audio_tx);
     let processed = mixer_handle.join().unwrap();
     println!("audio mixer joined after processing {processed} events");
-    // audio_owner drops here; SlabOwner::drop sets closed=true under
-    // the queue mutex and drains any remaining remote-pushed entries.
+    // audio_owner drops here; SlabOwner::drop closes the remote-free queue
+    // and takes what is left in it with one atomic swap, returning those
+    // slots to the slab.
 }
