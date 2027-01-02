@@ -56,6 +56,9 @@ struct Input {
     backing: Backing,
     classes: Classes,
     slots: u8,
+    /// `Some`: one count per class through `with_class_slots` (the first
+    /// `N` entries, each 1..=32); `None`: one count for every class.
+    per_class: Option<[u8; 8]>,
     ops: Vec<Op>,
 }
 
@@ -80,7 +83,8 @@ fn valid(sizes: &[usize]) -> bool {
 
 struct Model<'a> {
     sizes: &'a [usize],
-    slots: usize,
+    /// Slot count of each class.
+    slots: Vec<usize>,
     used: Vec<usize>,
 }
 
@@ -94,11 +98,15 @@ impl Model<'_> {
 fn run<B: Allocator + FixedRange, const N: usize>(
     a: &SizeClassed<B, N>,
     sizes: &[usize],
-    slots: usize,
+    slots: &[usize],
     ops: &[Op],
 ) {
     assert_eq!(&a.class_sizes()[..], sizes);
-    let mut m = Model { sizes, slots, used: vec![0; N] };
+    let mut m = Model {
+        sizes,
+        slots: slots.to_vec(),
+        used: vec![0; N],
+    };
     let mut live: Vec<Block> = Vec::new();
     let mut next_id = 1u32;
 
@@ -110,22 +118,32 @@ fn run<B: Allocator + FixedRange, const N: usize>(
                  id: u32|
      -> Option<Block> {
         let want = m.pick(layout);
-        let class_free = want.is_some_and(|c| m.used[c] < m.slots);
+        let class_free = want.is_some_and(|c| m.used[c] < m.slots[c]);
         let b = match r {
             Ok(b) => b,
             Err(_) => {
-                assert!(!class_free, "class allocation failed with a free slot: {layout:?}");
+                assert!(
+                    !class_free,
+                    "class allocation failed with a free slot: {layout:?}"
+                );
                 return None;
             }
         };
         let p = b.cast::<u8>();
         assert_eq!(p.as_ptr().addr() % layout.align().get(), 0, "misaligned");
-        assert!(b.len() >= layout.size().get(), "block shorter than requested");
+        assert!(
+            b.len() >= layout.size().get(),
+            "block shorter than requested"
+        );
         // SAFETY: live block from `a` with `layout`.
         let us = unsafe { a.usable_size(p, layout) };
         let class = if class_free {
             let c = want.unwrap();
-            assert_eq!(us, Some(m.sizes[c]), "not served from class {c}: {layout:?}");
+            assert_eq!(
+                us,
+                Some(m.sizes[c]),
+                "not served from class {c}: {layout:?}"
+            );
             assert_eq!(b.len(), m.sizes[c]);
             m.used[c] += 1;
             Some(c)
@@ -147,7 +165,13 @@ fn run<B: Allocator + FixedRange, const N: usize>(
         }
         // SAFETY: fresh block of `b.len()` bytes.
         unsafe { common::fill(p, pl, id) };
-        Some(Block { ptr: p, layout, len: pl, id, class })
+        Some(Block {
+            ptr: p,
+            layout,
+            len: pl,
+            id,
+            class,
+        })
     };
 
     for (step, op) in ops.iter().take(MAX_OPS).enumerate() {
@@ -199,8 +223,12 @@ fn run<B: Allocator + FixedRange, const N: usize>(
                         a.shrink(b.ptr, b.layout, new)
                     }
                 };
-                let others: Vec<Block> =
-                    live.iter().enumerate().filter(|&(j, _)| j != idx).map(|(_, o)| *o).collect();
+                let others: Vec<Block> = live
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != idx)
+                    .map(|(_, o)| *o)
+                    .collect();
                 // The default grow / shrink allocates the new block while
                 // the old one is still live, then frees the old one.
                 if let Ok(nb) = r {
@@ -210,7 +238,11 @@ fn run<B: Allocator + FixedRange, const N: usize>(
                 if r.is_ok() {
                     // Check routing / overlap against the blocks still live
                     // (the old one is freed by now), then refill.
-                    let mut m_with_old = Model { sizes: m.sizes, slots: m.slots, used: m.used.clone() };
+                    let mut m_with_old = Model {
+                        sizes: m.sizes,
+                        slots: m.slots.clone(),
+                        used: m.used.clone(),
+                    };
                     let placed = place(a, &mut m_with_old, &others, r, new, next_id).unwrap();
                     next_id += 1;
                     m.used = m_with_old.used;
@@ -222,7 +254,7 @@ fn run<B: Allocator + FixedRange, const N: usize>(
                     let req = new_size.max(b.layout.align().get());
                     let c = m.pick(new);
                     assert!(
-                        !c.is_some_and(|c| m.used[c] < m.slots),
+                        !c.is_some_and(|c| m.used[c] < m.slots[c]),
                         "resize to a class with a free slot failed ({req})"
                     );
                     unsafe { common::verify(b.ptr, b.len, b.id, "after failed resize") };
@@ -248,22 +280,47 @@ fn run<B: Allocator + FixedRange, const N: usize>(
     assert_eq!(a.corruption_events(), 0, "corruption event recorded");
 }
 
+fn counts<const N: usize>(input: &Input, slots: u32) -> [u32; N] {
+    let mut c = [slots; N];
+    if let Some(raw) = input.per_class {
+        for (c, r) in c.iter_mut().zip(raw) {
+            *c = 1 + u32::from(r % 32);
+        }
+    }
+    c
+}
+
+fn build<B: Allocator + FixedRange, const N: usize>(
+    backing: B,
+    input: &Input,
+    sizes: [usize; N],
+    counts: [u32; N],
+) -> Result<SizeClassed<B, N>, forge_alloc::AllocError> {
+    if input.per_class.is_some() {
+        SizeClassed::with_class_slots(backing, sizes, counts)
+    } else {
+        SizeClassed::with_class_sizes(backing, sizes, counts[0])
+    }
+}
+
 fn with_backing<B: Allocator + FixedRange>(backing: B, input: &Input, slots: u32) {
     match input.classes {
         Classes::Default => {
+            let counts = counts::<8>(input, slots);
             // Refused when the backing is too small for the regions.
-            let Ok(a) = SizeClassed::with_default_classes(backing, slots) else {
+            let Ok(a) = build(backing, input, forge_alloc::DEFAULT_CLASS_SIZES_8, counts) else {
                 return;
             };
             let sizes = *a.class_sizes();
-            run(&a, &sizes, slots as usize, &input.ops);
+            run(&a, &sizes, &counts.map(|c| c as usize), &input.ops);
         }
         Classes::Custom(e) => {
             let sizes = e.map(|x| 1usize << (x % 14));
-            match SizeClassed::with_class_sizes(backing, sizes, slots) {
+            let counts = counts::<4>(input, slots);
+            match build(backing, input, sizes, counts) {
                 Ok(a) => {
                     assert!(valid(&sizes), "invalid class table accepted: {sizes:?}");
-                    run(&a, &sizes, slots as usize, &input.ops);
+                    run(&a, &sizes, &counts.map(|c| c as usize), &input.ops);
                 }
                 Err(_) => {
                     // Refused: invalid table, or the backing was too small.
@@ -285,7 +342,9 @@ fuzz_target!(|input: Input| {
         Backing::Heap(n) => {
             let size = 4096 + usize::from(n) * 64;
             let Ok(hb) = HeapBytes::new(size) else { return };
-            let Ok(arena) = BumpArena::new(hb) else { return };
+            let Ok(arena) = BumpArena::new(hb) else {
+                return;
+            };
             with_backing(arena, &input, slots);
         }
     }

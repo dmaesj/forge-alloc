@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — `forge-alloc`
+- `SizeClassed::with_class_slots(backing, class_sizes, slots)`: one slot
+  count per class, so each class can be sized to its share of the
+  workload. `with_class_sizes` now calls it with one count repeated. In
+  the allocator comparison a KV mix over 13 classes reserves 11 MiB
+  instead of 512 MiB at the same speed, and the fragmentation workload,
+  which uniform counts could not run, is level with mimalloc.
+
 ### Changed — `forge-alloc`
 - `SlabOwner`: the per-call drain check is cheaper. A `Fixed` policy's
   drain point (`n.min(queue_capacity).max(1)`) is worked out once at

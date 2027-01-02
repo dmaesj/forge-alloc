@@ -240,6 +240,27 @@ neither thread sleeps (median of 7, two runs each, alternated):
 So the Linux (e) row measures scheduling, not the allocator; the probe is
 the number to track for `SlabOwner`.
 
+## SizeClassed per-class counts
+
+`SizeClassed::with_class_slots` takes one slot count per class. The (b)
+and (d) rows now size each of the 13 classes (16 B to 64 KiB) to the KV
+mix: expected live count `mu` plus `8 * sqrt(mu) + 16`
+(`kv_class_slots` in the bench). Windows, `alloc_report`, one run, min
+of 15:
+
+| | ns/op | reserved | resident at end / requested |
+|---|---:|---:|---:|
+| (b) uniform counts (before) | 14.6 | 512 MiB | - |
+| (b) per-class counts | 14.7 | 11.0 MiB | - |
+| (b) mimalloc / `SpanHeap` | 13.6 / 14.6 | - | - |
+| (d) per-class counts | 14.5 | 44.3 MiB | 1.42x |
+| (d) mimalloc / `SpanHeap` | 14.5 / 12.6 | - | 1.38x / 1.30x |
+
+Speed is unchanged and the reservation drops 46x on (b). (d), which
+uniform counts could not run, is now level with mimalloc; its resident
+overhead (1.42x) is the power-of-two class rounding. `SpanHeap` remains
+faster on (d) and is the choice when the mix is not known up front.
+
 ## Where forge wins, loses, ties
 
 **Wins**
@@ -265,7 +286,10 @@ the number to track for `SlabOwner`.
 
 - (b) KV churn: `SizeClassed` with 13 classes is level with mimalloc (15.1
   vs 14.6 ns), but only by reserving every class for the worst case (512
-  MiB for 2.8 MiB of live data).
+  MiB for 2.8 MiB of live data). *(Unreleased: with per-class counts from
+  `with_class_slots`, sized to the KV mix, it reserves 11 MiB at the same
+  speed, 14.7 vs 13.6 ns; see [SizeClassed per-class
+  counts](#sizeclassed-per-class-counts).)*
 - (c) phase freed block by block: `SizeClassed` and `SpanHeap` are within
   about 10% of mimalloc. The bulk-free guard gives `SpanHeap` nothing at
   this scale, as expected: it batches decommits, and a 1.3 MiB phase
@@ -324,6 +348,10 @@ the number to track for `SlabOwner`.
    today the only `FixedRange` fallbacks are bump-style and leak), would
    make its speed usable on heavy-tailed mixes without worst-case sizing
    of every class.
+   *Done (unreleased): per-class counts (`with_class_slots`); (b) reserves
+   11 MiB instead of 512 and (d) now runs, level with mimalloc. A freeing
+   overflow was not built: `SpanHeap` alone is within 2% of `SizeClassed`
+   on (b), so for mixes that cannot be bounded the answer is `SpanHeap`.*
 
 ## Limits of this baseline
 

@@ -99,6 +99,25 @@ single bump arena, simpler than a full malloc.
 class's stride. `InlineBacked` (`MAX_ALIGN = 16`) caps at 16-byte
 classes; use `MmapBacked` or `System` for larger.
 
+**Sizing**: a class that fills up sends its requests to the backing,
+which for a bump-style backing never reuses them. When you know the
+size mix, give each class its own count with `with_class_slots` (its
+expected peak live count plus headroom) instead of sizing every class
+for the busiest one:
+
+```rust
+let gp = SizeClassed::with_class_slots(
+    MmapBacked::new(4 * 1024 * 1024)?,
+    DEFAULT_CLASS_SIZES_8,
+    [2048, 2048, 1024, 512, 256, 128, 64, 32],
+)?;
+```
+
+In the allocator comparison a KV mix over 13 classes (16 B to 64 KiB)
+needed 512 MiB reserved with one count for every class and 11 MiB with
+per-class counts, at the same speed. When the mix cannot be bounded up
+front, use `SpanHeap` instead: it grows, shrinks and returns memory.
+
 ---
 
 ## Growable heap that gives memory back

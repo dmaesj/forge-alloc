@@ -264,7 +264,30 @@ impl<B: Allocator + FixedRange, const CLASSES: usize> SizeClassed<B, CLASSES> {
         class_sizes: [usize; CLASSES],
         slots_per_class: u32,
     ) -> Result<Self, AllocError> {
-        if CLASSES == 0 || slots_per_class == 0 {
+        Self::with_class_slots(backing, class_sizes, [slots_per_class; CLASSES])
+    }
+
+    /// Construct with explicit class sizes and one slot count per class.
+    ///
+    /// Class `i` reserves `class_sizes[i] * slots[i]` bytes from `backing`,
+    /// so each class can be sized to its own share of the workload instead
+    /// of every class paying for the busiest one. With a uniform count,
+    /// a 64 KiB class costs 4096 times a 16 B class for the same number of
+    /// slots; per-class counts let the large, rare classes stay small.
+    ///
+    /// The same rules as [`with_class_sizes`](Self::with_class_sizes)
+    /// apply, and every count must be at least 1. When a class is full,
+    /// its requests fall through to `backing.allocate`, exactly as for an
+    /// oversized request, so size each class with headroom for its peak
+    /// live count: with a bump-style backing, fallthrough memory is not
+    /// reused. For size mixes that cannot be bounded up front, use
+    /// [`SpanHeap`](crate::SpanHeap), which grows and returns memory.
+    pub fn with_class_slots(
+        backing: B,
+        class_sizes: [usize; CLASSES],
+        slots: [u32; CLASSES],
+    ) -> Result<Self, AllocError> {
+        if CLASSES == 0 || slots.contains(&0) {
             return Err(AllocError);
         }
         // Validate strictly increasing, power-of-two, >= sizeof(FreeLink).
@@ -293,7 +316,7 @@ impl<B: Allocator + FixedRange, const CLASSES: usize> SizeClassed<B, CLASSES> {
         let mut built = 0usize;
         for i in 0..CLASSES {
             let stride = class_sizes[i];
-            let total = match stride.checked_mul(slots_per_class as usize) {
+            let total = match stride.checked_mul(slots[i] as usize) {
                 Some(t) => t,
                 None => break,
             };
@@ -322,7 +345,7 @@ impl<B: Allocator + FixedRange, const CLASSES: usize> SizeClassed<B, CLASSES> {
                  backing impl bug, not a SizeClassed bug",
             );
             let base_offset = region_addr - backing_addr;
-            slabs[i].write(UntypedSlab::new(base_offset, stride, slots_per_class));
+            slabs[i].write(UntypedSlab::new(base_offset, stride, slots[i]));
             class_layouts[i].write(layout);
             built += 1;
         }
@@ -627,6 +650,64 @@ mod tests {
     fn rejects_zero_slots_per_class() {
         let r =
             SizeClassed::<_, 4>::with_class_sizes(InlineBacked::<8192>::new(), [8, 16, 32, 64], 0);
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn rejects_a_zero_count_in_class_slots() {
+        let r = SizeClassed::<_, 4>::with_class_slots(
+            InlineBacked::<8192>::new(),
+            [8, 16, 32, 64],
+            [4, 4, 0, 4],
+        );
+        assert!(r.is_err());
+    }
+
+    /// Each class holds exactly its own count; once full, its requests fall
+    /// through to the backing (outside every class region), and freed slots
+    /// are reused.
+    #[test]
+    fn class_slots_sets_each_class_capacity() {
+        let counts = [3u32, 1, 5, 2];
+        let sc = SizeClassed::<_, 4>::with_class_slots(
+            BumpArena::new(MmapBacked::new(64 * 1024).unwrap()).unwrap(),
+            [8, 16, 32, 64],
+            counts,
+        )
+        .unwrap();
+        for (i, &size) in sc.class_sizes().clone().iter().enumerate() {
+            let l = NonZeroLayout::from_size_align(size, size).unwrap();
+            let mut got = Vec::new();
+            for _ in 0..counts[i] {
+                let p = sc.allocate(l).unwrap().cast::<u8>();
+                assert_eq!(sc.route_dealloc(p), Some(i), "class {i} slot");
+                got.push(p);
+            }
+            // Class full: the next request comes from the backing.
+            let spill = sc.allocate(l).unwrap().cast::<u8>();
+            assert_eq!(sc.route_dealloc(spill), None, "class {i} spill");
+            // A freed slot is reused before the backing.
+            unsafe { sc.deallocate(got[0], l) };
+            let again = sc.allocate(l).unwrap().cast::<u8>();
+            assert_eq!(again, got[0]);
+        }
+    }
+
+    /// `with_class_sizes` is `with_class_slots` with one count repeated.
+    #[test]
+    fn class_sizes_matches_uniform_class_slots() {
+        let bump = || BumpArena::new(MmapBacked::new(64 * 1024).unwrap()).unwrap();
+        let a = SizeClassed::<_, 4>::with_class_sizes(bump(), [8, 16, 32, 64], 4).unwrap();
+        let b = SizeClassed::<_, 4>::with_class_slots(bump(), [8, 16, 32, 64], [4; 4]).unwrap();
+        assert_eq!(a.region_sizes, b.region_sizes);
+    }
+
+    /// A backing too small for a later class fails construction and hands
+    /// the earlier classes' regions back.
+    #[test]
+    fn class_slots_too_big_for_backing_fails_cleanly() {
+        let r =
+            SizeClassed::<_, 2>::with_class_slots(InlineBacked::<1024>::new(), [8, 64], [16, 1000]);
         assert!(r.is_err());
     }
 

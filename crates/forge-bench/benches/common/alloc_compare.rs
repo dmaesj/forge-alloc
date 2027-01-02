@@ -245,6 +245,50 @@ pub fn size_classed_13(slots: u32) -> Forge<SizeClassed<MmapBacked, 13>> {
     Forge(SizeClassed::with_class_sizes(backing, CLASSES_13, slots).unwrap())
 }
 
+/// Per-class slot counts for [`CLASSES_13`] sized to `live` blocks of
+/// [`kv_size`]: each class gets its expected live count `mu` plus
+/// `8 * sqrt(mu) + 16` of headroom, so a random churn essentially never
+/// overflows a class into the (non-reusing) backing.
+pub fn kv_class_slots(live: usize) -> [u32; 13] {
+    // Probability of each class: walk every size in each band of kv_size.
+    let bands = [
+        (16usize, 256usize, 0.900f64),
+        (257, 4096, 0.090),
+        (4097, 65536, 0.010),
+    ];
+    let mut p = [0f64; 13];
+    for (lo, hi, mass) in bands {
+        let each = mass / (hi - lo + 1) as f64;
+        for s in lo..=hi {
+            let class = CLASSES_13.iter().position(|&c| c >= s).unwrap();
+            p[class] += each;
+        }
+    }
+    p.map(|p| {
+        let mu = live as f64 * p;
+        (mu + 8.0 * mu.sqrt()).ceil() as u32 + 16
+    })
+}
+
+/// `SizeClassed` over [`CLASSES_13`] with per-class counts from
+/// [`kv_class_slots`]. The backing holds the class regions, one stride of
+/// alignment padding per class, and 1 MiB for any spill.
+pub fn size_classed_13_sized(live: usize) -> Forge<SizeClassed<MmapBacked, 13>> {
+    let slots = kv_class_slots(live);
+    let backing = MmapBacked::new(size_classed_13_sized_bytes(live)).unwrap();
+    Forge(SizeClassed::with_class_slots(backing, CLASSES_13, slots).unwrap())
+}
+
+/// Bytes [`size_classed_13_sized`] reserves for `live` blocks.
+pub fn size_classed_13_sized_bytes(live: usize) -> usize {
+    let class_bytes: usize = CLASSES_13
+        .iter()
+        .zip(kv_class_slots(live))
+        .map(|(&size, n)| size * (n as usize + 1))
+        .sum();
+    class_bytes + (1 << 20)
+}
+
 /// `SpanHeap<OsPages>`.
 pub fn span_heap() -> Forge<OsSpanHeap> {
     Forge(SpanHeap::new(OsPages::new()))

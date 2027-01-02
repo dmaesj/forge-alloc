@@ -157,7 +157,7 @@ fn workloads() -> Vec<(&'static str, Build)> {
             vec![
                 kv("system", ac::Sys),
                 kv("mimalloc", ac::Mi),
-                kv("size_classed", ac::size_classed_13(KV_LIVE as u32)),
+                kv("size_classed", ac::size_classed_13_sized(KV_LIVE)),
                 kv("span_heap", ac::span_heap()),
             ]
         }),
@@ -176,6 +176,10 @@ fn workloads() -> Vec<(&'static str, Build)> {
             vec![
                 frag("system", ac::Sys),
                 frag("mimalloc", ac::Mi),
+                frag(
+                    "size_classed",
+                    ac::size_classed_13_sized(FRAG_LONG + FRAG_SHORT),
+                ),
                 frag("span_heap", ac::span_heap()),
             ]
         }),
@@ -307,7 +311,7 @@ fn memory() {
     println!("| contender | requested live | resident at end | peak resident | end / requested |");
     println!("|---|---:|---:|---:|---:|");
     let exe = std::env::current_exe().unwrap();
-    for name in ["system", "mimalloc", "span_heap"] {
+    for name in ["system", "mimalloc", "size_classed", "span_heap"] {
         let out = Command::new(&exe)
             .arg(format!("mem={name}"))
             .output()
@@ -339,6 +343,7 @@ fn main() {
             "system" => mem_child(ac::Sys),
             "mimalloc" => mem_child(ac::Mi),
             "span_heap" => mem_child(ac::span_heap()),
+            "size_classed" => mem_child(ac::size_classed_13_sized(FRAG_LONG + FRAG_SHORT)),
             _ => panic!("unknown contender {m}"),
         }
         return;
@@ -391,4 +396,12 @@ fn main() {
     }
     println!();
     memory();
+    println!(
+        "`size_classed` uses per-class slot counts sized to the KV mix \
+         (`with_class_slots`): it reserves {:.1} MiB for (b) and {:.1} MiB for (d). \
+         With one count for every class, (b) needed {} MiB.",
+        ac::size_classed_13_sized_bytes(KV_LIVE) as f64 / (1 << 20) as f64,
+        ac::size_classed_13_sized_bytes(FRAG_LONG + FRAG_SHORT) as f64 / (1 << 20) as f64,
+        (KV_LIVE * (128 << 10) + (128 << 10)) >> 20,
+    );
 }

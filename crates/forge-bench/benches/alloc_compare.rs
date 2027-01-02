@@ -90,7 +90,7 @@ fn bench_kv(c: &mut Criterion) {
     let mut g = group(c, "kv_churn", KV_OPS);
     kv_one(&mut g, "system", ac::Sys);
     kv_one(&mut g, "mimalloc", ac::Mi);
-    kv_one(&mut g, "size_classed", ac::size_classed_13(KV_LIVE as u32));
+    kv_one(&mut g, "size_classed", ac::size_classed_13_sized(KV_LIVE));
     kv_one(&mut g, "span_heap", ac::span_heap());
     g.finish();
 }
@@ -122,6 +122,11 @@ fn bench_frag(c: &mut Criterion) {
     let mut g = group(c, "frag", FRAG_OPS);
     frag_one(&mut g, "system", ac::Sys);
     frag_one(&mut g, "mimalloc", ac::Mi);
+    frag_one(
+        &mut g,
+        "size_classed",
+        ac::size_classed_13_sized(FRAG_LONG + FRAG_SHORT),
+    );
     frag_one(&mut g, "span_heap", ac::span_heap());
     g.finish();
 }
