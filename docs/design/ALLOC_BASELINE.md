@@ -293,8 +293,8 @@ the number to track for `SlabOwner`.
   every allocate and the access through the shared `Arc`. *(Unreleased:
   the drain check is one load and compare with the drain out of line;
   criterion fixed churn 7% faster at 32 B and 9% at 512 B, so about 2 ns
-  over `Slab` remains, mostly the `Arc` indirection and the queue-word
-  load.)*
+  over `Slab` remains; not profiled, but the candidates are the `Arc`
+  indirection and the queue-word load.)*
 
 ## Top 3 performance opportunities
 
