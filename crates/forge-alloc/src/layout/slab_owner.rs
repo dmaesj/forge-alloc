@@ -58,6 +58,12 @@ pub enum BatchPolicy {
     /// All arithmetic is integer-only; the 0.25 / 0.75 hysteresis band
     /// is encoded as `q*4 < cap` / `q*4 > cap*3`. No floating point.
     ///
+    /// Measured cost: in the `adaptive_batch` bench (one owner, two remotes,
+    /// queue rarely above 25% full) `Adaptive` climbs to 128 and then
+    /// runs a few ns per operation slower than `Fixed(8..=128)`, for its
+    /// bookkeeping on every allocate and deallocate. Prefer `Fixed`
+    /// unless remote bursts really do push the queue toward capacity.
+    ///
     /// This is the v1.0 control law; the v2.0 EMA-based upgrade is
     /// gated on benchmark validation against this baseline.
     Adaptive,
@@ -321,6 +327,9 @@ impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabInner<T, B> {
 pub struct SlabOwner<T, B: Allocator + forge_alloc_core::FixedRange> {
     inner: Arc<SlabInner<T, B>>,
     batch_policy: BatchPolicy,
+    /// `Fixed(n)` drain point, `n.min(queue_capacity).max(1)`, worked out once
+    /// so the per-call check is one compare. 0 under `Adaptive`.
+    fixed_drain_at: u32,
     /// Adaptive-policy state. Cell because `maybe_drain` takes `&self`
     /// and needs to mutate; `!Sync` guarantees only the owning thread
     /// reads or writes it. Unused when `batch_policy` is `Fixed`.
@@ -420,9 +429,18 @@ impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabOwner<T, B> {
         // SAFETY: no other reference to the slab exists yet.
         let slot0 = unsafe { &*inner.slab.get() }.slot_ptr(0);
         inner.remote.slot_region.store(slot0, Ordering::Relaxed);
+        let fixed_drain_at = match batch_policy {
+            BatchPolicy::Fixed(n) => {
+                let cap = inner.remote.queue_capacity as usize;
+                // At most `queue_capacity` (a u32), at least 1.
+                n.min(cap).max(1) as u32
+            }
+            BatchPolicy::Adaptive => 0,
+        };
         Ok(Self {
             inner,
             batch_policy,
+            fixed_drain_at,
             adaptive: core::cell::Cell::new(AdaptiveState::initial()),
             _not_sync: core::marker::PhantomData,
         })
@@ -523,14 +541,22 @@ impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabOwner<T, B> {
     #[inline]
     fn maybe_drain(&self) {
         let pending = word_depth(self.inner.remote.head.load(Ordering::Relaxed)) as usize;
-        let threshold = match self.batch_policy {
-            BatchPolicy::Fixed(n) => n,
-            BatchPolicy::Adaptive => self.adaptive_threshold(pending),
+        let at = if self.fixed_drain_at != 0 {
+            self.fixed_drain_at as usize
+        } else {
+            let cap = self.inner.remote.queue_capacity as usize;
+            self.adaptive_threshold(pending).min(cap).max(1)
         };
-        let cap = self.inner.remote.queue_capacity as usize;
-        if pending < threshold.min(cap).max(1) {
-            return;
+        if pending >= at {
+            self.drain_cold();
         }
+    }
+
+    /// [`drain`](Self::drain) kept out of line, so the check that calls it
+    /// inlines into every allocate and deallocate as a load and a compare.
+    #[cold]
+    #[inline(never)]
+    fn drain_cold(&self) {
         self.drain();
     }
 
@@ -616,7 +642,7 @@ unsafe impl<T, B: Allocator + forge_alloc_core::FixedRange> Allocator for SlabOw
         match slab.allocate(layout) {
             Ok(block) => Ok(block),
             Err(_) => {
-                self.drain();
+                self.drain_cold();
                 slab.allocate(layout)
             }
         }

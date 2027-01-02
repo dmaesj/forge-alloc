@@ -290,7 +290,11 @@ the number to track for `SlabOwner`.
   Windows; see [SlabOwner after 0.4.3](#slabowner-after-043).)*
 - `SlabOwner` on its own thread costs about 4 ns per op more than the
   `Slab` it wraps (9.3 vs 5.0 ns at 32 B), for the `maybe_drain` check on
-  every allocate and the access through the shared `Arc`.
+  every allocate and the access through the shared `Arc`. *(Unreleased:
+  the drain check is one load and compare with the drain out of line;
+  criterion fixed churn 7% faster at 32 B and 9% at 512 B, so about 2 ns
+  over `Slab` remains, mostly the `Arc` indirection and the queue-word
+  load.)*
 
 ## Top 3 performance opportunities
 
