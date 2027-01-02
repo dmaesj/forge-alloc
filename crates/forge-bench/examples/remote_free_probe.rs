@@ -67,9 +67,17 @@ fn spin_ring(owner: &SlabOwner<Block, MmapBacked>) -> f64 {
 
 /// One thread frees `n` blocks through the remote (no contention), then
 /// the owner drains them. Returns (ns per remote free, ns per drained slot).
+///
+/// `n` must not exceed the owner's queue capacity: the owner only drains
+/// after the join, so a remote `deallocate` spinning on a full queue would
+/// wait forever.
 fn uncontended(owner: &SlabOwner<Block, MmapBacked>, n: usize, rounds: usize) -> (f64, f64) {
     let l = NonZeroLayout::from_size_align(64, 8).unwrap();
     let remote = owner.remote();
+    assert!(
+        n <= QUEUE_CAPACITY,
+        "n above the queue capacity would deadlock"
+    );
     let (mut free_ns, mut drain_ns) = (0u128, 0u128);
     for _ in 0..rounds {
         let ptrs: Vec<usize> = (0..n)
@@ -95,12 +103,15 @@ fn uncontended(owner: &SlabOwner<Block, MmapBacked>, n: usize, rounds: usize) ->
     (free_ns as f64 / total, drain_ns as f64 / total)
 }
 
+/// Remote-free queue capacity of the probe's owner.
+const QUEUE_CAPACITY: usize = 1024;
+
 fn main() {
     let owner: SlabOwner<Block, MmapBacked> = SlabOwner::with_batch_policy(
         4096,
         MmapBacked::new(4096 * 80 + (64 << 10)).unwrap(),
         BatchPolicy::default(),
-        1024,
+        QUEUE_CAPACITY,
     )
     .unwrap();
     let mut spin = Vec::new();

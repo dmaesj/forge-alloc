@@ -866,6 +866,18 @@ difference is not reproduced: its timed part is 3M frees in allocation
 order plus the end-of-guard decommit pass, whose syscalls dominate and
 vary run to run.
 
+A follow-up on Windows (eight rounds alternating 0.4.1 and 0.4.2, with the
+page-release calls counted) closed both rows as not regressions of this
+change. The flush makes the same 386 release calls (1,518 MiB, one per
+4 MiB segment, in address order) in both versions; the median differs by
+about 5% (222 vs 234 ms), per round from -4% to +13%, and the same calls
+alone take 118 to 364 ms. The empty 64 KiB pair cycle is slower in all
+eight rounds (about 6%), but it makes no OS calls and never reaches the
+list code this change touched (a 64 KiB run holds one object and is
+retired at once); the same code in another benchmark binary is 12% faster
+after the change, so the difference is code layout in that one binary,
+not extra work.
+
 ### 12.5 Linux (WSL2) profile and numbers
 
 On WSL2 Ubuntu (same machine, rustc 1.96.0, glibc `System`), `samply` works (run as
