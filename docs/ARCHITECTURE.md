@@ -150,9 +150,10 @@ Cross-thread allocation lives in three primitives:
   Arcs to drop, at which point you may as well rebuild).
 - `SlabOwner<T, B>` + `SlabRemote<T, B>`. The owner is `!Sync` (lock-
   free local freelist via `UnsafeCell`); the remote handle is
-  `Send + Sync` and routes frees through a `Mutex<VecDeque>` queue
-  (lock-free MPSC ring in v1.0) that the owner drains on its next
-  allocate. Batch policy is `Fixed(N)` or `Adaptive` (5-level stepped
+  `Send + Sync` and routes frees through a lock-free intrusive queue
+  (one compare-and-swap per free; the link lives in the freed slot)
+  that the owner takes whole with one swap on a later allocate or
+  deallocate. Batch policy is `Fixed(N)` or `Adaptive` (5-level stepped
   threshold).
 - `GenerationalSlab<T, B>` for handle-based access where the underlying
   slot may be recycled — the generation counter on each handle catches

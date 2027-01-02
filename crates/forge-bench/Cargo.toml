@@ -21,7 +21,7 @@ doctest = false
 siphasher = ["forge-alloc/siphasher"]
 
 [dependencies]
-forge-alloc = { version = "0.4.2", path = "../forge-alloc" }
+forge-alloc = { version = "0.4.3", path = "../forge-alloc" }
 
 [dev-dependencies]
 # The B-tree benches (`btree`, `examples/btree_report.rs`) compare

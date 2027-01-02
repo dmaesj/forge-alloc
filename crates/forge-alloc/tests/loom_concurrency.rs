@@ -157,198 +157,178 @@ mod cas_bump {
 }
 
 // ===========================================================================
-// Model 2 — SlabOwner / SlabRemote close-and-drain race
+// Model 2 — SlabOwner / SlabRemote lock-free remote-free queue
 // ===========================================================================
 //
 // Pinned production source:
-//   crates/forge-alloc/src/layout/slab_owner.rs  (SlabOwner::drop)
-//   crates/forge-alloc/src/layout/slab_owner.rs  (SlabRemote::try_deallocate)
+//   crates/forge-alloc/src/layout/slab_owner.rs
+//     SlabRemote::push, SlabOwner::drain, SlabOwner::drop, free_queued
 //
-// Algorithm:
-//   SlabOwner::drop {
-//       let pending = {
-//           lock(remote_queue);
-//           closed.store(true, Release);          // [O1]
-//           drain queue into local vec            // [O2]
-//       };
-//       for entry in pending { slab.deallocate(entry); }   // [O3]
+// Algorithm (queue word = depth << 32 | 1-based newest slot; CLOSED =
+// u64::MAX; each queued slot's first 4 bytes = 1-based previous slot):
+//   push(idx) {
+//       cur = head.load(Relaxed);
+//       loop {
+//           if depth(cur) >= cap { return Err }    // also covers CLOSED
+//           slot[idx].link = link(cur);             // plain write   [R1]
+//           CAS(head, cur, word(idx+1, depth+1), Release, Relaxed) [R2]
+//       }
 //   }
-//   SlabRemote::try_deallocate(entry) {
-//       lock(remote_queue);
-//       if closed.load(Acquire) { return Err(entry); }     // [R1]
-//       if q.len() >= cap        { return Err(entry); }
-//       q.push_back(entry);                                 // [R2]
-//       Ok(())
-//   }
+//   drain()  { w = head.swap(EMPTY,  Acquire); walk(w) }   // [O1]
+//   drop()   { w = head.swap(CLOSED, Acquire); walk(w) }   // [O2]
+//   walk(w)  { depth(w) times: next = slot[idx].link (plain read) }
 //
-// Property to verify under permutation:
-//   Every entry the remote successfully pushes (R2 → Ok) is observed
-//   by the owner's drain (O2). I.e. there is no interleaving in which
-//   the remote returns Ok yet the entry is silently dropped because
-//   the close came in between push and drain.
+// Slot links are modelled with `loom::cell::UnsafeCell`, so loom reports
+// a data race if the Release CAS / Acquire swap pairing fails to order a
+// link write before the owner's read of it.
 //
-//   Equivalently: the close-flag store + the drain are atomic with
-//   respect to any successful push (both happen under the same mutex
-//   acquisition that the push contends with).
+// Properties checked on every interleaving:
+//   P1. Every push that returned Ok is taken by exactly one drain or the
+//       closing swap; every push that returned Err is taken by none.
+//   P2. The walk visits exactly `depth` slots and ends on link 0.
+//   P3. After the closing swap, every push is refused.
 // ---------------------------------------------------------------------------
 
 #[cfg(loom)]
-mod slab_owner_close {
-    use loom::sync::atomic::{AtomicBool, Ordering};
-    use loom::sync::{Arc, Mutex};
+mod slab_owner_queue {
+    use loom::cell::UnsafeCell;
+    use loom::sync::atomic::{AtomicU64, Ordering};
+    use loom::sync::Arc;
     use loom::thread;
-    use std::collections::VecDeque;
+
+    const EMPTY: u64 = 0;
+    const CLOSED: u64 = u64::MAX;
+    const SLOTS: usize = 4;
 
     struct Inner {
-        queue: Mutex<VecDeque<u32>>,
-        closed: AtomicBool,
-        capacity: usize,
+        head: AtomicU64,
+        links: [UnsafeCell<u32>; SLOTS],
+        cap: u32,
     }
 
-    impl Inner {
-        fn new(capacity: usize) -> Arc<Self> {
-            Arc::new(Self {
-                queue: Mutex::new(VecDeque::new()),
-                closed: AtomicBool::new(false),
-                capacity,
-            })
-        }
+    // SAFETY (model): each link cell is written only by the thread that
+    // owns the slot before its Release CAS, and read only by the owner
+    // after an Acquire swap that took the slot — loom checks exactly this.
+    unsafe impl Sync for Inner {}
+
+    fn new_inner(cap: u32) -> Arc<Inner> {
+        Arc::new(Inner {
+            head: AtomicU64::new(EMPTY),
+            links: core::array::from_fn(|_| UnsafeCell::new(0xDEAD)),
+            cap,
+        })
     }
 
-    /// Mirrors `SlabRemote::try_deallocate`.
-    fn try_push(inner: &Inner, entry: u32) -> Result<(), u32> {
-        let mut q = inner.queue.lock().unwrap();
-        if inner.closed.load(Ordering::Acquire) {
-            return Err(entry);
-        }
-        if q.len() >= inner.capacity {
-            return Err(entry);
-        }
-        q.push_back(entry);
-        Ok(())
+    fn word(link: u32, depth: u32) -> u64 {
+        ((depth as u64) << 32) | link as u64
     }
 
-    /// Mirrors `SlabOwner::drop`'s phase-1: close the queue and snapshot
-    /// the pending entries — all under one lock acquisition.
-    fn close_and_drain(inner: &Inner) -> Vec<u32> {
-        let mut q = inner.queue.lock().unwrap();
-        inner.closed.store(true, Ordering::Release);
-        q.drain(..).collect()
-    }
-
-    /// Invariant: every entry the remote successfully pushed appears in
-    /// the owner's drain output **or** the remote's push returned Err.
-    /// No silent drop.
-    #[test]
-    fn push_succeed_implies_drained() {
-        loom::model(|| {
-            let inner = Inner::new(8);
-
-            let i_remote = Arc::clone(&inner);
-            let remote = thread::spawn(move || try_push(&i_remote, 0xAB));
-
-            let i_owner = Arc::clone(&inner);
-            let owner = thread::spawn(move || close_and_drain(&i_owner));
-
-            let push_result = remote.join().unwrap();
-            let drained = owner.join().unwrap();
-
-            match push_result {
-                Ok(()) => {
-                    assert!(
-                        drained.contains(&0xAB),
-                        "successful push must appear in drained set",
-                    );
-                }
-                Err(_) => {
-                    // Push rejected (close beat it under the lock).
-                    // The entry MUST NOT be in the drain output.
-                    assert!(
-                        !drained.contains(&0xAB),
-                        "rejected push must not appear in drained set",
-                    );
-                }
+    /// Mirrors `SlabRemote::push` (without the byte-restore, which is a
+    /// caller-owned slot and not shared state).
+    fn push(inner: &Inner, idx: u32) -> Result<(), ()> {
+        let mut cur = inner.head.load(Ordering::Relaxed);
+        loop {
+            let depth = (cur >> 32) as u32;
+            if depth >= inner.cap {
+                return Err(());
             }
-            // Post-condition: queue is empty (we just drained) AND closed.
-            assert!(inner.closed.load(Ordering::Acquire));
-            assert!(inner.queue.lock().unwrap().is_empty());
+            inner.links[idx as usize].with_mut(|p| unsafe { *p = cur as u32 });
+            match inner.head.compare_exchange_weak(
+                cur,
+                word(idx + 1, depth + 1),
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Mirrors `free_queued`: the slot indices of a taken list.
+    fn walk(inner: &Inner, w: u64) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut link = w as u32;
+        for _ in 0..(w >> 32) as u32 {
+            let idx = link - 1;
+            out.push(idx);
+            link = inner.links[idx as usize].with(|p| unsafe { *p });
+        }
+        assert_eq!(link, 0, "P2: walk did not end on link 0");
+        out
+    }
+
+    fn drain(inner: &Inner) -> Vec<u32> {
+        if inner.head.load(Ordering::Relaxed) == EMPTY {
+            return Vec::new();
+        }
+        let w = inner.head.swap(EMPTY, Ordering::Acquire);
+        assert_ne!(w, CLOSED);
+        walk(inner, w)
+    }
+
+    fn close(inner: &Inner) -> Vec<u32> {
+        let w = inner.head.swap(CLOSED, Ordering::Acquire);
+        walk(inner, w)
+    }
+
+    /// Two remotes push concurrently while the owner drains once and then
+    /// closes. P1 + P2 + P3.
+    #[test]
+    fn two_pushers_drain_then_close() {
+        loom::model(|| {
+            let inner = new_inner(8);
+            let pushers: Vec<_> = (0..2u32)
+                .map(|idx| {
+                    let i = Arc::clone(&inner);
+                    thread::spawn(move || push(&i, idx).is_ok())
+                })
+                .collect();
+            let mut taken = drain(&inner);
+            let ok: Vec<bool> = pushers.into_iter().map(|h| h.join().unwrap()).collect();
+            taken.extend(close(&inner));
+            for (idx, &pushed) in ok.iter().enumerate() {
+                let n = taken.iter().filter(|&&t| t == idx as u32).count();
+                assert_eq!(n, usize::from(pushed), "P1: slot {idx} taken {n} times");
+            }
+            // P3: closed for good.
+            assert!(push(&inner, 3).is_err(), "P3: push accepted after close");
         });
     }
 
-    /// Invariant: once `closed == true` is observed by a remote, no
-    /// further push succeeds. Models the late-arrival remote pushing
-    /// after the owner has already dropped.
+    /// One remote pushes two slots while the owner closes: whatever the
+    /// interleaving, each Ok push is in the closing list and no Err push
+    /// is. Covers a push whose CAS loses to the closing swap and must
+    /// then observe CLOSED.
     #[test]
-    fn closed_flag_blocks_subsequent_pushes() {
+    fn push_races_close() {
         loom::model(|| {
-            let inner = Inner::new(8);
-
-            // Step 1: owner closes.
-            let i_owner = Arc::clone(&inner);
-            let owner = thread::spawn(move || close_and_drain(&i_owner));
-
-            // Step 2 (concurrent): remote tries to push.
-            let i_remote = Arc::clone(&inner);
-            let remote = thread::spawn(move || try_push(&i_remote, 0xCD));
-
-            let _ = owner.join().unwrap();
-            let push_result = remote.join().unwrap();
-
-            // The remote may have got in first (Ok, drained) OR after
-            // (Err). Both are legal. But if it pushed Ok and the owner
-            // already closed, the close-under-lock guarantee means the
-            // owner's drain saw the push: we verify that combined
-            // invariant via the queue-empty postcondition + the
-            // possible Ok mapping to "drained contains it".
-            //
-            // Concretely: after both threads finish, the queue is empty
-            // and closed == true. The push was either drained or rejected.
-            // We just need to confirm the rejection path is reachable
-            // *and* the no-loss path is reachable. We do not enforce a
-            // specific interleaving (that would defeat loom's permutation).
-            assert!(inner.closed.load(Ordering::Acquire));
-            assert!(inner.queue.lock().unwrap().is_empty());
-            // Reachability sanity: result is one of {Ok, Err}, never panic.
-            let _ = push_result;
+            let inner = new_inner(8);
+            let i = Arc::clone(&inner);
+            let remote = thread::spawn(move || [push(&i, 0).is_ok(), push(&i, 1).is_ok()]);
+            let taken = close(&inner);
+            let ok = remote.join().unwrap();
+            for (idx, &pushed) in ok.iter().enumerate() {
+                let n = taken.iter().filter(|&&t| t == idx as u32).count();
+                assert_eq!(n, usize::from(pushed), "P1: slot {idx} taken {n} times");
+            }
+            // Once refused, the second push cannot have succeeded.
+            assert!(ok[0] || !ok[1], "push succeeded after a close was observed");
         });
     }
 
-    /// Invariant: after `close_and_drain` returns, every entry that
-    /// **was** in the queue at lock-acquisition time is in the returned
-    /// vec — none lost between the close store and the drain (they're
-    /// the same critical section).
+    /// Capacity bound: with cap = 1 and two racing pushers, exactly one
+    /// is accepted before a drain.
     #[test]
-    fn close_drains_pre_close_entries() {
+    fn capacity_one_admits_exactly_one() {
         loom::model(|| {
-            let inner = Inner::new(8);
-
-            // Pre-seed the queue with two entries from the main thread
-            // before spawning workers, so we have a known initial state.
-            {
-                let mut q = inner.queue.lock().unwrap();
-                q.push_back(1);
-                q.push_back(2);
-            }
-
-            let i_remote = Arc::clone(&inner);
-            let remote = thread::spawn(move || try_push(&i_remote, 3));
-
-            let i_owner = Arc::clone(&inner);
-            let owner = thread::spawn(move || close_and_drain(&i_owner));
-
-            let push_result = remote.join().unwrap();
-            let drained = owner.join().unwrap();
-
-            // 1 and 2 were already in the queue before anyone closed.
-            // They MUST be in drained.
-            assert!(drained.contains(&1), "pre-seeded entry 1 lost");
-            assert!(drained.contains(&2), "pre-seeded entry 2 lost");
-            // 3 is either drained (push beat close) or rejected (close
-            // beat push) — never silently dropped.
-            match push_result {
-                Ok(()) => assert!(drained.contains(&3), "Ok push must be drained"),
-                Err(_) => assert!(!drained.contains(&3), "Err push must not be drained"),
-            }
+            let inner = new_inner(1);
+            let i = Arc::clone(&inner);
+            let h = thread::spawn(move || push(&i, 0).is_ok());
+            let b = push(&inner, 1).is_ok();
+            let a = h.join().unwrap();
+            assert!(a ^ b, "cap 1 must admit exactly one of two pushes");
+            assert_eq!(drain(&inner).len(), 1);
         });
     }
 }

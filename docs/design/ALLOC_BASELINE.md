@@ -200,6 +200,46 @@ mixed-size gap was larger in (d) (1.51x mimalloc) and smaller in (b)
 code of the report (`/proc/self/status`) compiled and ran unchanged; this
 was its first build.
 
+## SlabOwner after 0.4.3
+
+forge-alloc 0.4.3 replaces `SlabOwner`'s `Mutex<VecDeque>` remote-free
+queue with a lock-free intrusive one (as in mimalloc's thread-free list): a
+remote free writes the previous queue head into the freed slot and
+publishes the slot with one compare-and-swap on a 64-bit word that holds
+the newest slot's index and the queue depth; the owner takes the whole
+queue with one swap and walks it. No lock, no allocation per drain, and the
+owner's `maybe_drain` check reads the depth from the same word.
+
+Windows, `alloc_report`, two runs (min of 15):
+
+| row | 0.4.2 slab_owner | 0.4.3 slab_owner | mimalloc (same runs) | 0.4.3 / mimalloc |
+|---|---:|---:|---:|---:|
+| (e) cross-thread free, 64 B | 31.8 | 15.8 / 14.9 | 17.1 / 17.0 | 0.92x / 0.88x |
+| (a) fixed churn 32 B (owner thread only) | 9.3 | 6.9 / 7.0 | 7.6 / 7.2 | 0.91x / 0.97x |
+| (a) fixed churn 512 B (owner thread only) | 10.4 | 8.7 / 8.7 | 13.4 / 13.4 | 0.65x / 0.65x |
+
+The owner-only rows were not a target; `maybe_drain` is now `#[inline]`
+and reads one word, which is the likely cause (not profiled).
+
+On WSL2 Linux, row (e) got *slower* in `alloc_report`: pinned to two cores
+and alternated with 0.4.2 binaries, 0.4.2 read 80-154 ns and 0.4.3 207-213
+ns (mimalloc 176-194 in the same runs). (e) hands blocks over a blocking
+channel, and on WSL2 a thread that blocks pays a slow wake-up; a faster
+producer fills the channel sooner and blocks more. mimalloc, the fastest
+remote free here, sits at the same ~200 ns. To measure the queue itself,
+`examples/remote_free_probe.rs` replaces the channel with a spin ring, so
+neither thread sleeps (median of 7, two runs each, alternated):
+
+| WSL2 Linux | 0.4.2 | 0.4.3 |
+|---|---:|---:|
+| allocate + cross-thread free, spin ring, 16 threads | 66-68 ns | 39-44 ns |
+| same, pinned to two cores | 66-70 ns | 40 ns |
+| remote free, no contention | 13-25 ns | 6-7 ns |
+| owner drain, per slot | 5-6 ns | 5-7 ns |
+
+So the Linux (e) row measures scheduling, not the allocator; the probe is
+the number to track for `SlabOwner`.
+
 ## Where forge wins, loses, ties
 
 **Wins**
@@ -246,7 +286,8 @@ was its first build.
   ns per allocate + remote free). Every remote free takes the queue's
   `Mutex` and pushes one entry onto a `VecDeque`; the owner then drains
   under the same lock. mimalloc pushes onto the owning page's atomic
-  free list, with no lock.
+  free list, with no lock. *(0.4.3: lock-free, 0.88-0.92x mimalloc on
+  Windows; see [SlabOwner after 0.4.3](#slabowner-after-043).)*
 - `SlabOwner` on its own thread costs about 4 ns per op more than the
   `Slab` it wraps (9.3 vs 5.0 ns at 32 B), for the `maybe_drain` check on
   every allocate and the access through the shared `Arc`.
@@ -260,6 +301,8 @@ was its first build.
    off the local path, whose `maybe_drain` check could become one relaxed
    load of the list head. This is the largest forge/mimalloc gap in the
    table, and it is the planned "batched cross-thread frees" work.
+   *Done in 0.4.3: the atomic intrusive list; (e) is now 0.88-0.92x
+   mimalloc on Windows.*
 2. **`SpanHeap`'s mixed-size path** (1.26-1.28x mimalloc on (b) and (d)).
    *Done in 0.4.2 (SPAN_HEAP.md §12): the cause was full-run list churn,
    not the decommit policy, huge pages or metadata misses; (d) is now

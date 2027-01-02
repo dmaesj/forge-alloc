@@ -298,8 +298,11 @@ impl<T, B: Allocator + FixedRange, M: FreelistProtection> Slab<T, B, M> {
     }
 
     /// Pointer to slot `idx` (0-based). No bounds check — internal helper.
+    ///
+    /// `pub(crate)` for `SlabOwner`, which reads the remote-free links it
+    /// finds in freed slots through this freshly re-derived pointer.
     #[inline]
-    fn slot_ptr(&self, idx: u32) -> *mut u8 {
+    pub(crate) fn slot_ptr(&self, idx: u32) -> *mut u8 {
         // SAFETY: base + idx*stride is in-range when idx < capacity. Callers
         // verify the bound.
         unsafe {
@@ -396,7 +399,27 @@ unsafe impl<T, B: Allocator + FixedRange, M: FreelistProtection> Deallocator for
             }
         };
 
-        // Push slot onto the free list.
+        // SAFETY: `idx` was resolved from a slot base inside this slab, and
+        // the caller's contract makes that slot ours to free.
+        unsafe { self.free_slot(idx) }
+    }
+}
+
+impl<T, B: Allocator + FixedRange, M: FreelistProtection> Slab<T, B, M> {
+    /// Push slot `idx` (0-based) onto the free list, overwriting the slot's
+    /// bytes with a `FreeLink`.
+    ///
+    /// `pub(crate)` for `SlabOwner`, which drains remote frees by slot
+    /// index and has no need to re-resolve a pointer.
+    ///
+    /// # Safety
+    ///
+    /// `idx < capacity`, the slot is currently allocated (not on the free
+    /// list), and any `T` in it has been dropped — the same contract as
+    /// [`Deallocator::deallocate`] with the pointer already resolved.
+    #[inline]
+    pub(crate) unsafe fn free_slot(&self, idx: u32) {
+        debug_assert!(idx < self.capacity, "Slab::free_slot: index out of range");
         // SAFETY: !Sync — no concurrent access to free_head.
         unsafe {
             let head_ptr = self.free_head.get();

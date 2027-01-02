@@ -4,24 +4,29 @@
 //!
 //! `Slab<T, B>` is `!Sync`. Another thread cannot call `deallocate` directly
 //! without racing on the freelist head. The snmalloc / mimalloc pattern,
-//! adopted here: cross-thread frees route a slot index to the owner via a
-//! queue; the owner drains the queue back into its local freelist on its
-//! next allocate.
+//! adopted here: cross-thread frees route the slot to the owner through a
+//! queue; the owner drains the queue back into its local freelist on a
+//! later allocate or deallocate.
 //!
-//! v0.1 ships a `Mutex<VecDeque<u32>>`-backed queue for correctness;
-//! v1.0 will swap in a lock-free MPSC ring. The visible API
-//! is identical either way.
+//! The queue is lock-free and intrusive, as in mimalloc's thread-free
+//! list. A remote free writes the previous queue head into the freed slot
+//! itself and publishes the slot with one compare-and-swap on a single
+//! 64-bit word, which holds the newest slot's index and the queue depth.
+//! The owner takes the whole queue with one swap and walks it. There is no
+//! lock, no heap allocation and no ABA hazard: remotes only ever push, and
+//! the owner only ever takes the whole list at once. (Until forge-alloc
+//! 0.4.3 the queue was a `Mutex<VecDeque>`.)
 //!
-//! Requires `std` (uses `Arc`, `Mutex`, `VecDeque`).
+//! Requires `std` (uses `Arc`).
 //!
 //! See `docs/ARCHITECTURE.md` for the cross-thread ownership design.
 
 #![cfg(feature = "std")]
 
+use core::mem::MaybeUninit;
 use core::ptr::NonNull;
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use core::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use forge_alloc_core::{
     AllocError, Allocator, CachePadded, Deallocator, FixedRange, NonZeroLayout, CACHE_LINE,
@@ -99,95 +104,167 @@ impl AdaptiveState {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The remote-free queue word.
+//
+// One 64-bit word: the low 32 bits hold the 1-based slot index of the newest
+// queued slot (0 = empty queue), the high 32 bits hold the queue depth. Each
+// queued slot's first 4 bytes hold the 1-based index of the slot queued
+// before it (0 = end of list). `QUEUE_CLOSED` (depth `u32::MAX`) marks a
+// queue whose owner is gone. Depth never reaches `u32::MAX` while open:
+// `queue_capacity` is clamped to `MAX_QUEUE_CAPACITY` and a push needs
+// `depth < queue_capacity`.
+// ---------------------------------------------------------------------------
+
+/// Empty, open queue.
+const QUEUE_EMPTY: u64 = 0;
+/// Closed queue: the owner has dropped and nothing will drain it again.
+const QUEUE_CLOSED: u64 = u64::MAX;
+/// Depth half of `QUEUE_CLOSED`.
+const CLOSED_DEPTH: u32 = u32::MAX;
+/// Largest usable `queue_capacity`; larger requests are clamped to it.
+const MAX_QUEUE_CAPACITY: u32 = u32::MAX - 1;
+
+#[inline]
+const fn queue_word(link: u32, depth: u32) -> u64 {
+    ((depth as u64) << 32) | link as u64
+}
+
+#[inline]
+const fn word_link(word: u64) -> u32 {
+    word as u32
+}
+
+#[inline]
+const fn word_depth(word: u64) -> u32 {
+    (word >> 32) as u32
+}
+
+/// The queue word's atomic: a native `AtomicU64` where the target has one.
+#[cfg(target_has_atomic = "64")]
+type QueueWord = core::sync::atomic::AtomicU64;
+
+/// The queue word on targets without 64-bit atomics: the same three
+/// operations, made atomic by a short mutex. Correct, not fast; every
+/// tier-1 and tier-2 hosted target has native 64-bit atomics.
+#[cfg(not(target_has_atomic = "64"))]
+struct QueueWord(std::sync::Mutex<u64>);
+
+#[cfg(not(target_has_atomic = "64"))]
+impl QueueWord {
+    fn new(v: u64) -> Self {
+        Self(std::sync::Mutex::new(v))
+    }
+    fn word(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    fn load(&self, _: Ordering) -> u64 {
+        *self.word()
+    }
+    fn swap(&self, v: u64, _: Ordering) -> u64 {
+        core::mem::replace(&mut *self.word(), v)
+    }
+    fn compare_exchange_weak(
+        &self,
+        cur: u64,
+        new: u64,
+        _: Ordering,
+        _: Ordering,
+    ) -> Result<u64, u64> {
+        let mut w = self.word();
+        if *w == cur {
+            *w = new;
+            Ok(cur)
+        } else {
+            Err(*w)
+        }
+    }
+}
+
+/// Everything a remote free touches, on its own cache line.
+///
+/// The slot geometry is a copy of the slab's, fixed at construction, so a
+/// remote can turn a pointer into a slot index without reading the
+/// owner-only [`Slab`] (whose free-list head the owner writes constantly —
+/// reading it would bounce that line between cores).
+struct RemoteSide {
+    /// The queue word — see the module-level encoding notes above.
+    head: QueueWord,
+    /// Address of slot 0. The slab lives inside the `Arc` and never moves,
+    /// so the address is fixed once the `Arc` exists.
+    slot_base: usize,
+    /// Bytes per slot.
+    stride: usize,
+    /// `stride.trailing_zeros()` when `stride` is a power of two, else 0
+    /// (strides are ≥ 8, so a real shift is ≥ 3).
+    stride_shift: u32,
+    /// Number of slots.
+    capacity: u32,
+    /// Push limit on the queue depth, ≤ `MAX_QUEUE_CAPACITY`.
+    queue_capacity: u32,
+}
+
+impl RemoteSide {
+    /// 0-based slot index for `ptr`, or `None` if it is not a slot base of
+    /// this slab. Mirrors `Slab::slot_index`.
+    #[inline]
+    fn slot_index(&self, ptr: NonNull<u8>) -> Option<u32> {
+        let offset = (ptr.as_ptr() as usize).checked_sub(self.slot_base)?;
+        let (idx, rem) = if self.stride_shift != 0 {
+            (offset >> self.stride_shift, offset & (self.stride - 1))
+        } else {
+            (offset / self.stride, offset % self.stride)
+        };
+        if rem != 0 || idx >= self.capacity as usize {
+            return None;
+        }
+        u32::try_from(idx).ok()
+    }
+}
+
+/// Why a remote push was refused.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PushRefused {
+    /// The queue is at `queue_capacity`; a later push may succeed.
+    Full,
+    /// The owner has dropped; no push will ever succeed again.
+    Closed,
+    /// The pointer is not a slot of this slab (a contract violation).
+    Foreign,
+}
+
 /// Shared state between [`SlabOwner`] and any number of [`SlabRemote`] handles.
 ///
-/// Layout note: `remote_queue` is wrapped in `CachePadded` so the
-/// cross-thread mutex sits on its own cache line. Without this,
-/// `SlabRemote::deallocate` (which slams the mutex word) would evict the
-/// owner-only `slab` field from L1 on every remote push, costing the
-/// owner a cache miss on every subsequent `allocate`.
+/// Layout note: `remote` is wrapped in `CachePadded` so the queue word that
+/// remote frees hammer sits on its own cache line. Without this, every
+/// remote push would evict the owner-only `slab` field from L1, costing
+/// the owner a cache miss on every subsequent `allocate`.
 struct SlabInner<T, B: Allocator + forge_alloc_core::FixedRange> {
     /// The actual slab. Mutated only by `SlabOwner` (we enforce single-owner
     /// via `!Sync` on the owner type).
     slab: core::cell::UnsafeCell<Slab<T, B>>,
-    /// Max queue depth before `try_deallocate` returns `Err`. Read-only after
-    /// construction so it's safe to share a line with `slab`.
-    queue_capacity: usize,
-    /// Remote-free queue: `(ptr, layout)` pairs queued for return to the local
-    /// freelist. Mutex-protected for v0.1; will become lock-free MPSC in v1.0.
-    /// Cache-line-isolated from `slab` to prevent false sharing — see above.
-    remote_queue: CachePadded<Mutex<VecDeque<RemoteEntry>>>,
-    /// Mirror of `remote_queue.lock().len()` updated under the same lock.
-    ///
-    /// Lets the owner-thread fast path in [`SlabOwner::maybe_drain`] sample
-    /// the queue depth with a single Relaxed load instead of acquiring the
-    /// mutex and reading `VecDeque::len()` — the prior design paid an
-    /// uncontended `try_lock + queue.len()` round-trip (~8–12 ns/op) on
-    /// every owner-side `allocate` / `deallocate`, even when the queue was
-    /// empty (the common case for owner-heavy workloads). The fast path
-    /// now collapses to a load + compare (~2–3 ns).
-    ///
-    /// Correctness: the counter is written under the queue mutex
-    /// (`store(q.len())` after every `push_back` / `drain`), so the
-    /// counter and the queue length are always in sync at lock-release
-    /// time. The owner reads with `Relaxed` outside the lock; staleness
-    /// is bounded by one remote push between the read and the next
-    /// `maybe_drain` tick. Since `maybe_drain` is called on every
-    /// `allocate` / `deallocate`, the queue cannot grow unboundedly past
-    /// the threshold — the next tick samples a fresh value and drains.
-    ///
-    /// Not wrapped in `CachePadded`. With the preceding
-    /// `CachePadded<Mutex<...>>` field rounding up to a fresh cache-line
-    /// boundary, `remote_queue_len` already starts on a different cache
-    /// line from the mutex word — it's not sharing a line whether we pad
-    /// it or not. Adding a second `CachePadded` here would just bloat the
-    /// struct by another cache line for no perf benefit; the field is
-    /// already isolated from the mutex's cache traffic. (An earlier
-    /// version of this comment claimed the field shared a line with the
-    /// mutex on purpose — that was never actually the case post-padding.)
-    remote_queue_len: AtomicUsize,
-    /// Set by [`SlabOwner::drop`] under the `remote_queue` mutex.
-    ///
-    /// Once `true`, no thread will ever drain the queue again, so
-    /// [`SlabRemote::try_deallocate`] returns `Err(ptr)` and the
-    /// infallible [`SlabRemote::deallocate`] bails out instead of
-    /// spinning forever. The flag lives next to the queue rather than
-    /// on `SlabOwner` because `SlabRemote` clones outlive the owner;
-    /// they read it through their shared `Arc<SlabInner>`.
-    closed: AtomicBool,
+    /// The remote-free queue and the slot geometry remotes need.
+    remote: CachePadded<RemoteSide>,
 }
 
 impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabInner<T, B> {
-    /// Layout-pin: `slab` (owner-only, hot) and `remote_queue` (cross-thread
-    /// mutex word, hammered by remotes) must live on different cache lines.
-    /// Without this, every remote `push_back` would invalidate the owner's
-    /// L1-cached `slab` field and cost the owner a cache miss on its next
-    /// allocate. The `CachePadded` wrapper on `remote_queue` enforces it;
-    /// this const fires a compile error if a future refactor unwraps or
-    /// reorders the fields. Forced to evaluate by reference in
-    /// [`SlabOwner::with_batch_policy`].
+    /// Layout-pin: `slab` (owner-only, hot) and `remote` (the queue word,
+    /// hammered by remotes) must live on different cache lines. The
+    /// `CachePadded` wrapper on `remote` enforces it; this const fires a
+    /// compile error if a future refactor unwraps or reorders the fields.
+    /// Forced to evaluate by reference in [`SlabOwner::with_batch_policy`].
     const LAYOUT_PIN: () = {
         use core::mem::offset_of;
         let slab_off = offset_of!(SlabInner<T, B>, slab);
-        let queue_off = offset_of!(SlabInner<T, B>, remote_queue);
+        let queue_off = offset_of!(SlabInner<T, B>, remote);
         assert!(
             slab_off / CACHE_LINE != queue_off / CACHE_LINE,
-            "SlabInner layout regression: `slab` and `remote_queue` share a cache line",
+            "SlabInner layout regression: `slab` and `remote` share a cache line",
         );
     };
 }
-
-/// One entry in the remote-free queue: the (ptr, layout) pair to deallocate.
-#[derive(Copy, Clone)]
-struct RemoteEntry {
-    ptr: NonNull<u8>,
-    layout: NonZeroLayout,
-}
-
-// SAFETY: NonNull<u8> is !Send by default, but the mapping it points to is
-// owned by the slab inside the same Arc; sending the entry between threads
-// is equivalent to sending a u8 address — sound when the slab is Send.
-unsafe impl Send for RemoteEntry {}
 
 /// Owns the slab. Has exclusive `allocate` access. `Send` (can be moved
 /// across threads) but `!Sync` (one-at-a-time access — enforced by
@@ -231,6 +308,9 @@ pub struct SlabOwner<T, B: Allocator + forge_alloc_core::FixedRange> {
 /// Remote deallocation handle. `Send + Sync` — freely cloneable across
 /// threads. Implements [`Deallocator`] only; cannot allocate.
 ///
+/// A remote free is lock-free: one compare-and-swap on the queue word,
+/// plus a 4-byte write into the freed slot.
+///
 /// # API-misuse compile-failures (pinned)
 ///
 /// `SlabRemote<T, B>` is `Send + Sync` only when `T: Send` (and
@@ -260,6 +340,12 @@ impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabOwner<T, B> {
     }
 
     /// Construct with explicit batch policy and queue capacity.
+    ///
+    /// `queue_capacity` bounds how many remote frees may wait for the
+    /// owner: a remote push past it is refused (`try_deallocate` returns
+    /// `Err`, `deallocate` spins). The queue lives inside the freed slots,
+    /// so the bound costs no memory; values above `u32::MAX - 1` are
+    /// clamped to it.
     pub fn with_batch_policy(
         capacity: usize,
         backing: B,
@@ -268,17 +354,39 @@ impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabOwner<T, B> {
     ) -> Result<Self, AllocError> {
         // Force evaluation of the layout-pin const for this instantiation
         // of (T, B). Compiles away to nothing; fails the build if a future
-        // refactor reshuffles SlabInner so that `slab` and `remote_queue`
+        // refactor reshuffles SlabInner so that `slab` and `remote`
         // share a cache line, restoring the false-sharing problem.
         let _: () = SlabInner::<T, B>::LAYOUT_PIN;
         let slab = Slab::new(capacity, backing)?;
-        let inner = Arc::new(SlabInner {
+        let stride = slab.block_stride();
+        let remote = RemoteSide {
+            head: QueueWord::new(QUEUE_EMPTY),
+            slot_base: 0, // set below, once the slab sits at its final address
+            stride,
+            stride_shift: if stride.is_power_of_two() {
+                stride.trailing_zeros()
+            } else {
+                0
+            },
+            // `Slab::new` rejects capacities above `u32::MAX`.
+            capacity: u32::try_from(slab.capacity()).map_err(|_| AllocError)?,
+            queue_capacity: u32::try_from(queue_capacity)
+                .unwrap_or(MAX_QUEUE_CAPACITY)
+                .min(MAX_QUEUE_CAPACITY),
+        };
+        let mut inner = Arc::new(SlabInner {
             slab: core::cell::UnsafeCell::new(slab),
-            queue_capacity,
-            remote_queue: CachePadded::new(Mutex::new(VecDeque::with_capacity(queue_capacity))),
-            remote_queue_len: AtomicUsize::new(0),
-            closed: AtomicBool::new(false),
+            remote: CachePadded::new(remote),
         });
+        // The slab has reached its final address (a move-relative backing
+        // such as `InlineBacked` moved with it into the `Arc`). Record
+        // slot 0's address for the remotes. No slot has been handed out
+        // yet, so the unique borrow here invalidates no live pointer.
+        {
+            let inner = Arc::get_mut(&mut inner).ok_or(AllocError)?;
+            let slot0 = inner.slab.get_mut().slot_ptr(0) as usize;
+            inner.remote.slot_base = slot0;
+        }
         Ok(Self {
             inner,
             batch_policy,
@@ -294,117 +402,84 @@ impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabOwner<T, B> {
         }
     }
 
+    /// Number of remote frees waiting for the owner to drain them.
+    #[cfg(test)]
+    fn pending_remote(&self) -> usize {
+        word_depth(self.inner.remote.head.load(Ordering::Relaxed)) as usize
+    }
+
     /// Drain the remote-free queue into the local freelist now.
     ///
-    /// Holds the queue mutex *only* long enough to swap out the pending
-    /// entries; releases the lock before calling `slab.deallocate` for
-    /// each entry. Without this two-phase pattern, remote senders would
-    /// be blocked through the entire drain loop — death by lock-hold time
-    /// proportional to queue depth.
+    /// Takes the whole queue with one atomic swap, so remote senders are
+    /// never blocked: pushes that land after the swap start a new queue.
     pub fn drain(&self) {
-        // Phase 1: under the lock, snapshot the queue into a local Vec.
-        // `drain(..).collect()` empties the deque without resetting its
-        // capacity, so subsequent `push_back`s from `SlabRemote` continue
-        // to use the pre-allocated buffer rather than re-allocating.
-        let pending: Vec<RemoteEntry> = {
-            let mut q = self
-                .inner
-                .remote_queue
-                .lock()
-                .expect("SlabOwner remote queue poisoned");
-            // Fast-path the empty case: avoid the Vec allocation when the
-            // queue has nothing. `drain(..).collect()` on an empty deque
-            // still allocates a zero-length Vec on most allocators (the
-            // standard Vec sets `cap = 0` so this is actually cheap, but
-            // skipping the empty `for` below also saves a function call
-            // boundary that the optimizer can't always elide because
-            // `slab` is behind UnsafeCell).
-            if q.is_empty() {
-                // Invariant: every push and drain maintains
-                // `remote_queue_len == q.len()` under the lock, so an
-                // empty queue means the mirror is already 0. Assert it
-                // here so a future bookkeeping regression fires loudly
-                // in debug instead of silently being papered over by an
-                // unconditional store.
-                debug_assert_eq!(
-                    self.inner.remote_queue_len.load(Ordering::Relaxed),
-                    0,
-                    "drain: queue empty but remote_queue_len mirror non-zero — push site dropped a mirror update",
-                );
+        let head = &self.inner.remote.head;
+        // Skip the read-modify-write when there is nothing to take.
+        if head.load(Ordering::Relaxed) == QUEUE_EMPTY {
+            return;
+        }
+        // Acquire pairs with the Release CAS of every push in the list
+        // (each push's CAS continues the release sequence of the ones
+        // before it), so every link written into a queued slot is visible.
+        let word = head.swap(QUEUE_EMPTY, Ordering::Acquire);
+        debug_assert_ne!(
+            word, QUEUE_CLOSED,
+            "drain: queue closed while the owner is alive"
+        );
+        // SAFETY: the swap took `word`'s list out of the queue; every slot
+        // in it was pushed by a remote free of a slot of this slab.
+        unsafe { self.free_queued(word) };
+    }
+
+    /// Return every slot of a queue taken by `drain` or `drop` to the
+    /// local freelist.
+    ///
+    /// # Safety
+    ///
+    /// `word` was just swapped out of the queue word, so this thread owns
+    /// its whole list, and the Acquire swap made its links visible.
+    unsafe fn free_queued(&self, word: u64) {
+        // SAFETY: !Sync on SlabOwner — this thread alone touches the slab.
+        // `&*` (Shared retag), not `&mut *`: every Slab method used takes
+        // `&self`, and a `&mut Slab` would retag the embedded backing as
+        // Unique, invalidating the SharedReadWrite tag every issued slot
+        // pointer carries (Miri caught this as a Stacked Borrows violation).
+        let slab = unsafe { &*self.inner.slab.get() };
+        let capacity = self.inner.remote.capacity;
+        let mut link = word_link(word);
+        // The depth counts the list exactly, so the walk is bounded even if
+        // a link was corrupted (a use-after-free write into a queued slot).
+        for _ in 0..word_depth(word) {
+            let idx = link.wrapping_sub(1);
+            if idx >= capacity {
+                // A corrupt link. Stop here: the rest of the list leaks,
+                // which is safer than freeing a slot we cannot trust.
+                debug_assert!(false, "SlabOwner: corrupt remote-free link {link}");
                 return;
             }
-            let entries: Vec<_> = q.drain(..).collect();
-            // Mirror reset MUST stay inside the critical section so the next
-            // owner-fast-path Relaxed load sees a consistent (queue, mirror)
-            // pair after lock release.
-            self.inner.remote_queue_len.store(0, Ordering::Relaxed);
-            entries
-        };
-        // Lock dropped here. Remote senders can resume pushing.
-
-        // Phase 2: process locally. SAFETY: !Sync on SlabOwner ensures
-        // we're the only thread touching the slab via this owner reference.
-        //
-        // We use `&*` (Shared retag) rather than `&mut *` (Unique retag) here:
-        // every `Slab` method we invoke (allocate / deallocate / base / size /
-        // capacity_bytes) takes `&self` and handles its own interior mutation
-        // through `UnsafeCell`. A `&mut Slab` would create a Unique retag
-        // covering the full slab AND its embedded backing buffer, which
-        // invalidates the SharedReadWrite tag the backing returned via
-        // `InlineBacked::buffer_base` (and which the live slot pointers were
-        // derived from). Miri caught this as a Stacked Borrows violation
-        // when `Slab::deallocate` later wrote the freelist link
-        // through one of those slot pointers.
-        let slab = unsafe { &*self.inner.slab.get() };
-        for entry in pending {
-            // SAFETY: the entry came from our SlabRemote::deallocate caller,
-            // who promised (ptr, layout) was issued by this slab.
-            unsafe { slab.deallocate(entry.ptr, entry.layout) };
+            // SAFETY: `idx < capacity`. The slot is queued, so the remote
+            // that freed it wrote the next link into its first 4 bytes
+            // before its Release CAS; slots are at least 4-aligned
+            // (`FreeLink` alignment). The pointer is re-derived through
+            // `&slab` so it carries a fresh tag (see `Slab::deallocate`).
+            link = unsafe { slab.slot_ptr(idx).cast::<u32>().read() };
+            // SAFETY: the slot was allocated by this slab and freed by the
+            // remote caller (who dropped the `T`); it is in no free list.
+            unsafe { slab.free_slot(idx) };
         }
+        debug_assert_eq!(link, 0, "SlabOwner: remote-free list longer than its depth");
     }
 
     /// Internal: check the batch-policy condition and drain if met.
     ///
     /// Hot path: called from every owner-side `allocate` and `deallocate`.
-    /// Two-tier design:
-    ///
-    /// 1. **Fast path** — sample the cached `remote_queue_len` mirror with
-    ///    a single `Relaxed` load. The mirror is maintained under the
-    ///    queue mutex by `SlabRemote::try_deallocate` (on push) and by
-    ///    `drain` / `maybe_drain` (on consume), so it tracks the queue
-    ///    depth at lock-release granularity. If the observed depth is
-    ///    below threshold we return immediately — no mutex acquisition,
-    ///    no `VecDeque::len()` indirection. Cost: one Relaxed load +
-    ///    compare (~2–3 ns on x86_64 / AArch64).
-    /// 2. **Slow path** — depth ≥ threshold. We `try_lock` the queue and,
-    ///    if uncontended, drain in one shot. `try_lock` (not `lock`) so
-    ///    we don't contend with an in-flight remote push; the next tick
-    ///    will catch up.
-    ///
-    /// Bounded staleness: the Relaxed load may observe a value behind a
-    /// concurrent remote push that hasn't yet released the mutex. The
-    /// drift is at most one push per tick; since `maybe_drain` is called
-    /// on every owner alloc/dealloc, the queue cannot grow unboundedly.
-    /// (If the owner is genuinely idle for long stretches, the queue is
-    /// also bounded by `queue_capacity` — remote pushes start rejecting
-    /// at that point.)
-    ///
-    /// Why we don't update the mirror outside the lock: the mirror and
-    /// the queue must stay in sync at lock-release time, otherwise the
-    /// owner's Relaxed load could observe an inconsistent pair (mirror=0
-    /// while queue has pending entries → owner skips draining and the
-    /// remote-pushed slot leaks until the next tick that happens to
-    /// observe a non-zero mirror). Keeping both writes inside the same
-    /// critical section makes the consistency check trivial.
+    /// The common case is one Relaxed load of the queue word and a
+    /// compare: the depth lives in the word, so there is no separate
+    /// counter to keep in step. A stale read only delays the drain to the
+    /// next tick; `drain` itself reads the queue with an Acquire swap.
+    #[inline]
     fn maybe_drain(&self) {
-        // Fast path: relaxed load of the queue-length mirror. The
-        // updates to this counter live inside the queue mutex
-        // critical sections (push in `SlabRemote::try_deallocate`,
-        // reset in `drain` / `maybe_drain` / `Drop`), so a load that
-        // observes value `n` means the queue had ≥ n entries at the
-        // most recent mutex unlock visible to this CPU — possibly more
-        // since then, but never artificially inflated.
-        let pending = self.inner.remote_queue_len.load(Ordering::Relaxed);
+        let pending = word_depth(self.inner.remote.head.load(Ordering::Relaxed)) as usize;
         let threshold = match self.batch_policy {
             BatchPolicy::Fixed(n) => n,
             BatchPolicy::Adaptive => self.adaptive_threshold(pending),
@@ -412,43 +487,7 @@ impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabOwner<T, B> {
         if pending < threshold {
             return;
         }
-
-        // Slow path: threshold tripped. Take the queue under `try_lock`
-        // and drain in one shot. `try_lock` (not `lock`) so we don't
-        // serialize against an in-flight remote push; the next tick
-        // will catch up.
-        let entries: Vec<RemoteEntry> = {
-            let mut q = match self.inner.remote_queue.try_lock() {
-                Ok(q) => q,
-                Err(_) => return, // contended; skip — we'll catch up next time
-            };
-            // Re-check inside the lock — the queue may have been drained
-            // by another owner-thread path (e.g. an `allocate` that
-            // bottomed out and called `drain()` between our load and
-            // try_lock). Skip the Vec allocation in that case.
-            if q.is_empty() {
-                // Mirror invariant: empty queue ⇒ mirror == 0.
-                debug_assert_eq!(
-                    self.inner.remote_queue_len.load(Ordering::Relaxed),
-                    0,
-                    "maybe_drain: queue empty but remote_queue_len mirror non-zero",
-                );
-                return;
-            }
-            let entries: Vec<_> = q.drain(..).collect();
-            self.inner.remote_queue_len.store(0, Ordering::Relaxed);
-            entries
-        };
-        // Lock dropped. Process the snapshot under exclusive !Sync access.
-        // SAFETY: SlabOwner is !Sync, so no other thread holds an alias
-        // to the slab. `&*` (Shared retag) is sufficient — see `drain()`
-        // for the rationale; `Slab::deallocate` takes `&self`.
-        let slab = unsafe { &*self.inner.slab.get() };
-        for entry in entries {
-            // SAFETY: the entry came from our SlabRemote::deallocate caller,
-            // who promised (ptr, layout) was issued by this slab.
-            unsafe { slab.deallocate(entry.ptr, entry.layout) };
-        }
+        self.drain();
     }
 
     /// Update the adaptive state based on observed `pending` queue
@@ -471,7 +510,7 @@ impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabOwner<T, B> {
         if state.cooldown > 0 {
             state.cooldown -= 1;
         } else {
-            let cap = self.inner.queue_capacity;
+            let cap = self.inner.remote.queue_capacity as usize;
             // q > 75% — step down toward smaller batch.
             if pending.saturating_mul(4) > cap.saturating_mul(3) && state.step > 0 {
                 state.step -= 1;
@@ -533,14 +572,7 @@ unsafe impl<T, B: Allocator + forge_alloc_core::FixedRange> Allocator for SlabOw
         match slab.allocate(layout) {
             Ok(block) => Ok(block),
             Err(_) => {
-                // NLL ends the borrow of `slab` after its last use above (the
-                // failing allocate call). `drain()` re-borrows the UnsafeCell
-                // through its own &self path; the prior &Slab is no longer
-                // live, so the second & creation does not violate aliasing.
                 self.drain();
-                // SAFETY: !Sync, re-borrow shared access. The drain()
-                // borrow has already ended by the time control reaches here.
-                let slab = unsafe { &*self.inner.slab.get() };
                 slab.allocate(layout)
             }
         }
@@ -578,119 +610,35 @@ unsafe impl<T, B: Allocator + forge_alloc_core::FixedRange> Allocator for SlabOw
 
 /// Final drain on owner drop. Without this:
 ///
-/// - `SlabRemote` clones outliving the owner would push entries into
-///   `remote_queue` that nothing ever drains.
-/// - Slots queued for return (already routed by the remote, not yet
-///   drained by the owner) would never be reclaimed back into the
-///   slab's local freelist. The slab keeps those slots marked-live
-///   for as long as the last remote keeps the `Arc<SlabInner>` alive
-///   — operationally a slot-table leak. Note that `T`'s destructor is
-///   the remote caller's responsibility BEFORE calling
-///   `SlabRemote::deallocate` (per the `Slab::deallocate` safety
-///   contract); the drain here only reclaims the freelist entry, it
-///   does not run `T::drop`.
+/// - `SlabRemote` clones outliving the owner would push entries that
+///   nothing ever drains.
+/// - Slots queued for return (already freed by a remote, not yet drained
+///   by the owner) would never be reclaimed into the slab's local
+///   freelist. Note that `T`'s destructor is the remote caller's
+///   responsibility BEFORE calling `SlabRemote::deallocate` (per the
+///   `Slab::deallocate` safety contract); the drain here only reclaims
+///   the freelist entry, it does not run `T::drop`.
 /// - Subsequent `SlabRemote::deallocate` (the spinning, infallible
 ///   variant) would spin forever on a full queue, hanging the calling
 ///   thread.
 ///
-/// We close the queue while holding its mutex (race-free against any
-/// in-flight remote push) and drain the pending entries into the local
-/// freelist. After this, the slab is consistent and any further remote
-/// push observes `closed == true` and returns `Err(ptr)` /
-/// no-ops without spinning.
+/// One atomic swap both closes the queue and takes what is in it, so no
+/// push can land between the two: a push whose CAS succeeded before the
+/// swap is in the taken list, and every later push sees the closed word
+/// and is refused (`try_deallocate` returns `Err(ptr)`; `deallocate`
+/// returns without spinning).
 impl<T, B: Allocator + forge_alloc_core::FixedRange> Drop for SlabOwner<T, B> {
     fn drop(&mut self) {
-        // Phase 1: close + snapshot under the queue mutex.
-        //
-        // The close MUST be set under the mutex so a concurrent remote
-        // push that has acquired the lock either:
-        //  (a) sees `closed == false` and pushes — we drain it in this
-        //      same critical section below.
-        //  (b) sees `closed == true` (after we set it) and returns
-        //      `Err(ptr)` without pushing — the caller keeps ownership.
-        //
-        // No remote push can slip in between "we drain" and "we set
-        // closed" because both happen under the same lock acquisition.
-        let pending: Vec<RemoteEntry> = {
-            let mut q = match self.inner.remote_queue.lock() {
-                Ok(q) => q,
-                // Mutex poisoned — a prior holder panicked while
-                // mutating the queue. Recover the entries; the panic
-                // path is already broken, so don't compound it by
-                // bailing out on poison.
-                Err(p) => p.into_inner(),
-            };
-            // Release ordering pairs with Acquire in
-            // `SlabRemote::try_deallocate`'s closed-check. The mutex
-            // already provides happens-before for the queue contents,
-            // but we publish the flag separately so a remote that
-            // already holds the lock will observe the store via the
-            // unlock/relock chain.
-            self.inner.closed.store(true, Ordering::Release);
-            let entries: Vec<_> = q.drain(..).collect();
-            // Mirror reset under the same critical section as the drain
-            // so an `Arc<SlabInner>` still alive via `SlabRemote` clones
-            // post-owner-drop reflects "queue empty + closed" rather
-            // than a stale length. No fast path consumes the mirror
-            // after the owner is gone, but keep it consistent for
-            // debugging / future invariants.
-            self.inner.remote_queue_len.store(0, Ordering::Relaxed);
-            entries
-        };
-        // Phase 2: process the drained entries under our exclusive
-        // !Sync access. SAFETY: SlabOwner is !Sync, so no other thread
-        // holds an alias to the slab. The remote queue is now closed;
-        // no new alias will appear.
-        //
-        // **Drop-during-unwind escalation**: if `slab.deallocate`
-        // panics inside the drain loop (e.g. a wrapping
-        // `Statistics::deallocate`'s `debug_assert!` fires on an
-        // underflow), the loop aborts and the **remaining `pending`
-        // entries are dropped without being routed to the slab** — the
-        // slots are leaked. The `Arc<SlabInner>` itself still drops
-        // normally; the leak is just the freelist re-link work.
-        // If this Drop is running *during* an existing panic-unwind,
-        // the second panic here triggers **immediate process abort**
-        // per Rust language rules. The remote queue is already closed
-        // (Phase 1) so no further pushes can succeed, regardless of
-        // outcome — the closed-flag promise is preserved even on the
-        // abort path.
-        // `&*` (Shared retag) — Slab::deallocate takes `&self`; see the
-        // Stacked Borrows rationale on `drain()`.
-        let slab = unsafe { &*self.inner.slab.get() };
-        for entry in pending {
-            // SAFETY: the entry was pushed by a `SlabRemote::try_deallocate`
-            // caller who promised the pointer originated from this slab.
-            unsafe { slab.deallocate(entry.ptr, entry.layout) };
-        }
-        // Defense-in-depth: after Phase 1 closed the queue and Phase 2
-        // drained it under the same critical section / single-thread
-        // ownership, no entries can be added. The queue must now be
-        // empty for the `closed == true` promise to hold. Re-acquire
-        // (poisoned-recover) to inspect — under unwind this may itself
-        // panic (poisoned-then-abort), which is the desired safety
-        // posture for a corrupted Drop path. Compiled out in release.
-        debug_assert!(
-            self.inner
-                .remote_queue
-                .lock()
-                .map(|q| q.is_empty())
-                .unwrap_or_else(|p| p.into_inner().is_empty()),
-            "SlabOwner::drop: remote_queue non-empty after Phase 1+2 drain — \
-             closed-flag invariant violated, a remote push raced past the close",
-        );
-        debug_assert_eq!(
-            self.inner.remote_queue_len.load(Ordering::Relaxed),
-            0,
-            "SlabOwner::drop: remote_queue_len mirror non-zero after drain — \
-             push-side store missed the lock or drain-side reset was elided",
-        );
+        let word = self.inner.remote.head.swap(QUEUE_CLOSED, Ordering::Acquire);
+        debug_assert_ne!(word, QUEUE_CLOSED, "SlabOwner::drop: queue already closed");
+        // SAFETY: the swap took `word`'s list out of the queue (see
+        // `drain`). A panic inside (only a debug assertion can raise one)
+        // leaks the rest of the list; the queue stays closed either way.
+        unsafe { self.free_queued(word) };
         // The slab itself (and any T: Drop in still-live slots not
         // routed through the queue) drops when the last
         // `Arc<SlabInner>` is released — i.e., when the last
-        // `SlabRemote` clone is dropped. That's outside our control,
-        // but the closed flag keeps the queue from growing in the
-        // meantime.
+        // `SlabRemote` clone is dropped.
     }
 }
 
@@ -712,52 +660,75 @@ impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabRemote<T, B> {
     /// Non-spinning remote deallocate. Returns `Err(ptr)` if the queue is
     /// full **or** the owner has been dropped (queue is closed); caller
     /// retains ownership and must handle the pointer (typically by
-    /// dropping it once the whole slab tears down).
+    /// dropping it once the whole slab tears down). On `Err` the slot's
+    /// bytes are left as they were.
+    ///
+    /// Lock-free: a compare-and-swap loop that retries only when another
+    /// thread changed the queue word in between.
     ///
     /// # Safety
     ///
-    /// `ptr` must have been allocated from the corresponding `SlabOwner`.
-    /// On `Err`, the pointer is still owned by the caller.
+    /// `ptr` must have been allocated from the corresponding `SlabOwner`
+    /// and not freed since; any `T` in it must already be dropped. On
+    /// `Err`, the pointer is still owned by the caller.
     pub unsafe fn try_deallocate(
         &self,
         ptr: NonNull<u8>,
         layout: NonZeroLayout,
     ) -> Result<(), NonNull<u8>> {
-        let mut q = self
-            .inner
-            .remote_queue
-            .lock()
-            .expect("SlabRemote queue poisoned");
-        // Closed check under the lock pairs with the close-under-lock
-        // in `SlabOwner::drop`: any push that observes `closed == false`
-        // here is guaranteed to be drained by the owner's final
-        // drain-and-close critical section (which can't interleave with
-        // ours).
-        if self.inner.closed.load(Ordering::Acquire) {
-            return Err(ptr);
+        // SAFETY: forwarded from the caller.
+        match unsafe { self.push(ptr, layout) } {
+            Ok(()) => Ok(()),
+            Err(_) => Err(ptr),
         }
-        if q.len() >= self.inner.queue_capacity {
-            return Err(ptr);
+    }
+
+    /// Queue `ptr`'s slot for the owner.
+    ///
+    /// # Safety
+    ///
+    /// As [`try_deallocate`](Self::try_deallocate).
+    #[inline]
+    unsafe fn push(&self, ptr: NonNull<u8>, layout: NonZeroLayout) -> Result<(), PushRefused> {
+        let side = &*self.inner.remote;
+        debug_assert!(
+            layout.size().get() <= side.stride,
+            "SlabRemote: layout exceeds slot stride"
+        );
+        let Some(idx) = side.slot_index(ptr) else {
+            debug_assert!(false, "SlabRemote: pointer is not a slot of this slab");
+            return Err(PushRefused::Foreign);
+        };
+        // The link lives in the slot's first 4 bytes (slots are ≥ 8 bytes
+        // and ≥ 4-aligned). Keep the old bytes so a refused push can put
+        // them back: `MaybeUninit` because the slot may be uninitialised.
+        let link_ptr = ptr.as_ptr().cast::<u32>();
+        // SAFETY: the caller owns the slot (allocated, not yet freed).
+        let saved = unsafe { ptr.as_ptr().cast::<MaybeUninit<u32>>().read() };
+        let mut cur = side.head.load(Ordering::Relaxed);
+        loop {
+            let depth = word_depth(cur);
+            if depth >= side.queue_capacity {
+                // SAFETY: as above; restores the bytes we may have written.
+                unsafe { ptr.as_ptr().cast::<MaybeUninit<u32>>().write(saved) };
+                return Err(if depth == CLOSED_DEPTH {
+                    PushRefused::Closed
+                } else {
+                    PushRefused::Full
+                });
+            }
+            // SAFETY: as above. Written before the Release CAS, so the
+            // owner's Acquire swap that takes this slot sees the link.
+            unsafe { link_ptr.write(word_link(cur)) };
+            let next = queue_word(idx + 1, depth + 1);
+            match side
+                .head
+                .compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(actual) => cur = actual,
+            }
         }
-        q.push_back(RemoteEntry { ptr, layout });
-        // Update the owner-fast-path mirror under the lock. `store(q.len())`
-        // rather than `fetch_add(1)` so the post-store value matches the
-        // queue length at lock-release time exactly.
-        //
-        // Ordering: `Relaxed` is sufficient because the mirror is
-        // **advisory only**. The owner's fast path samples the counter
-        // outside the lock (no formal happens-before edge with this
-        // store), but the slow path then re-acquires the queue mutex
-        // and re-verifies the queue itself before draining — so any
-        // visibility lag of the Relaxed load is bounded by one mutex
-        // round-trip. On real hardware the Relaxed store is also
-        // committed by the unlock fence, so steady-state owner reads
-        // observe the update within a few hundred nanoseconds of the
-        // push. See `maybe_drain` for the bounded-staleness argument.
-        self.inner
-            .remote_queue_len
-            .store(q.len(), Ordering::Relaxed);
-        Ok(())
     }
 }
 
@@ -775,21 +746,12 @@ unsafe impl<T, B: Allocator + forge_alloc_core::FixedRange> Deallocator for Slab
     /// Latency-sensitive callers should use [`try_deallocate`](Self::try_deallocate)
     /// and handle the `Err(ptr)` overflow / closed-queue explicitly.
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: NonZeroLayout) {
-        let mut p = ptr;
         loop {
             // SAFETY: forwarded from caller.
-            match unsafe { self.try_deallocate(p, layout) } {
-                Ok(()) => return,
-                Err(returned) => {
-                    // Distinguish "queue closed, owner gone" (permanent —
-                    // bail to avoid an infinite spin) from "queue full,
-                    // transient" (continue spinning).
-                    if self.inner.closed.load(Ordering::Acquire) {
-                        return;
-                    }
-                    p = returned;
-                    core::hint::spin_loop();
-                }
+            match unsafe { self.push(ptr, layout) } {
+                Ok(()) | Err(PushRefused::Closed | PushRefused::Foreign) => return,
+                // Transient: the owner will drain. Spin and retry.
+                Err(PushRefused::Full) => core::hint::spin_loop(),
             }
         }
     }
@@ -798,9 +760,10 @@ unsafe impl<T, B: Allocator + forge_alloc_core::FixedRange> Deallocator for Slab
 // SlabOwner is Send but !Sync. The Arc<SlabInner> is Send when its contents
 // are; we have UnsafeCell<Slab<T, B>> inside, which is !Sync by default —
 // good. But SlabInner needs to be Sync (because Arc<SlabInner> being shared
-// across Owner + Remote(s) requires Sync) — the Mutex provides Sync for the
-// queue, and the UnsafeCell-wrapped slab is accessed only by the !Sync
-// Owner. Manual impl needed.
+// across Owner + Remote(s) requires Sync) — remotes touch only the atomic
+// queue word, their own freed slots and immutable geometry, and the
+// UnsafeCell-wrapped slab is accessed only by the !Sync Owner. Manual impl
+// needed.
 unsafe impl<T: Send, B: Allocator + forge_alloc_core::FixedRange + Send> Send for SlabOwner<T, B> {}
 // SlabOwner is deliberately !Sync — `_not_sync: PhantomData<Cell<()>>`
 // blocks the auto-derive. We rely on this for soundness: if two threads
@@ -952,10 +915,7 @@ mod tests {
         let mut pushed = 0;
         // Drive the policy to floor across many cycles.
         for _ in 0..100 {
-            while pushed < pool.len() && {
-                let q = owner.inner.remote_queue.lock().unwrap();
-                q.len() < 14
-            } {
+            while pushed < pool.len() && { owner.pending_remote() < 14 } {
                 let _ = unsafe { remote.try_deallocate(pool[pushed].cast(), layout) };
                 pushed += 1;
             }
@@ -1058,6 +1018,181 @@ mod tests {
             reclaimed, freed,
             "the 128 re-allocated slots must be exactly the 128 drained slots",
         );
+    }
+
+    // ====================================================================
+    // Lock-free remote-free queue (0.4.3)
+    // ====================================================================
+
+    /// Allocate every slot of `owner`, then the returned addresses.
+    fn take_all<T, B: Allocator + FixedRange>(owner: &SlabOwner<T, B>, n: usize) -> Vec<usize> {
+        let layout = NonZeroLayout::from_size_align(1, 1).unwrap();
+        (0..n)
+            .map(|_| owner.allocate(layout).unwrap().cast::<u8>().as_ptr() as usize)
+            .collect()
+    }
+
+    /// Concurrent remote pushes from two threads while the owner drains:
+    /// every freed slot comes back exactly once. Small enough for Miri,
+    /// which checks the link write / Release CAS / Acquire swap pairing
+    /// for data races.
+    #[test]
+    fn miri_concurrent_remote_frees_all_come_back() {
+        use std::collections::HashSet;
+        use std::thread;
+
+        const PER_THREAD: usize = 6;
+        let owner: SlabOwner<u64, InlineBacked<512>> =
+            SlabOwner::with_batch_policy(16, InlineBacked::<512>::new(), BatchPolicy::Fixed(2), 64)
+                .unwrap();
+        let addrs = take_all(&owner, 2 * PER_THREAD);
+        let layout = NonZeroLayout::for_type::<u64>().unwrap();
+        let mut handles = Vec::new();
+        for chunk in addrs.chunks(PER_THREAD) {
+            let chunk = chunk.to_vec();
+            let r = owner.remote();
+            handles.push(thread::spawn(move || {
+                for addr in chunk {
+                    // SAFETY: each address is a live slot of this owner,
+                    // freed exactly once.
+                    unsafe { r.deallocate(NonNull::new(addr as *mut u8).unwrap(), layout) };
+                }
+            }));
+        }
+        // Drain while the pushes are in flight.
+        for _ in 0..4 {
+            owner.drain();
+            thread::yield_now();
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        owner.drain();
+        assert_eq!(owner.pending_remote(), 0);
+        // The 12 freed slots plus the 4 never carved: all 16 allocatable,
+        // the freed ones exactly once.
+        let again: HashSet<usize> = take_all(&owner, 16).into_iter().collect();
+        assert_eq!(again.len(), 16, "a slot came back twice");
+        assert!(
+            addrs.iter().all(|a| again.contains(a)),
+            "a freed slot was lost"
+        );
+    }
+
+    /// A refused push (full queue) leaves the slot's bytes as they were:
+    /// the caller still owns it and may still read it.
+    #[test]
+    fn miri_refused_push_leaves_slot_bytes_intact() {
+        let owner: SlabOwner<u64, InlineBacked<512>> =
+            SlabOwner::with_batch_policy(8, InlineBacked::<512>::new(), BatchPolicy::Fixed(64), 1)
+                .unwrap();
+        let remote = owner.remote();
+        let layout = NonZeroLayout::for_type::<u64>().unwrap();
+        let a = owner.allocate(layout).unwrap().cast::<u64>();
+        let b = owner.allocate(layout).unwrap().cast::<u64>();
+        unsafe {
+            b.as_ptr().write(0x1122_3344_5566_7788);
+            remote.try_deallocate(a.cast(), layout).unwrap();
+            // Queue full (capacity 1): refused, bytes untouched.
+            assert_eq!(remote.try_deallocate(b.cast(), layout), Err(b.cast()));
+            assert_eq!(b.as_ptr().read(), 0x1122_3344_5566_7788);
+        }
+        drop(owner);
+        unsafe {
+            // Closed: refused, bytes untouched.
+            assert_eq!(remote.try_deallocate(b.cast(), layout), Err(b.cast()));
+            assert_eq!(b.as_ptr().read(), 0x1122_3344_5566_7788);
+        }
+    }
+
+    /// Drained slots come back newest-first, and the drain walks the
+    /// whole chain: push 5, drain, the next 5 allocations are those 5.
+    /// Uses a non-power-of-two stride (24 bytes) to cover the division
+    /// path of the remote slot-index calculation.
+    #[test]
+    fn miri_drain_walks_chain_non_pow2_stride() {
+        type T24 = [u64; 3];
+        let owner: SlabOwner<T24, InlineBacked<512>> =
+            SlabOwner::with_batch_policy(8, InlineBacked::<512>::new(), BatchPolicy::Fixed(64), 16)
+                .unwrap();
+        let remote = owner.remote();
+        let layout = NonZeroLayout::for_type::<T24>().unwrap();
+        let addrs = take_all(&owner, 8);
+        for &a in &addrs[..5] {
+            unsafe {
+                remote
+                    .try_deallocate(NonNull::new(a as *mut u8).unwrap(), layout)
+                    .unwrap()
+            };
+        }
+        assert_eq!(owner.pending_remote(), 5);
+        owner.drain();
+        assert_eq!(owner.pending_remote(), 0);
+        // The slab's freelist is LIFO and the chain is walked newest
+        // first, so the oldest freed slot ends on top.
+        let again = take_all(&owner, 5);
+        assert_eq!(again, addrs[..5].to_vec());
+        assert!(
+            owner.allocate(layout).is_err(),
+            "only the 5 drained slots were free"
+        );
+    }
+
+    /// `queue_capacity` above `u32::MAX - 1` is clamped, not wrapped.
+    #[test]
+    fn miri_huge_queue_capacity_is_clamped() {
+        let owner: SlabOwner<u64, InlineBacked<512>> = SlabOwner::with_batch_policy(
+            8,
+            InlineBacked::<512>::new(),
+            BatchPolicy::Fixed(64),
+            usize::MAX,
+        )
+        .unwrap();
+        assert_eq!(owner.inner.remote.queue_capacity, MAX_QUEUE_CAPACITY);
+        let remote = owner.remote();
+        let layout = NonZeroLayout::for_type::<u64>().unwrap();
+        let p = owner.allocate(layout).unwrap();
+        unsafe { remote.try_deallocate(p.cast(), layout).unwrap() };
+        assert_eq!(owner.pending_remote(), 1);
+    }
+
+    /// A pointer that is not a slot base of this slab is refused (and
+    /// trips the debug assertion) instead of being linked in.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "not a slot of this slab")]
+    fn foreign_pointer_is_refused_in_debug() {
+        let owner: SlabOwner<u64, InlineBacked<512>> =
+            SlabOwner::new(8, InlineBacked::<512>::new()).unwrap();
+        let remote = owner.remote();
+        let layout = NonZeroLayout::for_type::<u64>().unwrap();
+        let p = owner.allocate(layout).unwrap().cast::<u8>();
+        // One byte into the slot: not a slot base.
+        let inside = unsafe { NonNull::new_unchecked(p.as_ptr().add(1)) };
+        let _ = unsafe { remote.try_deallocate(inside, layout) };
+    }
+
+    /// A corrupted link in a queued slot (a use-after-free write) stops
+    /// the drain walk at that slot instead of freeing an out-of-range
+    /// index. Debug builds flag it.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "corrupt remote-free link")]
+    fn corrupt_remote_link_is_caught_in_debug() {
+        let owner: SlabOwner<u64, InlineBacked<512>> =
+            SlabOwner::with_batch_policy(8, InlineBacked::<512>::new(), BatchPolicy::Fixed(64), 16)
+                .unwrap();
+        let remote = owner.remote();
+        let layout = NonZeroLayout::for_type::<u64>().unwrap();
+        let a = owner.allocate(layout).unwrap().cast::<u32>();
+        let b = owner.allocate(layout).unwrap().cast::<u32>();
+        unsafe {
+            remote.try_deallocate(a.cast(), layout).unwrap();
+            remote.try_deallocate(b.cast(), layout).unwrap();
+            // b is the newest; its link points at a. Corrupt it.
+            b.as_ptr().write(1000);
+        }
+        owner.drain();
     }
 
     // ====================================================================
@@ -1209,10 +1344,7 @@ mod tests {
         let mut pushed = 0usize;
         for cycle in 0..6 {
             // Top the queue back up to ~14 entries each cycle.
-            while pushed < pool.len() && {
-                let q = owner.inner.remote_queue.lock().unwrap();
-                q.len() < 14
-            } {
+            while pushed < pool.len() && { owner.pending_remote() < 14 } {
                 // SAFETY: pool came from this owner.
                 let _ = unsafe { remote.try_deallocate(pool[pushed].cast(), layout) };
                 pushed += 1;
@@ -1235,24 +1367,23 @@ mod tests {
         assert_eq!(ADAPTIVE_LEVELS, [8, 16, 32, 64, 128]);
     }
 
-    /// Regression: the `remote_queue_len` mirror tracks the queue
-    /// length at lock-release granularity. Verifies the bookkeeping
-    /// across push, drain, and `maybe_drain`:
-    ///   - After N remote pushes, mirror == N.
-    ///   - After `drain()`, mirror == 0 even though no allocate happened.
-    ///   - After a fresh push following drain, mirror == 1 (no stale-add).
+    /// The depth half of the queue word tracks the queue across push and
+    /// drain:
+    ///   - After N remote pushes, depth == N.
+    ///   - After `drain()`, depth == 0 even though no allocate happened.
+    ///   - After a fresh push following drain, depth == 1 (no stale-add).
     #[test]
-    fn remote_queue_len_mirror_tracks_lock_release_state() {
+    fn remote_queue_depth_tracks_push_and_drain() {
         let owner: SlabOwner<u64, InlineBacked<512>> =
             SlabOwner::with_batch_policy(8, InlineBacked::<512>::new(), BatchPolicy::Fixed(64), 16)
                 .unwrap();
         let remote = owner.remote();
         let layout = NonZeroLayout::for_type::<u64>().unwrap();
 
-        // Start: mirror is 0.
-        assert_eq!(owner.inner.remote_queue_len.load(Ordering::Relaxed), 0);
+        // Start: depth is 0.
+        assert_eq!(owner.pending_remote(), 0);
 
-        // Push three: mirror must be 3.
+        // Push three: depth must be 3.
         let p1 = owner.allocate(layout).unwrap();
         let p2 = owner.allocate(layout).unwrap();
         let p3 = owner.allocate(layout).unwrap();
@@ -1262,24 +1393,20 @@ mod tests {
             remote.try_deallocate(p3.cast(), layout).unwrap();
         }
         assert_eq!(
-            owner.inner.remote_queue_len.load(Ordering::Relaxed),
+            owner.pending_remote(),
             3,
-            "mirror should equal the number of pushed entries"
+            "depth should equal the number of pushed entries"
         );
 
-        // Drain: mirror resets to 0 without an allocate tick.
+        // Drain: depth resets to 0 without an allocate tick.
         owner.drain();
-        assert_eq!(
-            owner.inner.remote_queue_len.load(Ordering::Relaxed),
-            0,
-            "drain() must reset the mirror under the same critical section"
-        );
+        assert_eq!(owner.pending_remote(), 0, "drain() must empty the queue");
 
         // Push one more — must be exactly 1, not 4.
         let p4 = owner.allocate(layout).unwrap();
         unsafe { remote.try_deallocate(p4.cast(), layout).unwrap() };
         assert_eq!(
-            owner.inner.remote_queue_len.load(Ordering::Relaxed),
+            owner.pending_remote(),
             1,
             "post-drain push must start from 0, not stale-add"
         );
@@ -1288,13 +1415,11 @@ mod tests {
         owner.drain();
     }
 
-    /// Regression: when an owner-side `allocate` tips the queue over
-    /// threshold via `maybe_drain`, the mirror is reset under the same
-    /// critical section as the actual VecDeque drain — otherwise a
-    /// subsequent fast-path load would observe a stale non-zero value
-    /// and keep firing the slow path with an empty queue.
+    /// When an owner-side `allocate` tips the queue over threshold via
+    /// `maybe_drain`, the drain empties the queue word, so the next
+    /// fast-path load sees depth 0 rather than re-firing the slow path.
     #[test]
-    fn maybe_drain_resets_mirror_under_lock() {
+    fn maybe_drain_empties_the_queue() {
         // Threshold low so a single tick drains.
         let owner: SlabOwner<u64, InlineBacked<512>> =
             SlabOwner::with_batch_policy(8, InlineBacked::<512>::new(), BatchPolicy::Fixed(2), 16)
@@ -1307,14 +1432,14 @@ mod tests {
             remote.try_deallocate(p1.cast(), layout).unwrap();
             remote.try_deallocate(p2.cast(), layout).unwrap();
         }
-        assert_eq!(owner.inner.remote_queue_len.load(Ordering::Relaxed), 2);
+        assert_eq!(owner.pending_remote(), 2);
         // This allocate's maybe_drain hits the slow path (pending >= 2),
-        // drains the two entries, and must reset the mirror.
+        // drains the two entries, and must reset the depth.
         let _p3 = owner.allocate(layout).unwrap();
         assert_eq!(
-            owner.inner.remote_queue_len.load(Ordering::Relaxed),
+            owner.pending_remote(),
             0,
-            "maybe_drain must reset the mirror inside the same critical section as the drain"
+            "maybe_drain must empty the queue"
         );
     }
 
@@ -1333,6 +1458,7 @@ mod tests {
         // remote frees without draining.
         let a = owner.allocate(layout).unwrap();
         let b = owner.allocate(layout).unwrap();
+        let c = owner.allocate(layout).unwrap();
         unsafe {
             remote.try_deallocate(a.cast(), layout).unwrap();
             remote.try_deallocate(b.cast(), layout).unwrap();
@@ -1345,10 +1471,9 @@ mod tests {
         // After owner drop, remote pushes must NOT block and must NOT
         // silently succeed — they return Err(ptr).
         let c_layout = layout;
-        // Use a fake but well-formed pointer; we never call into the
-        // slab from this path. (The Err path doesn't touch the slab.)
-        let fake = unsafe { NonNull::new_unchecked(0x1000_usize as *mut u8) };
-        let result = unsafe { remote.try_deallocate(fake, c_layout) };
+        // `c` is a real slot that was never freed: the refusal must come
+        // from the closed queue, not from a pointer check.
+        let result = unsafe { remote.try_deallocate(c.cast(), c_layout) };
         assert!(
             result.is_err(),
             "remote.try_deallocate must return Err after owner drop"
@@ -1366,13 +1491,12 @@ mod tests {
             SlabOwner::new(8, InlineBacked::<512>::new()).unwrap();
         let remote = owner.remote();
         let layout = NonZeroLayout::for_type::<u64>().unwrap();
-        let _p = owner.allocate(layout).unwrap();
+        let p = owner.allocate(layout).unwrap();
         drop(owner);
         // After owner drop, this would spin forever before the fix.
         // The closed-check inside deallocate returns immediately, so
         // this completes synchronously.
-        let fake = unsafe { NonNull::new_unchecked(0x1000_usize as *mut u8) };
-        unsafe { remote.deallocate(fake, layout) };
+        unsafe { remote.deallocate(p.cast(), layout) };
     }
 
     /// Multi-threaded stress test: owner + N remote workers running

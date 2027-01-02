@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.3] - 2027-01-01
+
+### Changed — `forge-alloc`
+- **`SlabOwner` remote frees are lock-free.** The `Mutex<VecDeque>`
+  remote-free queue is replaced by an intrusive lock-free queue, as in
+  mimalloc's thread-free list: `SlabRemote::deallocate` /
+  `try_deallocate` write the previous queue head into the freed slot and
+  publish it with one compare-and-swap on a 64-bit word (newest slot index
+  plus queue depth); the owner takes the whole queue with one swap and
+  walks it, and owner drop closes the queue with the same swap. No lock, no
+  allocation per drain, no ABA hazard (remotes only push; the owner only
+  takes the whole list). The API is unchanged.
+  - `alloc_report` on Windows: (e) cross-thread free goes from 31.8 ns
+    (1.88x mimalloc) to 14.9-15.8 ns (0.88-0.92x). On WSL2 Linux, a
+    spin-ring probe (new `forge-bench` example `remote_free_probe`) goes
+    from 66-70 to 39-44 ns per allocate + remote free, and an uncontended
+    remote free from 13-25 to 6-7 ns. Row (e) of `alloc_report` reads
+    slower on WSL2 (about 210 vs 80-154 ns): it hands blocks over a
+    blocking channel, and there a faster producer blocks more; see
+    `docs/design/ALLOC_BASELINE.md`.
+  - `queue_capacity` still bounds the queue depth (a push past it is
+    refused), but the queue lives in the freed slots, so it no longer
+    reserves a `queue_capacity`-entry buffer. Values above `u32::MAX - 1`
+    are clamped.
+  - A refused `try_deallocate` (queue full or closed) leaves the slot's
+    bytes as they were.
+  - A pointer that is not a slot base of the owner's slab is refused
+    (debug builds assert) instead of being queued.
+  - Targets without 64-bit atomics keep working: the queue word falls back
+    to a short mutex there.
+
 ## [0.4.2] - 2027-01-01
 
 ### Changed — `forge-alloc`
@@ -782,7 +813,8 @@ picked up automatically by `cargo update`.
   `Handle<T, G>`, `SlabOwner<T, B>` / `SlabRemote<T, B>` /
   `RemoteFreeQueue`.
 
-[Unreleased]: https://github.com/dmaesj/forge-alloc/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/dmaesj/forge-alloc/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/dmaesj/forge-alloc/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/dmaesj/forge-alloc/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/dmaesj/forge-alloc/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/dmaesj/forge-alloc/compare/v0.3.7...v0.4.0

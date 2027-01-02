@@ -271,8 +271,10 @@ based on observed queue depth.
 and many others free (e.g., async runtime task bodies).
 
 **Pitfalls**: the owner is `!Sync`; clone the remote handle, not the
-owner. v0.1 uses a `Mutex<VecDeque>` queue; the lock-free MPSC
-upgrade ships in v1.0 without API change.
+owner. A remote free is lock-free (one compare-and-swap; since
+forge-alloc 0.4.3, before which the queue was a `Mutex<VecDeque>`), but
+`remote.deallocate` spins while the queue is at `queue_capacity`: use
+`try_deallocate` where a stall is not acceptable.
 
 ---
 
