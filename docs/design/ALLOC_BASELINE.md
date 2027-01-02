@@ -232,8 +232,8 @@ neither thread sleeps (median of 7, two runs each, alternated):
 
 | WSL2 Linux | 0.4.2 | 0.4.3 |
 |---|---:|---:|
-| allocate + cross-thread free, spin ring, 16 threads | 66-68 ns | 39-44 ns |
-| same, pinned to two cores | 66-70 ns | 40 ns |
+| allocate + cross-thread free, spin ring, 2 threads unpinned (16 cores) | 66-68 ns | 39-44 ns |
+| same, 2 threads pinned to two cores | 66-70 ns | 40 ns |
 | remote free, no contention | 13-25 ns | 6-7 ns |
 | owner drain, per slot | 5-6 ns | 5-7 ns |
 

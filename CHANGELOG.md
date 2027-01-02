@@ -31,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     refused), but the queue lives in the freed slots, so it no longer
     reserves a `queue_capacity`-entry buffer. Values above `u32::MAX - 1`
     are clamped.
+  - The owner's drain threshold (`BatchPolicy::Fixed(n)` or the adaptive
+    level) is capped at `queue_capacity`. Before, a threshold above the
+    capacity never fired, so a remote `deallocate` spun on the full queue
+    until the owner ran out of slots or called `drain`.
   - A refused `try_deallocate` (queue full or closed) leaves the slot's
     bytes as they were.
   - A pointer that is not a slot base of the owner's slab is refused

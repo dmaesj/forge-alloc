@@ -146,7 +146,8 @@ type QueueWord = core::sync::atomic::AtomicU64;
 
 /// The queue word on targets without 64-bit atomics: the same three
 /// operations, made atomic by a short mutex. Correct, not fast; every
-/// tier-1 and tier-2 hosted target has native 64-bit atomics.
+/// 64-bit target and most 32-bit ones have native 64-bit atomics (32-bit
+/// PowerPC and MIPS do not).
 #[cfg(not(target_has_atomic = "64"))]
 struct QueueWord(std::sync::Mutex<u64>);
 
@@ -477,6 +478,11 @@ impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabOwner<T, B> {
     /// compare: the depth lives in the word, so there is no separate
     /// counter to keep in step. A stale read only delays the drain to the
     /// next tick; `drain` itself reads the queue with an Acquire swap.
+    ///
+    /// The threshold is capped at `queue_capacity` (and kept ≥ 1): the
+    /// depth can never exceed the capacity, so a larger threshold would
+    /// never fire and a remote `deallocate` would spin on the full queue
+    /// until the owner happened to run out of slots.
     #[inline]
     fn maybe_drain(&self) {
         let pending = word_depth(self.inner.remote.head.load(Ordering::Relaxed)) as usize;
@@ -484,7 +490,8 @@ impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabOwner<T, B> {
             BatchPolicy::Fixed(n) => n,
             BatchPolicy::Adaptive => self.adaptive_threshold(pending),
         };
-        if pending < threshold {
+        let cap = self.inner.remote.queue_capacity as usize;
+        if pending < threshold.min(cap).max(1) {
             return;
         }
         self.drain();
@@ -661,10 +668,13 @@ impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabRemote<T, B> {
     /// full **or** the owner has been dropped (queue is closed); caller
     /// retains ownership and must handle the pointer (typically by
     /// dropping it once the whole slab tears down). On `Err` the slot's
-    /// bytes are left as they were.
+    /// bytes are left as they were. A pointer that is not a slot of this
+    /// slab (a contract violation) also returns `Err` in release builds;
+    /// debug builds assert.
     ///
-    /// Lock-free: a compare-and-swap loop that retries only when another
-    /// thread changed the queue word in between.
+    /// Lock-free: a compare-and-swap loop that retries when another thread
+    /// changed the queue word in between (or the weak CAS failed
+    /// spuriously).
     ///
     /// # Safety
     ///
@@ -742,6 +752,9 @@ unsafe impl<T, B: Allocator + forge_alloc_core::FixedRange> Deallocator for Slab
     /// `T: Drop` whose destructor was already run by the caller before
     /// `deallocate` is not affected — the destructor ran on schedule;
     /// only the freelist entry for the slot is forfeited.
+    ///
+    /// A pointer that is not a slot of this slab (a contract violation) is
+    /// dropped without being queued in release builds; debug builds assert.
     ///
     /// Latency-sensitive callers should use [`try_deallocate`](Self::try_deallocate)
     /// and handle the `Err(ptr)` overflow / closed-queue explicitly.
@@ -1193,6 +1206,53 @@ mod tests {
             b.as_ptr().write(1000);
         }
         owner.drain();
+    }
+
+    /// Owner drop returns queued remote frees to the slab's freelist. With
+    /// a `T: Drop`, `Slab::drop`'s debug leak check (run when the last
+    /// remote releases the `Arc`) counts the freelist and panics if the
+    /// owner's final drain skipped the queued slots.
+    #[test]
+    fn miri_owner_drop_reclaims_queued_slots() {
+        struct Noisy(#[allow(dead_code)] u64);
+        impl Drop for Noisy {
+            fn drop(&mut self) {}
+        }
+        let owner: SlabOwner<Noisy, InlineBacked<512>> =
+            SlabOwner::with_batch_policy(8, InlineBacked::<512>::new(), BatchPolicy::Fixed(64), 16)
+                .unwrap();
+        let remote = owner.remote();
+        let layout = NonZeroLayout::for_type::<Noisy>().unwrap();
+        let a = owner.allocate(layout).unwrap();
+        let b = owner.allocate(layout).unwrap();
+        unsafe {
+            remote.try_deallocate(a.cast(), layout).unwrap();
+            remote.try_deallocate(b.cast(), layout).unwrap();
+        }
+        assert_eq!(owner.pending_remote(), 2);
+        drop(owner);
+        // Last Arc: Slab::drop runs its leak check here.
+        drop(remote);
+    }
+
+    /// A `Fixed(n)` threshold above `queue_capacity` is capped at the
+    /// capacity: once the queue is full, the next owner operation drains
+    /// it instead of leaving remote `deallocate`s spinning.
+    #[test]
+    fn miri_threshold_above_capacity_is_capped() {
+        let owner: SlabOwner<u64, InlineBacked<512>> =
+            SlabOwner::with_batch_policy(8, InlineBacked::<512>::new(), BatchPolicy::Fixed(64), 4)
+                .unwrap();
+        let remote = owner.remote();
+        let layout = NonZeroLayout::for_type::<u64>().unwrap();
+        let ptrs: Vec<_> = (0..4).map(|_| owner.allocate(layout).unwrap()).collect();
+        for p in &ptrs {
+            unsafe { remote.try_deallocate(p.cast(), layout).unwrap() };
+        }
+        assert_eq!(owner.pending_remote(), 4);
+        let extra = owner.allocate(layout).unwrap();
+        assert_eq!(owner.pending_remote(), 0, "a full queue must drain");
+        unsafe { owner.deallocate(extra.cast(), layout) };
     }
 
     // ====================================================================

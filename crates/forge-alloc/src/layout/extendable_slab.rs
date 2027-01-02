@@ -44,12 +44,8 @@ use crate::layout::Slab;
 /// If a thread panics while holding the segments mutex, the mutex is
 /// poisoned. `allocate`, `deallocate`, `segment_count`, and the internal
 /// `build_segment` helper all call `expect("mutex poisoned")` and
-/// re-panic on a poisoned lock. This is **intentional** and asymmetric
-/// with [`SlabOwner::drop`](crate::layout::SlabOwner)'s `into_inner()` recovery:
+/// re-panic on a poisoned lock. This is **intentional**:
 ///
-/// - `SlabOwner::drop` runs during unwind and MUST NOT double-panic, so
-///   it recovers the inner state via `into_inner()` even on a poisoned
-///   mutex.
 /// - `ExtendableSlab::{allocate, deallocate, build_segment,
 ///   segment_count}` run on the normal call path. A poisoned mutex
 ///   means some prior call panicked under the lock — the allocator

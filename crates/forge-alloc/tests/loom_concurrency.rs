@@ -267,15 +267,29 @@ mod slab_owner_queue {
         walk(inner, w)
     }
 
+    /// `drain` without the `load == EMPTY` fast path, so loom explores the
+    /// swap against in-flight pushes directly. (With the fast path, loom
+    /// took the early return on every interleaving of the test below, so
+    /// the swap never raced a push.)
+    fn take(inner: &Inner) -> Vec<u32> {
+        let w = inner.head.swap(EMPTY, Ordering::Acquire);
+        assert_ne!(w, CLOSED);
+        walk(inner, w)
+    }
+
     fn close(inner: &Inner) -> Vec<u32> {
         let w = inner.head.swap(CLOSED, Ordering::Acquire);
         walk(inner, w)
     }
 
-    /// Two remotes push concurrently while the owner drains once and then
-    /// closes. P1 + P2 + P3.
+    /// Two remotes push concurrently while the owner takes the queue once
+    /// and then closes. P1 + P2 + P3. Afterwards, asserts that some
+    /// interleavings took a non-empty list while pushes were in flight, so
+    /// the swap really raced the pushes.
     #[test]
     fn two_pushers_drain_then_close() {
+        static NON_EMPTY_TAKES: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
         loom::model(|| {
             let inner = new_inner(8);
             let pushers: Vec<_> = (0..2u32)
@@ -284,7 +298,10 @@ mod slab_owner_queue {
                     thread::spawn(move || push(&i, idx).is_ok())
                 })
                 .collect();
-            let mut taken = drain(&inner);
+            let mut taken = take(&inner);
+            if !taken.is_empty() {
+                NON_EMPTY_TAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let ok: Vec<bool> = pushers.into_iter().map(|h| h.join().unwrap()).collect();
             taken.extend(close(&inner));
             for (idx, &pushed) in ok.iter().enumerate() {
@@ -294,6 +311,10 @@ mod slab_owner_queue {
             // P3: closed for good.
             assert!(push(&inner, 3).is_err(), "P3: push accepted after close");
         });
+        assert!(
+            NON_EMPTY_TAKES.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "no interleaving took a non-empty list: the swap never raced a push",
+        );
     }
 
     /// One remote pushes two slots while the owner closes: whatever the
