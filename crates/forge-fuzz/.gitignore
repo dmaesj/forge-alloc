@@ -1,0 +1,5 @@
+# cargo-fuzz working state
+/target
+/corpus
+/artifacts
+/coverage

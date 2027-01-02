@@ -378,3 +378,28 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories licenses bans sources
+
+  fuzz:
+    name: fuzz (60 s per target)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/forge-fuzz
+      - name: install cargo-fuzz
+        run: cargo +nightly install cargo-fuzz --locked
+      - name: run every target for 60 s
+        working-directory: crates/forge-fuzz
+        # A crash fails the job; the minimized input is uploaded below.
+        run: |
+          for t in $(cargo +nightly fuzz list --fuzz-dir .); do
+            echo "=== $t"
+            cargo +nightly fuzz run --fuzz-dir . "$t" -- -max_total_time=60 -rss_limit_mb=2048
+          done
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-artifacts
+          path: crates/forge-fuzz/artifacts

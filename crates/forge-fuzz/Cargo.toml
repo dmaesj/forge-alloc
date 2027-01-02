@@ -12,6 +12,7 @@ cargo-fuzz = true
 
 [dependencies]
 forge-alloc   = { path = "../forge-alloc" }
+forge-containers = { path = "../forge-containers" }
 libfuzzer-sys = "0.4"
 arbitrary  = { version = "1", features = ["derive"] }
 
@@ -32,6 +33,34 @@ bench             = false
 [[bin]]
 name              = "fuzz_with_fallback"
 path              = "fuzz_targets/fuzz_with_fallback.rs"
+test              = false
+doc               = false
+bench             = false
+
+[[bin]]
+name              = "fuzz_span_heap"
+path              = "fuzz_targets/fuzz_span_heap.rs"
+test              = false
+doc               = false
+bench             = false
+
+[[bin]]
+name              = "fuzz_size_classed"
+path              = "fuzz_targets/fuzz_size_classed.rs"
+test              = false
+doc               = false
+bench             = false
+
+[[bin]]
+name              = "fuzz_slab_owner"
+path              = "fuzz_targets/fuzz_slab_owner.rs"
+test              = false
+doc               = false
+bench             = false
+
+[[bin]]
+name              = "fuzz_btree"
+path              = "fuzz_targets/fuzz_btree.rs"
 test              = false
 doc               = false
 bench             = false
