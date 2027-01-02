@@ -1,7 +1,7 @@
 # Design: `PageSource` + `SpanHeap` — a growable, decommitting size-classed heap
 
-Status: **r1: reviewed by Determ 2026-12-29; PageSource (§1) approved; M-A done; M-B (SpanHeap small/medium path, counters, §4.1-4.2 policy) implemented 2026-12-29; §4.2 policy revised and §4.4 added 2026-12-30 after a performance audit (§11); M-C (LARGE path, bulk free, `trim`, direct allocator_api2 impl) implemented 2026-12-30, pending adversarial review (deviations in §10, M-C); eviction order and segment release revised after Determ's M-C review (§10, notes 25-27); M-D (bench gate, RSS proof, docs) done 2026-12-30: results in §11.1, notes 28-32 in §10** (consumer: Determ / determ-kv per-database heaps).
-Date: 2026-12-29 (revised 2026-12-30).
+Status: **r1: reviewed by Determ 2026-12-29; PageSource (§1) approved; M-A done; M-B (SpanHeap small/medium path, counters, §4.1-4.2 policy) implemented 2026-12-29; §4.2 policy revised and §4.4 added 2026-12-30 after a performance audit (§11); M-C (LARGE path, bulk free, `trim`, direct allocator_api2 impl) implemented 2026-12-30, pending adversarial review (deviations in §10, M-C); eviction order and segment release revised after Determ's M-C review (§10, notes 25-27); M-D (bench gate, RSS proof, docs) done 2026-12-30: results in §11.1, notes 28-32 in §10; mixed-size churn profiled and the fast path changed for 0.4.2 on 2027-01-01 (§12)** (consumer: Determ / determ-kv per-database heaps).
+Date: 2026-12-29 (revised 2026-12-30, 2027-01-01).
 
 ## 0. Problem and requirements
 
@@ -199,13 +199,15 @@ alloc(size):   c = class(size); r = heap.nonfull[c]
                else: new_run(c)  (cold)
 free(ptr):     locate (§2.2); check r.class == c (every build, §4.4)
                push onto free list; live -= 1
-               if live was capacity: link r into nonfull[c]
+               if live was capacity: link r into nonfull[c] at the tail
+                             (ahead of a run cached in place; §12)
                if live == 0: cache r as class c's empty run, or
                              retire_run(r) if c already has one  (cold, §4)
 ```
 
-No atomics, no locks, no searching. Free-list links are `u16` object indices
-written into the freed object (every class is ≥ 16 B).
+No atomics, no locks, no searching. Free-list links are written into the
+freed object (every class is ≥ 16 B): `u16` object indices until 0.4.2,
+`u32` offsets from the segment base since (§12).
 
 ### 3.4 LARGE (> 1 MiB)
 
@@ -679,3 +681,222 @@ budget keeps up to all of it, 4 MiB), so 17 heaps hold 34-68 MiB, over
 the target; `trim` after the flush (or `keep_committed_spans` ≤ 16:
 0.5-1 MiB per heap after a guard, 8.5-17 MiB for 17) brings it under. glibc returns nothing to the OS until
 `malloc_trim`.
+
+## 12. Mixed-size churn profile and fast-path changes (0.4.2, 2027-01-01)
+
+The allocator comparison baseline (`docs/design/ALLOC_BASELINE.md`, commit
+`50bf2cd`) had `SpanHeap` at 1.26x mimalloc on (b) KV churn (18.4 vs 14.6
+ns per free + allocate) and 1.28x on (d) fragmentation (19.6 vs 15.3),
+while it tied or won on a single size. This section is the profile of (b)
+and (d), the two changes it led to, and the numbers. Windows 11 native,
+Ryzen 7 3700X, rustc 1.101.0, release profile.
+
+### 12.1 Method
+
+`samply record` did not run without elevation on Windows (it waits for
+the UAC prompt), so the Windows profile is instrumented counters plus
+targeted timings; a sampling profile on WSL2 Linux follows in §12.5:
+
+- a throwaway build with a relaxed atomic counter on every branch of the
+  allocation and free paths (free-list pop, bump carve, run filled and
+  taken off its list, free into a full run, `new_run` and which source it
+  used, `retire_run` and whether it cached, `revive`, the keep-budget
+  pass), run for 2^20 operations of each workload after a warm-up;
+- `stats()` deltas over 10^6 operations for the syscall counts;
+- the same workloads timed with the default heap, with
+  `keep_committed_spans` lifted, and over `HeapPages` (no syscalls at all);
+- the KV churn loop timed on four size bands (the full mix, at most 4 KiB,
+  at most 1 KiB, 16-256 B) to separate the mix's large tail from the fast
+  path.
+
+### 12.2 Findings
+
+**No decommit cost.** In steady state neither workload makes a single
+`commit`, `decommit` or `release` call per 10^6 operations (2 segments,
+6.9 MiB committed for (b); 8 segments, 29.6 MiB for (d)), and the default
+heap, a heap with `keep_committed_spans` lifted and a `HeapPages` heap time
+the same within noise (16.2 / 16.6 / 16.6 ns on (b), 17.6 / 17.7 / 17.4 ns
+on (d)). So neither the keep budget nor span coalescing before decommit (a
+lever Determ suggested from its scattered-eviction field data) can move
+these two rows; that suggestion was left alone.
+
+**Slow paths are rare.** Per 1000 operations (one free + one allocate):
+
+| event | (b) before | (b) after | (d) before | (d) after |
+|---|---:|---:|---:|---:|
+| allocation from a free list | 993 | 992 | 993 | 996 |
+| allocation carving a new object | 7.0 | 7.8 | 6.8 | 3.6 |
+| **run filled, taken off its list** | **134** | **10.5** | **353** | **44** |
+| **free into a full run, relinked** | **132** | **8.0** | **350** | **41** |
+| `new_run` (cache hit + span take) | 3.1 | 3.2 | 3.0 | 3.1 |
+| `retire_run` (cached + retired) | 4.5 | 4.4 | 4.3 | 3.4 |
+| keep-budget pass | 0 | 0 | 0 | 0 |
+
+**The cost was the full-run churn.** A free into a full run pushed that
+run at the head of its class's non-full list with one free object; the
+next allocation of the class took that object, filled the run and took it
+off again. In the random-victim steady state most runs of a busy class are
+full, so 13% of (b)'s frees and 35% of (d)'s paid two list changes (four
+metadata writes, two of them on another run's `SpanMeta`) on branches taken
+at random. (d) has more, because its 32k long-lived blocks keep almost
+every run full. That matches the rows: (d) lost more than (b).
+
+**Then the fast path itself.** With the list churn gone (change 1), the
+KV loop on the four size bands (min of 15, ns per free + allocate):
+
+| band | mimalloc | change 1 only | changes 1 + 2 |
+|---|---:|---:|---:|
+| full KV mix | 13.9-14.4 | 13.8-15.6 | 13.0-16.0 |
+| at most 4 KiB | 12.6-12.7 | 13.2-13.8 | 12.3-13.2 |
+| at most 1 KiB | 10.7-11.2 | 12.7-13.3 | 11.1-11.2 |
+| 16-256 B | 10.6-11.5 | 12.1-12.2 | 11.0-11.4 |
+
+So the mix's 1% tail above 4 KiB costs `SpanHeap` no more than it costs
+mimalloc; what was left was 1.5-2 ns on the small classes, the fast path's
+own arithmetic: the allocation reached a freed object as `run base +
+(index - 1) * class size` (a load of the span index, the base, a multiply
+on the load-to-load chain) and the free computed the object index with a
+reciprocal multiply.
+
+### 12.3 Changes
+
+1. **A run that regains a free object goes to the tail of its class's
+   non-full list** (`push_nonfull`), ahead of the class's run cached in
+   place, which stays last (§4.2, note 30: it is still reached only when
+   every other run is full, so the cached-in-place argument is unchanged).
+   The head run serves allocations until it is full, while the runs behind
+   it collect frees; when the head reaches one, it has several free objects
+   rather than one. Each class keeps a `tail` next to its `head` (one cache
+   line per class for both); the tail is meaningful only while the list is
+   non-empty, so taking the last run off a list writes nothing extra on the
+   allocation path. This is the same queueing mimalloc uses for pages that
+   leave its full queue. Placement is still a function of the operation
+   sequence only (no addresses, no time), so determinism (§4.2) holds; the
+   function changed, and one placement test (`run_fill_and_free_list`)
+   asserted the old head push and was updated. Resident memory on (d) is
+   unchanged (29.7 vs 29.6 MiB).
+2. **Free-list links are segment offsets.** `SpanMeta::free_head` and the
+   link in a freed object's first 4 bytes (was 2) are `u32` offsets from
+   the segment base (0 = none; no object starts in span 0). The allocation
+   path reaches the object as `segment + offset`, with no multiply and no
+   run base; the free stores `addr & (SEG - 1)` and no longer computes the
+   object index (the reciprocal multiply stays in the debug object-start
+   check). Every class is at least 16 bytes and 16-aligned, so the 4-byte
+   link stays inside the object, aligned. The heap still writes nothing
+   into an object between `allocate` and `deallocate`.
+
+No documented contract changed: counters, the keep budget and eviction
+order, `BulkFree`, `trim`, the `PageSource` calls and their counts, the
+class table and the free-path checks are as before, and every existing
+syscall-count, model and Miri test passes unchanged.
+
+Tests: `regained_runs_queue_ahead_of_run_cached_in_place` (list order with
+a run cached in place, LIFO inside each run, revival last);
+`free_list_offsets_cover_continuation_and_last_spans` (objects in a 2-span
+run's second span and in a segment's last span, and that a free writes only
+the 4-byte link); `check_invariants` checks every list's tail.
+
+Tried and dropped: taking the list operations out of line
+(`#[inline(never)]`, as they are now rare) gave nothing on (b) or (d) and
+cost the 64 KiB pair cycle (below) another ~10%; a separate tail array
+that was cleared whenever a list emptied cost that cycle ~12%, against
+~5% with the tail beside the head and left stale on an empty list.
+
+### 12.4 Numbers
+
+`alloc_report` (min of 15 interleaved repetitions, ns per op), two runs
+each of the 0.4.1 code and this change, alternated (before 1, after 1,
+before 2, after 2); `SpanHeap` rows and the mimalloc column of the same
+run:
+
+| workload | mimalloc | before 1 | before 2 | mimalloc | after 1 | after 2 | after / mimalloc |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| (a) fixed churn 32 B | 7.9 / 8.0 | 9.7 | 9.7 | 7.8 / 7.7 | 9.1 | 9.1 | 1.17-1.18x |
+| (a) fixed churn 512 B | 13.2 / 13.1 | 10.3 | 10.1 | 13.5 / 13.5 | 9.6 | 9.8 | 0.71-0.73x |
+| (b) KV churn, 4096 live | 21.1 / 14.3 | 18.6 | 17.4 | 13.6 / 14.0 | 15.0 | 16.6 | 1.10-1.19x |
+| (c) phase, freed one by one | 10.3 / 9.4 | 11.3 | 11.1 | 9.3 / 9.4 | 10.9 | 10.8 | 1.15-1.17x |
+| (c) phase, `span_heap_bulk` | | 11.4 | 11.4 | | 10.7 | 10.8 | |
+| (d) frag: 32k long-lived + churn | 15.3 / 15.1 | 18.9 | 18.6 | 14.6 / 14.8 | 13.0 | 13.0 | 0.88-0.89x |
+| (f) grow, 1 buffer | 57.4 / 56.8 | 37.3 | 38.0 | 55.6 / 52.1 | 36.4 | 37.5 | 0.65-0.72x |
+| (f) grow, 16 buffers | 71.2 / 75.8 | 53.0 | 43.8 | 73.0 / 72.3 | 42.7 | 42.6 | 0.58-0.59x |
+| (d) resident at end | | 29.6 MiB | 29.6 MiB | | 29.7 MiB | 29.7 MiB | |
+
+(mimalloc's 21.1 on (b) in before 1 is an outlier; its other three runs
+read 13.6-14.3; before 1's 53.0 on (f) 16 buffers is one too.) (d) goes
+from 1.23-1.24x mimalloc to 0.88-0.89x; (b) from 1.22x (before 2; the
+baseline read 1.26x) to 1.10-1.19x. Every other `SpanHeap` row moved by
+less than 10%, the noise threshold of the baseline.
+
+`forge-bench` `span_heap` (criterion medians, Windows; two runs each,
+before = 0.4.1, after = this change; µs unless noted):
+
+| workload | before | after |
+|---|---:|---:|
+| mixed 16-1024 B, 4096 LIFO | 55.3 / 51.4 | 52.0 / 48.4 |
+| mixed 16-1024 B, 4096 random free | 61.0 / 57.8 | 61.0 / 52.5 |
+| churn, 100k live | 403 / 326 | 297 / 286 |
+| one-object cycle, empty, 64 B | 12.7 / 12.7 | 12.1 / 12.1 |
+| one-object cycle, empty, 64 KiB | 17.2 / 16.7 | 16.9 / 16.8 |
+| 64 KiB pair cycle, empty | 26.6 / 25.2 | 26.9 / 27.2 |
+| one-object cycle, 1 GiB pre-filled, 64 B | 12.8 / 13.1 | 12.0 / 12.0 |
+| one-object cycle, 1 GiB pre-filled, 64 KiB | 16.4 / 16.1 | 17.3 / 16.9 |
+| 64 KiB pair cycle, 1 GiB pre-filled | 64.7 / 62.3 | 60.0 / 58.0 |
+| fill 512 MiB of 1 KiB, fresh (ms) | 123.9 / 129.7 | 126.7 / 123.7 |
+| fill, retained, default budget (ms) | 152.9 / 124.5 | 123.9 / 125.8 |
+| fill, retained, `keep_committed_spans = MAX` (ms) | 17.5 / 15.5 | 16.7 / 15.1 |
+| flush 1400 MiB in a guard (ms) | 243 / 227 | 277 / 254 |
+| release 8 of 256 segments in a guard | 535 / 514 | 540 / 505 |
+
+Churn (100k live) gains most, as (d) does. Two rows needed a closer look.
+The empty 64 KiB pair cycle (every allocation needs a run: one cache hit,
+one span take) read 26-31 µs against 25-28 µs in six more alternated
+Windows runs while the variants of §12.3 were compared (the kept layout
+is the ~5% one), and 20.1 / 25.3 before against 23.3 / 24.7 after on
+WSL2; a small cost on a run-creation stress case, inside the noise of the
+pair. The flush read 211 / 259 before against 270 / 280 after in a second
+Windows pair, with confidence intervals of ±25 ms; on WSL2 (pinned to one
+core) it read 232 / 244 before and 223 / 236 after, so the Windows
+difference is not reproduced: its timed part is 3M frees in allocation
+order plus the end-of-guard decommit pass, whose syscalls dominate and
+vary run to run.
+
+### 12.5 Linux (WSL2) profile and numbers
+
+On WSL2 Ubuntu (same machine, rustc 1.96.0, glibc `System`), `samply` works (run as
+root, at 400 Hz, since `perf_event_paranoid` is 2 there). Self time by
+source line over 10 s of each loop, inlined frames resolved with
+`addr2line`, before / after (percent of all samples; "under" = not among the top lines, which end there):
+
+| line | (b) before | (b) after | (d) before | (d) after |
+|---|---:|---:|---:|---:|
+| reading a freed object's link (the object's cache miss) | 14.3 | 20.2 | 14.0 | 23.7 |
+| free: class check (`(*m).class`, the run head's metadata) | 9.2 | 9.6 | 5.7 | 5.8 |
+| free: `free_head = idx + 1` after the reciprocal multiply / now `= offset` | 4.6 | 5.1 | 4.3 | 5.8 |
+| `push_nonfull` / `pop_nonfull` link writes | 2.5 + under 2 | under 1.7 | 5.1 + 4.8 | under 1.9 |
+| `run_base` / `span_base` address arithmetic | 2.5 | under 1.7 | 4.3 | under 1.9 |
+| free: `head_offset` load (span metadata) | 3.5 | 3.5 | 3.4 | 2.3 |
+| class lookup (`class_index`) | 5.0 | 5.3 | 4.1 | 2.1 |
+
+The list writes and the run-base arithmetic leave the profile; what is
+left is dominated by the same miss mimalloc has (the freed object's next
+link) and the run metadata the free path reads.
+
+`alloc_report` on WSL2, pinned to two cores (`taskset -c 2,3`), the
+quietest before / after pair of four (the others agree within the
+noise on every `SpanHeap` row except one noisy run each); ns per op:
+
+| workload | glibc | mimalloc | before | after | after / mimalloc |
+|---|---:|---:|---:|---:|---:|
+| (a) fixed churn 32 B | 14.4 | 6.2 | 10.1 | 9.3 | 1.50x |
+| (a) fixed churn 512 B | 48.5 | 11.3 | 10.7 | 10.0 | 0.88x |
+| (b) KV churn, 4096 live | 39.8 | 16.5 | 19.2 | 16.5 | 1.00x |
+| (c) phase, freed one by one | 36.4 | 7.4 | 10.9 | 10.0 | 1.35x |
+| (c) phase, `span_heap_bulk` | | | 10.9 | 10.1 | |
+| (d) frag: 32k long-lived + churn | 38.8 | 13.5 | 20.6 | 14.0 | 1.04x |
+| (f) grow, 1 buffer | 61.3 | 46.8 | 34.2 | 34.1 | 0.73x |
+| (f) grow, 16 buffers | 81.1 | 66.4 | 45.8 | 43.7 | 0.66x |
+
+(glibc and mimalloc columns from the after run; the before run read
+within 10% of them except glibc 512 B churn, 48.6.) Before, (d) was
+1.51x mimalloc on Linux; after, 1.04x. (d) resident memory is unchanged
+(29.3 MiB before, 29.4 MiB after; mimalloc 38.1, glibc 26.0).

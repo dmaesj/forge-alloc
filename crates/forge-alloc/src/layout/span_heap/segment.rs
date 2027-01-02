@@ -70,10 +70,11 @@ pub(crate) struct SpanMeta {
     pub idx: u8,
     /// Objects allocated (head only).
     ///
-    /// `live`, `bump` and `free_head` are `u32` (they never exceed
-    /// [`MAX_OBJECTS`](super::class::MAX_OBJECTS)) so each has its own
-    /// aligned 4-byte slot. As `u16`s next to each other, the allocation
-    /// path stored `bump` with a 2-byte store and LLVM then loaded `live`
+    /// `live`, `bump` and `free_head` are `u32` (`live` and `bump` never
+    /// exceed [`MAX_OBJECTS`](super::class::MAX_OBJECTS), `free_head` is
+    /// below `SEG`) so each has its own aligned 4-byte slot. As `u16`s
+    /// next to each other, the allocation path stored `bump` with a 2-byte
+    /// store and LLVM then loaded `live`
     /// with a 4-byte load covering it, which cannot be store-forwarded and
     /// stalled every carve from a fresh run (~16 ns per cycle in the
     /// transient-object case, design §11).
@@ -82,7 +83,12 @@ pub(crate) struct SpanMeta {
     /// (its `class` is then [`FREE_CLASS`], so a free into it fails the
     /// free path's class check) is reset: `bump` and `free_head` are 0.
     pub bump: u32,
-    /// 1-based index of the first free object, 0 = none (head only).
+    /// Offset from the segment base of the first free object, 0 = none
+    /// (no object starts at offset 0: span 0 is the header; head only).
+    /// Each free object's first 4 bytes hold the next link the same way.
+    /// An offset rather than an object index, so the allocation path
+    /// reaches the object with an add, not a multiply by the class size
+    /// plus the run base (design §12).
     pub free_head: u32,
     pub next: Option<NonNull<SpanMeta>>,
     pub prev: Option<NonNull<SpanMeta>>,

@@ -106,9 +106,21 @@ impl<P: PageSource> Drop for SourceCall<'_, P> {
     }
 }
 
+/// A class's non-full run list: head and tail side by side, so the
+/// allocation path (head) and a free that appends a run (tail) touch one
+/// cache line.
+struct NonFull {
+    /// The run allocations are served from.
+    head: Cell<Option<NonNull<SpanMeta>>>,
+    /// The last run, meaningful only while `head` is `Some` (emptying
+    /// the list leaves it stale). Runs that regain a free object are
+    /// appended here (design §12).
+    tail: Cell<Option<NonNull<SpanMeta>>>,
+}
+
 pub(crate) struct HeapInner<P: PageSource> {
     /// Per-class list of runs with a free object; the head is allocated from.
-    nonfull: [Cell<Option<NonNull<SpanMeta>>>; NUM_CLASSES],
+    nonfull: [NonFull; NUM_CLASSES],
     in_use: Counter,
     requested: Counter,
     pages: P,
@@ -232,7 +244,12 @@ impl<P: PageSource> HeapInner<P> {
         let hdr = core::mem::size_of::<SegmentHeader>().next_multiple_of(page);
         let hdr_bytes = if page <= SPAN { hdr } else { 0 };
         Self {
-            nonfull: [const { Cell::new(None) }; NUM_CLASSES],
+            nonfull: [const {
+                NonFull {
+                    head: Cell::new(None),
+                    tail: Cell::new(None),
+                }
+            }; NUM_CLASSES],
             in_use: Counter::default(),
             requested: Counter::default(),
             implicit: pages.commit_is_implicit(),
@@ -332,6 +349,21 @@ impl<P: PageSource> HeapInner<P> {
     #[cfg(test)]
     pub(crate) fn cached_spans(&self) -> usize {
         self.cached_spans.get()
+    }
+
+    /// The base addresses of the runs on `nonfull[c]`, head first.
+    #[cfg(test)]
+    pub(crate) fn nonfull_runs(&self, c: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut cur = self.nonfull[c].head.get();
+        while let Some(m) = cur {
+            // SAFETY: runs on the list are live span metadata.
+            unsafe {
+                out.push(run_base(m.as_ptr()).addr());
+                cur = (*m.as_ptr()).next;
+            }
+        }
+        out
     }
 
     /// Test builds: check every cross-structure invariant of the span
@@ -449,7 +481,7 @@ impl<P: PageSource> HeapInner<P> {
                 // On no list, or in place: the tail of `nonfull[c]`.
                 assert!((*m).next.is_none(), "cached run not a list tail");
                 if self.cached_in_place(m, c) {
-                    let mut t = self.nonfull[c].get();
+                    let mut t = self.nonfull[c].head.get();
                     while let Some(n) = t.filter(|n| (*n.as_ptr()).next.is_some()) {
                         t = (*n.as_ptr()).next;
                     }
@@ -486,9 +518,9 @@ impl<P: PageSource> HeapInner<P> {
             );
             assert_eq!(spans, self.cached_spans.get(), "cached_spans");
             // Non-full lists.
-            for (c, head) in self.nonfull.iter().enumerate() {
+            for (c, list) in self.nonfull.iter().enumerate() {
                 let mut prev = None;
-                let mut cur = head.get();
+                let mut cur = list.head.get();
                 while let Some(m) = cur {
                     let m = m.as_ptr();
                     assert_eq!((*m).prev, prev, "nonfull prev link");
@@ -502,6 +534,9 @@ impl<P: PageSource> HeapInner<P> {
                     assert!((*m).live < CAPACITY[c], "full run on nonfull");
                     prev = NonNull::new(m);
                     cur = (*m).next;
+                }
+                if prev.is_some() {
+                    assert_eq!(list.tail.get(), prev, "nonfull[{c}] tail");
                 }
             }
             // A bulk-free guard suspends the keep budget until it ends.
@@ -553,7 +588,7 @@ impl<P: PageSource> HeapInner<P> {
     #[inline]
     pub(crate) fn alloc(&self, c: usize, req: usize) -> Result<NonNull<u8>, AllocError> {
         self.check_not_in_source();
-        let run = match self.nonfull[c].get() {
+        let run = match self.nonfull[c].head.get() {
             Some(r) => r,
             None => self.new_run(c)?,
         };
@@ -561,24 +596,31 @@ impl<P: PageSource> HeapInner<P> {
         let m = run.as_ptr();
         // SAFETY: `run` heads a live run of class `c` in a live segment
         // (it is on `nonfull[c]`, so it has a free object): either the free
-        // list is non-empty, and its head is a freed object of the run
-        // whose first two bytes hold the next link (written by `free`), or
-        // `bump < capacity` and object `bump` was never carved. Both lie
-        // inside the run's committed spans.
+        // list is non-empty, and its head (a segment offset) is a freed
+        // object of the run whose first four bytes hold the next link
+        // (written by `free`), or `bump < capacity` and object `bump` was
+        // never carved. Both lie inside the run's committed spans.
         unsafe {
-            let base = run_base(m);
             let fh = (*m).free_head;
             let obj = if fh != 0 {
-                let p = base.add((fh as usize - 1) * size);
-                let next = u32::from(p.cast::<u16>().read());
-                debug_assert!(next <= (*m).bump, "SpanHeap: corrupt free list");
+                // No multiply and no run base on this path: the link is
+                // the object's offset in its segment (design §12).
+                let p = seg_of(m).cast::<u8>().add(fh as usize);
+                let next = p.cast::<u32>().read();
+                debug_assert!(
+                    next == 0 || {
+                        let off = (next as usize).wrapping_sub(run_base(m).addr() & (SEG - 1));
+                        off % size == 0 && off / size < (*m).bump as usize
+                    },
+                    "SpanHeap: corrupt free list"
+                );
                 (*m).free_head = next;
                 p
             } else {
                 let b = (*m).bump;
                 debug_assert!(b < CAPACITY[c]);
                 (*m).bump = b + 1;
-                base.add(b as usize * size)
+                run_base(m).add(b as usize * size)
             };
             let live = (*m).live + 1;
             (*m).live = live;
@@ -607,7 +649,7 @@ impl<P: PageSource> HeapInner<P> {
     #[inline]
     pub(crate) unsafe fn free(ptr: NonNull<u8>, c: usize, req: usize) {
         // SAFETY: forwarded (caller). Every check panics before any change.
-        let (seg, m, heap, idx) = unsafe { Self::locate(ptr, c) };
+        let (seg, m, heap) = unsafe { Self::locate(ptr, c) };
         let addr = ptr.as_ptr().addr();
         // First: with a wrong `req` (same class, other size) this is the
         // one change that can overflow, and its debug panic must come
@@ -615,13 +657,16 @@ impl<P: PageSource> HeapInner<P> {
         heap.requested.sub(req);
         // SAFETY: `locate` checked that `ptr` is an object of the class-`c`
         // run headed by `m` in the live segment `seg`, owned by `heap`;
-        // every class is >= 16 B, so the 2-byte link write stays inside it.
+        // every class is >= 16 B and 16-aligned, so the aligned 4-byte
+        // link write stays inside it.
         unsafe {
             seg.cast::<u8>()
                 .with_addr(addr)
-                .cast::<u16>()
-                .write((*m).free_head as u16);
-            (*m).free_head = idx as u32 + 1;
+                .cast::<u32>()
+                .write((*m).free_head);
+            // The object's offset in its segment: never 0 (span 0 is the
+            // header), below `SEG`, so it fits the `u32`.
+            (*m).free_head = (addr & (SEG - 1)) as u32;
             let live = (*m).live;
             (*m).live = live - 1;
             heap.in_use.sub(CLASS_SIZE[c] as usize);
@@ -635,8 +680,8 @@ impl<P: PageSource> HeapInner<P> {
     }
 
     /// Every check the free of the class-`c` object `ptr` makes, with no
-    /// change: the segment header, the run head, the owning heap and the
-    /// object index. Panics (class check in every build; magic, re-entry,
+    /// change: the segment header, the run head and the owning heap.
+    /// Panics (class check in every build; magic, re-entry,
     /// object start and live count in debug builds) exactly where that free
     /// would.
     ///
@@ -645,7 +690,7 @@ impl<P: PageSource> HeapInner<P> {
     unsafe fn locate<'a>(
         ptr: NonNull<u8>,
         c: usize,
-    ) -> (*mut SegmentHeader, *mut SpanMeta, &'a Self, usize) {
+    ) -> (*mut SegmentHeader, *mut SpanMeta, &'a Self) {
         let addr = ptr.as_ptr().addr();
         // The caller's pointer may carry narrower provenance than the
         // segment (say, retagged through a `Box`), so reach the header
@@ -682,10 +727,12 @@ impl<P: PageSource> HeapInner<P> {
                 off % CLASS_SIZE[c] as usize == 0,
                 "SpanHeap: not an object start"
             );
-            let idx = object_index(off, c);
-            debug_assert!(idx < (*m).bump as usize, "SpanHeap: not an object start");
+            debug_assert!(
+                object_index(off, c) < (*m).bump as usize,
+                "SpanHeap: not an object start"
+            );
             debug_assert!((*m).live > 0, "SpanHeap: double free");
-            (seg, m, heap, idx)
+            (seg, m, heap)
         }
     }
 
@@ -990,19 +1037,56 @@ impl<P: PageSource> HeapInner<P> {
     // Intrusive lists
     // ------------------------------------------------------------------
 
-    /// # Safety: `m` is a run head not on any list.
+    /// Link the run head `m` into `nonfull[c]` at the tail, or just ahead
+    /// of the tail if that is the class's run cached in place (which
+    /// stays last, design §4.2).
+    ///
+    /// Appending, not pushing at the head, is what keeps a churning class
+    /// cheap (design §12): the allocation path serves the head run until it
+    /// is full, while a run that regains free objects waits at the back and
+    /// collects more frees before the head reaches it. Pushed at the head,
+    /// a run that just lost one object of a full run would be filled by the
+    /// very next allocation of the class and popped again: a list change,
+    /// on a branch taken at random, on both paths for every such free.
+    ///
+    /// # Safety: `m` is a live run head of class `c` on no list; the list
+    /// links of `nonfull[c]` are consistent.
     #[inline]
     unsafe fn push_nonfull(&self, c: usize, m: *mut SpanMeta) {
-        let head = self.nonfull[c].get();
-        // SAFETY: `m` and `head` are live span metadata (caller, list invariant).
+        let me = NonNull::new(m);
+        // SAFETY: `m` and every run on `nonfull[c]` are live span metadata
+        // (caller, list invariant).
         unsafe {
-            (*m).prev = None;
-            (*m).next = head;
-            if let Some(h) = head {
-                (*h.as_ptr()).prev = NonNull::new(m);
+            let list = &self.nonfull[c];
+            // `tail` is stale while the list is empty.
+            let t = match (list.head.get(), list.tail.get()) {
+                (Some(_), Some(t)) => t,
+                _ => {
+                    (*m).prev = None;
+                    (*m).next = None;
+                    list.head.set(me);
+                    list.tail.set(me);
+                    return;
+                }
+            };
+            if self.cached[c].get() == Some(t) {
+                // Ahead of the run cached in place.
+                let t = t.as_ptr();
+                let p = (*t).prev;
+                (*m).prev = p;
+                (*m).next = NonNull::new(t);
+                match p {
+                    Some(p) => (*p.as_ptr()).next = me,
+                    None => list.head.set(me),
+                }
+                (*t).prev = me;
+            } else {
+                (*t.as_ptr()).next = me;
+                (*m).prev = Some(t);
+                (*m).next = None;
+                list.tail.set(me);
             }
         }
-        self.nonfull[c].set(NonNull::new(m));
     }
 
     /// # Safety: `m` is the head of `nonfull[c]`.
@@ -1012,11 +1096,13 @@ impl<P: PageSource> HeapInner<P> {
         unsafe {
             debug_assert!((*m).prev.is_none());
             let next = (*m).next;
+            // An emptied list leaves `tail` stale: it is read only while
+            // `head` is `Some`.
             if let Some(n) = next {
                 (*n.as_ptr()).prev = None;
             }
             (*m).next = None;
-            self.nonfull[c].set(next);
+            self.nonfull[c].head.set(next);
         }
     }
 
@@ -1027,10 +1113,11 @@ impl<P: PageSource> HeapInner<P> {
             let (next, prev) = ((*m).next, (*m).prev);
             match prev {
                 Some(p) => (*p.as_ptr()).next = next,
-                None => self.nonfull[c].set(next),
+                None => self.nonfull[c].head.set(next),
             }
-            if let Some(n) = next {
-                (*n.as_ptr()).prev = prev;
+            match next {
+                Some(n) => (*n.as_ptr()).prev = prev,
+                None => self.nonfull[c].tail.set(prev),
             }
             (*m).next = None;
             (*m).prev = None;
@@ -1131,7 +1218,7 @@ impl<P: PageSource> HeapInner<P> {
     #[inline]
     unsafe fn cached_in_place(&self, m: *mut SpanMeta, c: usize) -> bool {
         // SAFETY: live span metadata (caller).
-        unsafe { (*m).prev.is_some() || self.nonfull[c].get() == NonNull::new(m) }
+        unsafe { (*m).prev.is_some() || self.nonfull[c].head.get() == NonNull::new(m) }
     }
 
     /// Take class `c`'s cached run `m` out of the cache and off

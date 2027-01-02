@@ -20,7 +20,9 @@ pub(crate) const MIN_ALIGN: usize = 16;
 /// Largest run, in spans.
 pub(crate) const MAX_RUN_SPANS: usize = 16;
 
-/// Most objects one run may hold (the in-object free-list links are `u16`).
+/// Most objects one run may hold ([`object_index`]'s reciprocal multiply is
+/// exact up to this many; the in-object free-list links were `u16` object
+/// indices until 0.4.2).
 pub(crate) const MAX_OBJECTS: usize = 4096;
 
 /// Classes up to and including 1024 B.

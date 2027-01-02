@@ -431,7 +431,8 @@ fn release_keeps_creation_order_without_renumbering() {
 }
 
 /// Free list is LIFO; carving is lazy and in address order; a full run
-/// leaves the non-full list and a fresh run starts.
+/// leaves the non-full list and a fresh run starts; a full run that
+/// regains free objects goes to the back of the list (design §12).
 #[test]
 fn run_fill_and_free_list() {
     let hp = HeapPages::new();
@@ -450,13 +451,75 @@ fn run_fill_and_free_list() {
         h.deallocate(ps[7], l);
         h.deallocate(ps[3], l);
     }
-    // The run with free objects is back at the head: LIFO reuse.
+    // The run that regained free objects waits behind the head run
+    // (`extra`'s), which keeps serving until it is full.
+    let rest: Vec<_> = (1..n).map(|_| alloc(&h, l)).collect();
+    for (i, p) in rest.iter().enumerate() {
+        assert_eq!(p.as_ptr() as usize, extra.as_ptr() as usize + 16 * (i + 1));
+    }
+    // Then the first run again, LIFO inside it.
     assert_eq!(alloc(&h, l), ps[3]);
     assert_eq!(alloc(&h, l), ps[7]);
+    h.inner.check_invariants(true);
     unsafe { h.deallocate(extra, l) };
-    for p in ps {
+    for p in rest.into_iter().chain(ps) {
         unsafe { h.deallocate(p, l) };
     }
+    assert_eq!(h.stats().in_use, 0);
+}
+
+/// The free list links objects by their offset in the segment (design
+/// §12): objects in a run's continuation spans and in the segment's last
+/// span (offsets up to just under `SEG`) come back exactly, LIFO inside a
+/// run, and the free writes only the 4-byte link into the object.
+#[test]
+fn free_list_offsets_cover_continuation_and_last_spans() {
+    let hp = HeapPages::new();
+    let h = SpanHeap::new(&hp);
+    // 40 KiB: 2-span runs of 3 objects; object 2 starts in the second span.
+    let l = lay(40 << 10, 8);
+    let c = class_index(40 << 10, 8).unwrap();
+    assert_eq!((RUN_SPANS[c], CAPACITY[c]), (2, 3));
+    let a: Vec<_> = (0..3).map(|_| alloc(&h, l)).collect();
+    let b: Vec<_> = (0..3).map(|_| alloc(&h, l)).collect();
+    assert_eq!(a[2].as_ptr().addr() - a[0].as_ptr().addr(), 80 << 10);
+    // Two of A's three objects (freeing all three would empty the run).
+    for p in [a[2], a[0]] {
+        unsafe { p.as_ptr().write_bytes(0xAB, 64) };
+        unsafe { h.deallocate(p, l) };
+        // Only the link (the first 4 bytes) was written.
+        assert!((4..64).all(|i| unsafe { p.as_ptr().add(i).read() } == 0xAB));
+    }
+    h.inner.check_invariants(true);
+    assert_eq!(alloc(&h, l), a[0]);
+    assert_eq!(alloc(&h, l), a[2]);
+    // 32 KiB: 1-span runs of 2 objects; they fill the rest of the segment,
+    // the last run in its last span.
+    let l2 = lay(32 << 10, 8);
+    let c2 = class_index(32 << 10, 8).unwrap();
+    assert_eq!((RUN_SPANS[c2], CAPACITY[c2]), (1, 2));
+    let runs = 63 - 2 * 2; // data spans left after the two 40 KiB runs
+    let q: Vec<_> = (0..2 * runs).map(|_| alloc(&h, l2)).collect();
+    assert_eq!((q[2 * runs - 1].as_ptr().addr() & (SEG - 1)) / SPAN, 63);
+    assert_eq!(h.stats().segments, 1);
+    // Free the second object of every run, last run first: the runs go
+    // back on the list in that order, and come back in it.
+    let freed: Vec<_> = q.iter().skip(1).step_by(2).rev().copied().collect();
+    for &p in &freed {
+        unsafe { h.deallocate(p, l2) };
+    }
+    h.inner.check_invariants(true);
+    for &p in &freed {
+        assert_eq!(alloc(&h, l2), p);
+    }
+    h.inner.check_invariants(true);
+    for p in q {
+        unsafe { h.deallocate(p, l2) };
+    }
+    for p in a.into_iter().chain(b) {
+        unsafe { h.deallocate(p, l) };
+    }
+    h.inner.check_invariants(true);
     assert_eq!(h.stats().in_use, 0);
 }
 
@@ -1496,10 +1559,76 @@ fn two_runs_tail_cached(
     let b0 = alloc(&h, l);
     assert_eq!(h.inner.runs_built(), 2);
     let hole = 5;
-    unsafe { h.deallocate(a[hole], l) };
+    // B empties as the only run on its list: cached in place. A, full,
+    // then regains a free object and goes ahead of it (design §12).
     unsafe { h.deallocate(b0, l) };
+    unsafe { h.deallocate(a[hole], l) };
+    let c = class_index(64, 8).unwrap();
+    let run = |p: NonNull<u8>| p.as_ptr().addr() & !(SPAN - 1);
+    let mut order = vec![run(a[0])];
+    if h.inner.cached_spans() == 1 {
+        order.push(run(b0));
+    }
+    assert_eq!(h.inner.nonfull_runs(c), order);
     h.inner.check_invariants(true);
     (h, a, hole, b0)
+}
+
+/// A run that regains a free object goes to the back of its class's
+/// non-full list, but ahead of the class's run cached in place, which stays
+/// last (design §12): with two such runs the list is in the order they
+/// regained objects, each is served LIFO inside, and the cached run is
+/// reached and revived only after both are full again.
+#[test]
+fn regained_runs_queue_ahead_of_run_cached_in_place() {
+    let hp = HeapPages::new();
+    let l = lay(64, 8);
+    let c = class_index(64, 8).unwrap();
+    let (h, mut a, hole, b0) = two_runs_tail_cached(&hp, SpanHeapConfig::default());
+    let cap = CAPACITY[c] as usize;
+    // Fill A and B again, then all but one object of a third run C.
+    assert_eq!(alloc(&h, l), a[hole]);
+    let b = alloc(&h, l);
+    assert_eq!(b, b0);
+    let rest: Vec<_> = (1..cap).map(|_| alloc(&h, l)).collect();
+    let cs: Vec<_> = (0..cap - 1).map(|_| alloc(&h, l)).collect();
+    assert_eq!(h.inner.runs_built(), 3);
+    let run = |p: NonNull<u8>| p.as_ptr().addr() & !(SPAN - 1);
+    assert_eq!(h.inner.nonfull_runs(c), [run(cs[0])]);
+    // Empty B: its first free appends it behind C, and it is the tail
+    // when it empties, so it is cached in place there.
+    unsafe { h.deallocate(b, l) };
+    for p in rest {
+        unsafe { h.deallocate(p, l) };
+    }
+    assert_eq!(h.inner.cached_spans(), 1);
+    assert_eq!(h.inner.nonfull_runs(c), [run(cs[0]), run(b0)]);
+    // A regains two objects, then C one more: A goes ahead of B, C stays
+    // where it is.
+    unsafe { h.deallocate(a[9], l) };
+    unsafe { h.deallocate(a[2], l) };
+    unsafe { h.deallocate(cs[4], l) };
+    assert_eq!(h.inner.nonfull_runs(c), [run(cs[0]), run(a[0]), run(b0)]);
+    h.inner.check_invariants(true);
+    // C first (its freed object, then its last uncarved one), then A
+    // (LIFO), then B revived at object 0.
+    assert_eq!(alloc(&h, l), cs[4]);
+    let last = alloc(&h, l);
+    assert_eq!(last.as_ptr().addr(), cs[0].as_ptr().addr() + 64 * (cap - 1));
+    assert_eq!(alloc(&h, l), a[2]);
+    assert_eq!(alloc(&h, l), a[9]);
+    assert_eq!(h.inner.cached_spans(), 1);
+    let y = alloc(&h, l);
+    assert_eq!(y, b0);
+    assert_eq!(h.inner.cached_spans(), 0);
+    assert_eq!(h.inner.runs_built(), 3);
+    h.inner.check_invariants(true);
+    unsafe { h.deallocate(y, l) };
+    for p in a.drain(..).chain(cs).chain([last]) {
+        unsafe { h.deallocate(p, l) };
+    }
+    h.inner.check_invariants(true);
+    assert_eq!(h.stats().in_use, 0);
 }
 
 /// A run that empties as the tail of its class's non-full list stays there

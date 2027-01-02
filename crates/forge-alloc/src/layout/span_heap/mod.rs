@@ -16,8 +16,8 @@
 //!   released when the last handle drops, so a pointer may only be freed
 //!   while its heap is alive.
 //! - Every object lies inside committed spans of its run; free-list links
-//!   (`u16` object indices) live in the first two bytes of freed objects,
-//!   and every class is at least 16 bytes.
+//!   (`u32` offsets from the segment base) live in the first four bytes
+//!   of freed objects, and every class is at least 16 bytes and 16-aligned.
 //! - The heap never touches an object's bytes between `allocate` and
 //!   `deallocate`.
 //! - Header and object accesses on the free path use the provenance

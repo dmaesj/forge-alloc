@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2] - 2027-01-01
+
+### Changed — `forge-alloc`
+- **`SpanHeap` mixed-size churn is faster** (`docs/design/SPAN_HEAP.md`
+  §12). Profiled first: in the KV-churn and fragmentation workloads of
+  `docs/design/ALLOC_BASELINE.md` the heap made no `commit` / `decommit`
+  call and reached the run-creation and retire paths less than 5 times per
+  1000 operations; the cost was on the fast path. 13% (KV churn) and 35%
+  (fragmentation) of the frees landed in a full run, which was pushed at
+  the head of its class's non-full list, so the next allocation of the
+  class filled it and took it off again: two list changes, on branches
+  taken at random, per such free. Two changes:
+  - A run that regains a free object now goes to the **tail** of its
+    class's non-full list (ahead of the class's run cached in place, which
+    stays last), so the head run serves allocations until it is full and
+    the others collect frees meanwhile. Full-run transitions drop from 134
+    to 11 per 1000 operations on KV churn and from 353 to 44 on
+    fragmentation. Placement is still a function of the operation
+    sequence only; it is a different function (see the design note), and
+    resident memory on the fragmentation workload is unchanged.
+  - Free-list links are **segment offsets** (`u32`, in the first 4 bytes
+    of a freed object) instead of 1-based object indices (`u16`), so the
+    allocation path reaches a freed object with an add instead of a
+    multiply by the class size plus the run base, and the free path no
+    longer computes the object index (a reciprocal multiply).
+
+  `alloc_report` (min of 15, two runs each): against mimalloc, (b) KV churn
+  goes from 1.22x to 1.10-1.19x and (d) fragmentation from 1.23-1.24x to
+  0.88-0.89x on Windows; on WSL2 Linux, (b) from 1.11x to 1.00x and (d)
+  from 1.51x to 1.04x. Other rows are unchanged within noise.
+
+  No contract, counter, decommit or keep-budget behaviour, bulk-free
+  semantics or `PageSource` use changed.
+
 ## [0.4.1] - 2026-12-30
 
 ### Added — `forge-alloc`
@@ -745,7 +779,8 @@ picked up automatically by `cargo update`.
   `Handle<T, G>`, `SlabOwner<T, B>` / `SlabRemote<T, B>` /
   `RemoteFreeQueue`.
 
-[Unreleased]: https://github.com/dmaesj/forge-alloc/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/dmaesj/forge-alloc/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/dmaesj/forge-alloc/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/dmaesj/forge-alloc/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/dmaesj/forge-alloc/compare/v0.3.7...v0.4.0
 [0.3.7]: https://github.com/dmaesj/forge-alloc/compare/v0.3.6...v0.3.7

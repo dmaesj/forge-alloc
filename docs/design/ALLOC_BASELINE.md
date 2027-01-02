@@ -1,7 +1,9 @@
 # Allocator comparison baseline
 
 Status: **first baseline, 2027-01-01.** Measurement only; no allocator code
-changed. Later performance work (huge pages for `SpanHeap`, batched
+changed. **Update, same day:** `SpanHeap` 0.4.2 closes the mixed-size gap
+on (d) and narrows it on (b); new rows in
+[SpanHeap after 0.4.2](#spanheap-after-042). Later performance work (huge pages for `SpanHeap`, batched
 cross-thread frees, ...) is judged against these numbers and against the
 CodSpeed history of the `alloc_compare` bench.
 
@@ -111,6 +113,93 @@ mimalloc on (a) 32 B (7.5 ns, which moves `slab`'s ratio to 0.83x) and
 `slab` on (a) 32 B (6.3 ns). `System`'s 1-buffer grow moved most (128 ->
 93 ns). Read differences under about 10% as ties.
 
+## SpanHeap after 0.4.2
+
+Profile and changes in `docs/design/SPAN_HEAP.md` §12: no decommit or
+other syscall runs in (b) or (d); the cost was a free into a full run
+pushing that run at the head of its class list, where the next allocation
+filled it again (13% of (b)'s frees, 35% of (d)'s), plus the multiply in
+the free-list arithmetic. Runs that regain a free object now queue at the
+tail, and free-list links are segment offsets. Same machine and
+toolchain; two runs of 0.4.1 and of 0.4.2 alternated; cells are run 1 /
+run 2 (ns/op; resident memory for (d) in MiB).
+
+| workload | mimalloc | span_heap 0.4.1 | span_heap 0.4.2 | 0.4.2 / mimalloc |
+|---|---:|---:|---:|---:|
+| (a) fixed churn 32 B | 7.8 / 7.7 | 9.7 / 9.7 | 9.1 / 9.1 | 1.17-1.18x |
+| (a) fixed churn 512 B | 13.5 / 13.5 | 10.3 / 10.1 | 9.6 / 9.8 | 0.71-0.73x |
+| (b) KV churn, 4096 live | 13.6 / 14.0 | 18.6 / 17.4 | 15.0 / 16.6 | 1.10-1.19x |
+| (c) phase: 4096 small, free all | 9.3 / 9.4 | 11.3 / 11.1 | 10.9 / 10.8 | 1.15-1.17x |
+| (c) same, `span_heap_bulk` | 9.3 / 9.4 | 11.4 / 11.4 | 10.7 / 10.8 | 1.15x |
+| (d) frag: 32k long-lived + churn | 14.6 / 14.8 | 18.9 / 18.6 | 13.0 / 13.0 | 0.88-0.89x |
+| (f) grow 16 B -> 16 KiB, 1 buffer | 55.6 / 52.1 | 37.3 / 38.0 | 36.4 / 37.5 | 0.65-0.72x |
+| (f) grow 16 B -> 16 KiB, 16 buffers | 73.0 / 72.3 | 53.0 / 43.8 | 42.7 / 42.6 | 0.58-0.59x |
+| (d) resident at end (MiB) | 31.8 / 31.8 | 29.6 / 29.6 | 29.7 / 29.7 | |
+
+The mimalloc column is from the 0.4.2 runs (the 0.4.1 runs read 7.9-8.0,
+13.1-13.2, 14.3 (and one outlier of 21.1), 9.4-10.3, 15.1-15.3, 56.8-57.4,
+71.2-75.8). The (f) 16-buffer 53.0 is an outlier of the same kind. With
+these, `SpanHeap` is the fastest forge contender on (d) and level with
+`SizeClassed` on (b) (15.1-15.3 in the same runs) without reserving every
+class for the worst case.
+
+## Linux (WSL2) baseline
+
+Same machine, WSL2 Ubuntu (kernel 6.18.58.1-microsoft-standard-WSL2, a VM
+with 9 GB), rustc 1.96.0, release profile; `System` is glibc malloc here. Pinned to two cores
+(`taskset -c 2,3`, so the report says 2 threads); four runs each of the
+baseline code (`50bf2cd`, `SpanHeap` 0.4.1) and of 0.4.2, alternated; the
+quietest pair is shown verbatim (the other runs agree within about 10% on
+every forge and mimalloc cell except one noisy run of each version). WSL2
+timings are noisier than native Windows; (e) on two cores is mostly
+scheduling and varies most.
+
+Baseline (`SpanHeap` 0.4.1):
+
+| workload | system | mimalloc | slab | slab_owner | size_classed | span_heap | span_heap_bulk | bump | best forge / mimalloc | best forge / system |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| (a) fixed churn 32 B | 14.4 | 6.2 | 5.1 | 9.3 | 9.7 | 10.1 | - | - | 0.82x | 0.36x |
+| (a) fixed churn 512 B | 48.6 | 11.4 | 8.3 | 13.1 | 13.4 | 10.7 | - | - | 0.73x | 0.17x |
+| (b) KV churn, 4096 live | 41.6 | 17.3 | - | - | 16.6 | 19.2 | - | - | 0.96x | 0.40x |
+| (c) phase: 4096 small, free all | 36.9 | 7.6 | - | - | 12.4 | 10.9 | 10.9 | 2.8 | 0.37x | 0.08x |
+| (d) frag: 32k long-lived + churn | 38.9 | 13.6 | - | - | - | 20.6 | - | - | 1.51x | 0.53x |
+| (e) cross-thread free, 64 B | 72.8 | 201.8 | - | 115.1 | - | - | - | - | 0.57x | 1.58x |
+| (f) grow 16 B -> 16 KiB, 1 buffer | 66.2 | 49.7 | - | - | 26.5 | 34.2 | - | 3.2 | 0.06x | 0.05x |
+| (f) grow 16 B -> 16 KiB, 16 buffers | 84.7 | 63.8 | - | - | 38.0 | 45.8 | - | 31.9 | 0.50x | 0.38x |
+
+`SpanHeap` 0.4.2:
+
+| workload | system | mimalloc | slab | slab_owner | size_classed | span_heap | span_heap_bulk | bump | best forge / mimalloc | best forge / system |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| (a) fixed churn 32 B | 14.4 | 6.2 | 5.1 | 9.4 | 9.5 | 9.3 | - | - | 0.82x | 0.36x |
+| (a) fixed churn 512 B | 48.5 | 11.3 | 8.7 | 13.4 | 12.7 | 10.0 | - | - | 0.77x | 0.18x |
+| (b) KV churn, 4096 live | 39.8 | 16.5 | - | - | 16.2 | 16.5 | - | - | 0.98x | 0.41x |
+| (c) phase: 4096 small, free all | 36.4 | 7.4 | - | - | 12.2 | 10.0 | 10.1 | 2.8 | 0.38x | 0.08x |
+| (d) frag: 32k long-lived + churn | 38.8 | 13.5 | - | - | - | 14.0 | - | - | 1.04x | 0.36x |
+| (e) cross-thread free, 64 B | 61.1 | 201.6 | - | 102.1 | - | - | - | - | 0.51x | 1.67x |
+| (f) grow 16 B -> 16 KiB, 1 buffer | 61.3 | 46.8 | - | - | 26.0 | 34.1 | - | 3.1 | 0.07x | 0.05x |
+| (f) grow 16 B -> 16 KiB, 16 buffers | 81.1 | 66.4 | - | - | 37.7 | 43.7 | - | 30.3 | 0.46x | 0.37x |
+
+(d) resident memory (`VmRSS` / `VmHWM` above the pre-workload resident
+set; the same in both versions within 0.1 MiB):
+
+| contender | requested live | resident at end | peak resident | end / requested |
+|---|---:|---:|---:|---:|
+| system (glibc) | 22.9 MiB | 26.0 MiB | 26.4 MiB | 1.13x |
+| mimalloc | 22.9 MiB | 38.1 MiB | 38.1 MiB | 1.66x |
+| span_heap 0.4.1 | 22.9 MiB | 29.3 MiB | 29.3 MiB | 1.28x |
+| span_heap 0.4.2 | 22.9 MiB | 29.4 MiB | 29.4 MiB | 1.28x |
+
+What differs from Windows: glibc is 2-4x faster than the Windows heap,
+so the `/ system` ratios shrink, but every forge allocator still beats it
+everywhere except cross-thread free, where glibc's per-thread caches win.
+mimalloc is slower here than natively on (e) (201 ns on two pinned cores;
+the report's Windows run used all 16). On Linux the baseline's
+mixed-size gap was larger in (d) (1.51x mimalloc) and smaller in (b)
+(1.11x); with 0.4.2 both are level with mimalloc. The Linux-only memory
+code of the report (`/proc/self/status`) compiled and ran unchanged; this
+was its first build.
+
 ## Where forge wins, loses, ties
 
 **Wins**
@@ -147,7 +236,8 @@ mimalloc on (a) 32 B (7.5 ns, which moves `slab`'s ratio to 0.83x) and
 **Losses**
 
 - General-purpose mixed sizes: `SpanHeap` is 1.26x mimalloc on (b) (18.4 vs
-  14.6 ns) and 1.28x on (d) (19.6 vs 15.3 ns). These are the workloads
+  14.6 ns) and 1.28x on (d) (19.6 vs 15.3 ns). *(0.4.2: 1.10-1.19x on (b),
+  0.88-0.89x on (d); see [SpanHeap after 0.4.2](#spanheap-after-042).)* These are the workloads
   `SpanHeap` exists for (a KV store's per-database heap), and it loses there,
   even though it ties or wins on one size. What differs is the size mix:
   more classes in play, a 1% tail of blocks above 4 KiB, and a larger,
@@ -171,6 +261,9 @@ mimalloc on (a) 32 B (7.5 ns, which moves `slab`'s ratio to 0.83x) and
    load of the list head. This is the largest forge/mimalloc gap in the
    table, and it is the planned "batched cross-thread frees" work.
 2. **`SpanHeap`'s mixed-size path** (1.26-1.28x mimalloc on (b) and (d)).
+   *Done in 0.4.2 (SPAN_HEAP.md §12): the cause was full-run list churn,
+   not the decommit policy, huge pages or metadata misses; (d) is now
+   0.88x and (b) 1.10-1.19x.*
    `SpanHeap` is level with mimalloc on one size and behind on the KV mix,
    so the cost comes from the mix: class selection, moving between runs and
    spans when several classes churn, the above-4 KiB tail, or cache misses
@@ -186,9 +279,9 @@ mimalloc on (a) 32 B (7.5 ns, which moves `slab`'s ratio to 0.83x) and
 
 ## Limits of this baseline
 
-- One machine, Windows only. The Linux numbers (glibc `System`, `OsPages`
-  over `mmap`/`madvise`) come from CodSpeed's instruction counts, which
-  track regressions but are not ns/op.
+- One machine: native Windows, plus WSL2 Linux (a VM on the same
+  machine, noisier) for glibc and `OsPages` over `mmap`/`madvise`. CodSpeed's
+  instruction counts track Linux regressions but are not ns/op.
 - Single-size and KV-mix distributions are synthetic; the KV mix is uniform
   within each band.
 - (e) includes one thread spawn and join per run (about 1-2 ns per op at
