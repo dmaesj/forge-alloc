@@ -18,7 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   plus queue depth); the owner takes the whole queue with one swap and
   walks it, and owner drop closes the queue with the same swap. No lock, no
   allocation per drain, no ABA hazard (remotes only push; the owner only
-  takes the whole list). The API is unchanged.
+  takes the whole list). Lock-free on targets with 64-bit atomics (see the
+  last item below). The API is unchanged; the observable differences are
+  listed below.
   - `alloc_report` on Windows: (e) cross-thread free goes from 31.8 ns
     (1.88x mimalloc) to 14.9-15.8 ns (0.88-0.92x). On WSL2 Linux, a
     spin-ring probe (new `forge-bench` example `remote_free_probe`) goes
@@ -36,9 +38,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     capacity never fired, so a remote `deallocate` spun on the full queue
     until the owner ran out of slots or called `drain`.
   - A refused `try_deallocate` (queue full or closed) leaves the slot's
-    bytes as they were.
+    bytes as they were. Keep using the pointer returned in the `Err` (the
+    same address): a push refused only after losing a race writes and
+    restores the slot through the slab's own pointer, which under Stacked
+    Borrows can invalidate a caller pointer derived from a reference.
+  - The queue link is written through a pointer derived from the slab, not
+    the caller's, so a remote free through a pointer valid for fewer than
+    4 bytes (for example from a `&mut u8` to a 1-byte `T`) is sound.
+  - Drained slots are reused in a different order: oldest-freed first
+    (the drain walks the queue newest-first onto the LIFO freelist), where
+    0.4.2 reused the newest-freed first.
   - A pointer that is not a slot base of the owner's slab is refused
-    (debug builds assert) instead of being queued.
+    (debug builds assert; release `deallocate` returns without queueing
+    it) instead of being queued. The remote path checks the layout's size
+    against the slot stride in debug builds only and no longer checks its
+    alignment; the owner-side `Slab::deallocate` check that used to run at
+    drain time is skipped, since the drain frees by slot index.
   - Targets without 64-bit atomics keep working: the queue word falls back
     to a short mutex there.
 

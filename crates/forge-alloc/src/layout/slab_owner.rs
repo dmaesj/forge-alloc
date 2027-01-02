@@ -8,8 +8,9 @@
 //! queue; the owner drains the queue back into its local freelist on a
 //! later allocate or deallocate.
 //!
-//! The queue is lock-free and intrusive, as in mimalloc's thread-free
-//! list. A remote free writes the previous queue head into the freed slot
+//! The queue is lock-free (on targets with 64-bit atomics; elsewhere the
+//! queue word sits behind a short mutex) and intrusive, as in mimalloc's
+//! thread-free list. A remote free writes the previous queue head into the freed slot
 //! itself and publishes the slot with one compare-and-swap on a single
 //! 64-bit word, which holds the newest slot's index and the queue depth.
 //! The owner takes the whole queue with one swap and walks it. There is no
@@ -25,7 +26,7 @@
 
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::Arc;
 
 use forge_alloc_core::{
@@ -193,9 +194,17 @@ impl QueueWord {
 struct RemoteSide {
     /// The queue word — see the module-level encoding notes above.
     head: QueueWord,
-    /// Address of slot 0. The slab lives inside the `Arc` and never moves,
-    /// so the address is fixed once the `Arc` exists.
-    slot_base: usize,
+    /// Pointer to slot 0, derived from the slab's backing the same way the
+    /// owner derives its own slot pointers (through a shared `&Slab`), so it
+    /// carries provenance for the whole slot region. A remote push writes
+    /// the queue link through this pointer, never through the caller's:
+    /// the caller's pointer may be valid for fewer than the 4 link bytes
+    /// (for example one made from a `&mut u8` to a 1-byte `T`), and writing
+    /// past its range is undefined behaviour under Stacked Borrows. Set
+    /// once, right after the `Arc` is built; the slab never moves inside
+    /// the `Arc`. Atomic only so the pointer can be published without a
+    /// `&mut`; every later load is Relaxed.
+    slot_region: AtomicPtr<u8>,
     /// Bytes per slot.
     stride: usize,
     /// `stride.trailing_zeros()` when `stride` is a power of two, else 0
@@ -211,8 +220,8 @@ impl RemoteSide {
     /// 0-based slot index for `ptr`, or `None` if it is not a slot base of
     /// this slab. Mirrors `Slab::slot_index`.
     #[inline]
-    fn slot_index(&self, ptr: NonNull<u8>) -> Option<u32> {
-        let offset = (ptr.as_ptr() as usize).checked_sub(self.slot_base)?;
+    fn slot_index(&self, region: *mut u8, ptr: NonNull<u8>) -> Option<u32> {
+        let offset = (ptr.as_ptr() as usize).checked_sub(region as usize)?;
         let (idx, rem) = if self.stride_shift != 0 {
             (offset >> self.stride_shift, offset & (self.stride - 1))
         } else {
@@ -309,8 +318,9 @@ pub struct SlabOwner<T, B: Allocator + forge_alloc_core::FixedRange> {
 /// Remote deallocation handle. `Send + Sync` — freely cloneable across
 /// threads. Implements [`Deallocator`] only; cannot allocate.
 ///
-/// A remote free is lock-free: one compare-and-swap on the queue word,
-/// plus a 4-byte write into the freed slot.
+/// A remote free is lock-free on targets with 64-bit atomics: one
+/// compare-and-swap on the queue word, plus a 4-byte write into the freed
+/// slot.
 ///
 /// # API-misuse compile-failures (pinned)
 ///
@@ -362,7 +372,8 @@ impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabOwner<T, B> {
         let stride = slab.block_stride();
         let remote = RemoteSide {
             head: QueueWord::new(QUEUE_EMPTY),
-            slot_base: 0, // set below, once the slab sits at its final address
+            // Set below, once the slab sits at its final address.
+            slot_region: AtomicPtr::new(core::ptr::null_mut()),
             stride,
             stride_shift: if stride.is_power_of_two() {
                 stride.trailing_zeros()
@@ -375,19 +386,20 @@ impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabOwner<T, B> {
                 .unwrap_or(MAX_QUEUE_CAPACITY)
                 .min(MAX_QUEUE_CAPACITY),
         };
-        let mut inner = Arc::new(SlabInner {
+        let inner = Arc::new(SlabInner {
             slab: core::cell::UnsafeCell::new(slab),
             remote: CachePadded::new(remote),
         });
         // The slab has reached its final address (a move-relative backing
-        // such as `InlineBacked` moved with it into the `Arc`). Record
-        // slot 0's address for the remotes. No slot has been handed out
-        // yet, so the unique borrow here invalidates no live pointer.
-        {
-            let inner = Arc::get_mut(&mut inner).ok_or(AllocError)?;
-            let slot0 = inner.slab.get_mut().slot_ptr(0) as usize;
-            inner.remote.slot_base = slot0;
-        }
+        // such as `InlineBacked` moved with it into the `Arc`). Publish
+        // slot 0's pointer for the remotes, derived through a shared
+        // `&Slab` exactly as the owner derives its own slot pointers, so
+        // the two coexist under Stacked Borrows. No remote exists yet; a
+        // remote reaches another thread only through a `Send` of the
+        // handle, which orders this store before its loads.
+        // SAFETY: no other reference to the slab exists yet.
+        let slot0 = unsafe { &*inner.slab.get() }.slot_ptr(0);
+        inner.remote.slot_region.store(slot0, Ordering::Relaxed);
         Ok(Self {
             inner,
             batch_policy,
@@ -453,8 +465,13 @@ impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabOwner<T, B> {
         for _ in 0..word_depth(word) {
             let idx = link.wrapping_sub(1);
             if idx >= capacity {
-                // A corrupt link. Stop here: the rest of the list leaks,
-                // which is safer than freeing a slot we cannot trust.
+                // An out-of-range link: stop here and leak the rest of the
+                // list rather than index outside the slab. This only catches
+                // out-of-range values; an in-range corrupt link (a
+                // use-after-free write into a queued slot) is freed like the
+                // default unprotected freelist would, with the same aliasing
+                // consequences. Inside `Drop` during an unwind, this debug
+                // assertion aborts.
                 debug_assert!(false, "SlabOwner: corrupt remote-free link {link}");
                 return;
             }
@@ -680,7 +697,13 @@ impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabRemote<T, B> {
     ///
     /// `ptr` must have been allocated from the corresponding `SlabOwner`
     /// and not freed since; any `T` in it must already be dropped. On
-    /// `Err`, the pointer is still owned by the caller.
+    /// `Err`, the pointer is still owned by the caller: keep using the
+    /// pointer returned in the `Err` (same address). A push that is refused
+    /// on its first look at the queue returns `ptr` itself and never touches
+    /// the slot. One refused only after losing a race writes and restores
+    /// the slot's first 4 bytes through the slab's own pointer; it returns
+    /// that pointer, because under Stacked Borrows the write can invalidate
+    /// a `ptr` derived from a reference.
     pub unsafe fn try_deallocate(
         &self,
         ptr: NonNull<u8>,
@@ -689,43 +712,62 @@ impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabRemote<T, B> {
         // SAFETY: forwarded from the caller.
         match unsafe { self.push(ptr, layout) } {
             Ok(()) => Ok(()),
-            Err(_) => Err(ptr),
+            Err((_, back)) => Err(back),
         }
     }
 
-    /// Queue `ptr`'s slot for the owner.
+    /// Queue `ptr`'s slot for the owner. On refusal, returns the reason and
+    /// the pointer the caller should keep (see `try_deallocate`).
     ///
     /// # Safety
     ///
     /// As [`try_deallocate`](Self::try_deallocate).
     #[inline]
-    unsafe fn push(&self, ptr: NonNull<u8>, layout: NonZeroLayout) -> Result<(), PushRefused> {
+    unsafe fn push(
+        &self,
+        ptr: NonNull<u8>,
+        layout: NonZeroLayout,
+    ) -> Result<(), (PushRefused, NonNull<u8>)> {
         let side = &*self.inner.remote;
         debug_assert!(
             layout.size().get() <= side.stride,
             "SlabRemote: layout exceeds slot stride"
         );
-        let Some(idx) = side.slot_index(ptr) else {
+        let region = side.slot_region.load(Ordering::Relaxed);
+        let Some(idx) = side.slot_index(region, ptr) else {
             debug_assert!(false, "SlabRemote: pointer is not a slot of this slab");
-            return Err(PushRefused::Foreign);
+            return Err((PushRefused::Foreign, ptr));
         };
-        // The link lives in the slot's first 4 bytes (slots are ≥ 8 bytes
-        // and ≥ 4-aligned). Keep the old bytes so a refused push can put
-        // them back: `MaybeUninit` because the slot may be uninitialised.
-        let link_ptr = ptr.as_ptr().cast::<u32>();
-        // SAFETY: the caller owns the slot (allocated, not yet freed).
-        let saved = unsafe { ptr.as_ptr().cast::<MaybeUninit<u32>>().read() };
+        let refused = |depth: u32| {
+            if depth == CLOSED_DEPTH {
+                PushRefused::Closed
+            } else {
+                PushRefused::Full
+            }
+        };
         let mut cur = side.head.load(Ordering::Relaxed);
+        // Refused on the first look: the slot is untouched.
+        if word_depth(cur) >= side.queue_capacity {
+            return Err((refused(word_depth(cur)), ptr));
+        }
+        // The link lives in the slot's first 4 bytes (slots are ≥ 8 bytes
+        // and ≥ 4-aligned). It is written through the region pointer (see
+        // `RemoteSide::slot_region`), not through `ptr`. Keep the old bytes
+        // so a push refused after a lost race can put them back:
+        // `MaybeUninit` because the slot may be uninitialised.
+        // SAFETY: `idx < capacity`, so the slot lies inside the region.
+        let slot = unsafe { region.add(idx as usize * side.stride) };
+        let link_ptr = slot.cast::<u32>();
+        // SAFETY: the caller owns the slot (allocated, not yet freed), and
+        // `slot` carries the region's provenance.
+        let saved = unsafe { slot.cast::<MaybeUninit<u32>>().read() };
         loop {
             let depth = word_depth(cur);
             if depth >= side.queue_capacity {
-                // SAFETY: as above; restores the bytes we may have written.
-                unsafe { ptr.as_ptr().cast::<MaybeUninit<u32>>().write(saved) };
-                return Err(if depth == CLOSED_DEPTH {
-                    PushRefused::Closed
-                } else {
-                    PushRefused::Full
-                });
+                // SAFETY: as above; restores the bytes we wrote.
+                unsafe { slot.cast::<MaybeUninit<u32>>().write(saved) };
+                // SAFETY: `slot` is non-null (inside the region).
+                return Err((refused(depth), unsafe { NonNull::new_unchecked(slot) }));
             }
             // SAFETY: as above. Written before the Release CAS, so the
             // owner's Acquire swap that takes this slot sees the link.
@@ -759,12 +801,17 @@ unsafe impl<T, B: Allocator + forge_alloc_core::FixedRange> Deallocator for Slab
     /// Latency-sensitive callers should use [`try_deallocate`](Self::try_deallocate)
     /// and handle the `Err(ptr)` overflow / closed-queue explicitly.
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: NonZeroLayout) {
+        let mut p = ptr;
         loop {
             // SAFETY: forwarded from caller.
-            match unsafe { self.push(ptr, layout) } {
-                Ok(()) | Err(PushRefused::Closed | PushRefused::Foreign) => return,
-                // Transient: the owner will drain. Spin and retry.
-                Err(PushRefused::Full) => core::hint::spin_loop(),
+            match unsafe { self.push(p, layout) } {
+                Ok(()) | Err((PushRefused::Closed | PushRefused::Foreign, _)) => return,
+                // Transient: the owner will drain. Spin and retry with the
+                // pointer the refusal handed back (see `try_deallocate`).
+                Err((PushRefused::Full, back)) => {
+                    p = back;
+                    core::hint::spin_loop();
+                }
             }
         }
     }
@@ -1058,17 +1105,27 @@ mod tests {
         let owner: SlabOwner<u64, InlineBacked<512>> =
             SlabOwner::with_batch_policy(16, InlineBacked::<512>::new(), BatchPolicy::Fixed(2), 64)
                 .unwrap();
-        let addrs = take_all(&owner, 2 * PER_THREAD);
+        /// A slot pointer sent to another thread with its provenance intact
+        /// (an integer round-trip would give Miri a wildcard pointer and
+        /// weaken its aliasing checks on exactly this path).
+        struct SendPtr(NonNull<u8>);
+        // SAFETY: the pointee is a slab slot handed to exactly one thread.
+        unsafe impl Send for SendPtr {}
+
         let layout = NonZeroLayout::for_type::<u64>().unwrap();
+        let ptrs: Vec<NonNull<u8>> = (0..2 * PER_THREAD)
+            .map(|_| owner.allocate(layout).unwrap().cast::<u8>())
+            .collect();
+        let addrs: Vec<usize> = ptrs.iter().map(|p| p.as_ptr() as usize).collect();
         let mut handles = Vec::new();
-        for chunk in addrs.chunks(PER_THREAD) {
-            let chunk = chunk.to_vec();
+        for chunk in ptrs.chunks(PER_THREAD) {
+            let chunk: Vec<SendPtr> = chunk.iter().map(|&p| SendPtr(p)).collect();
             let r = owner.remote();
             handles.push(thread::spawn(move || {
-                for addr in chunk {
-                    // SAFETY: each address is a live slot of this owner,
+                for p in chunk {
+                    // SAFETY: each pointer is a live slot of this owner,
                     // freed exactly once.
-                    unsafe { r.deallocate(NonNull::new(addr as *mut u8).unwrap(), layout) };
+                    unsafe { r.deallocate(p.0, layout) };
                 }
             }));
         }
@@ -1130,13 +1187,12 @@ mod tests {
                 .unwrap();
         let remote = owner.remote();
         let layout = NonZeroLayout::for_type::<T24>().unwrap();
-        let addrs = take_all(&owner, 8);
-        for &a in &addrs[..5] {
-            unsafe {
-                remote
-                    .try_deallocate(NonNull::new(a as *mut u8).unwrap(), layout)
-                    .unwrap()
-            };
+        let ptrs: Vec<NonNull<u8>> = (0..8)
+            .map(|_| owner.allocate(layout).unwrap().cast::<u8>())
+            .collect();
+        let addrs: Vec<usize> = ptrs.iter().map(|p| p.as_ptr() as usize).collect();
+        for &p in &ptrs[..5] {
+            unsafe { remote.try_deallocate(p, layout).unwrap() };
         }
         assert_eq!(owner.pending_remote(), 5);
         owner.drain();
@@ -1206,6 +1262,42 @@ mod tests {
             b.as_ptr().write(1000);
         }
         owner.drain();
+    }
+
+    /// A remote free through a pointer whose provenance covers only the
+    /// 1-byte `T` (made from a `&mut u8`, as a `Box`-like wrapper would):
+    /// the 4-byte queue link must be written through the slab region's
+    /// pointer, not the caller's. Miri (Stacked Borrows) reports UB if the
+    /// push writes through the caller's pointer. Also covers the refused
+    /// push's byte restore on the same narrow pointer.
+    #[test]
+    fn miri_remote_free_through_one_byte_pointer() {
+        let owner: SlabOwner<u8, InlineBacked<512>> =
+            SlabOwner::with_batch_policy(8, InlineBacked::<512>::new(), BatchPolicy::Fixed(64), 1)
+                .unwrap();
+        let remote = owner.remote();
+        let layout = NonZeroLayout::for_type::<u8>().unwrap();
+        let narrow = |p: NonNull<[u8]>| {
+            let p = p.cast::<u8>();
+            // SAFETY: a fresh slot of at least one byte.
+            let r: &mut u8 = unsafe {
+                p.as_ptr().write(7);
+                &mut *p.as_ptr()
+            };
+            NonNull::from(r)
+        };
+        let a = narrow(owner.allocate(layout).unwrap());
+        let b = narrow(owner.allocate(layout).unwrap());
+        unsafe {
+            remote.try_deallocate(a, layout).unwrap();
+            // Queue full (capacity 1): refused, bytes restored.
+            assert_eq!(remote.try_deallocate(b, layout), Err(b));
+            assert_eq!(b.as_ptr().read(), 7);
+        }
+        owner.drain();
+        unsafe { remote.try_deallocate(b, layout).unwrap() };
+        owner.drain();
+        assert_eq!(owner.pending_remote(), 0);
     }
 
     /// Owner drop returns queued remote frees to the slab's freelist. With

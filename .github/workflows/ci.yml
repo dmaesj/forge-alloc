@@ -200,6 +200,13 @@ jobs:
           cargo +nightly miri test -p forge-alloc --lib -- span_heap
           cargo +nightly miri test -p forge-alloc --test span_heap_model --test span_heap_std_compat
 
+      - name: miri test forge-alloc (SlabOwner remote-free queue)
+        # The `miri_` tests of the lock-free remote-free queue: InlineBacked
+        # only, no syscalls. Miri checks the cross-thread link write /
+        # Release CAS / Acquire swap pairing for data races, and the
+        # provenance of the link write.
+        run: cargo +nightly miri test -p forge-alloc --lib -- slab_owner::tests::miri_
+
       - name: miri test forge-containers
         # Unlike forge-alloc, forge-containers' own unit tests are miri-safe
         # (pure `alloc`, no mmap/syscalls), so run the lib tests directly —
@@ -283,8 +290,8 @@ jobs:
 
   # ----------------------------------------------------------------
   # Loom: c11 memory-model permutation testing on the concurrent
-  # surface (SharedBumpArena CAS, SlabOwner/SlabRemote close-flag
-  # race, ExtendableSlab hint). Models live in
+  # surface (SharedBumpArena CAS, SlabOwner/SlabRemote lock-free
+  # remote-free queue (push / drain / close), ExtendableSlab hint). Models live in
   # crates/forge-alloc/tests/loom_concurrency.rs gated `#![cfg(loom)]`.
   # ----------------------------------------------------------------
   loom:

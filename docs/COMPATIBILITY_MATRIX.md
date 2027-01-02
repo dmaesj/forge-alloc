@@ -143,7 +143,7 @@ point — they degrade quietly. Each entry says what the quiet degradation is.
 
 - **Status**: FIXED (was FG)
 - **Pre-fix behaviour**: a `SlabOwner` whose owner thread never `allocate`s but does deallocs (locally or via accumulated `SlabRemote` pushes) would never call `maybe_drain` — the remote queue grew unbounded.
-- **Post-fix**: `SlabOwner::deallocate` now calls `maybe_drain` (`try_lock`-gated, ~5–10 ns when empty). A v2.0 cached `AtomicUsize` is the next optimisation.
+- **Post-fix**: `SlabOwner::deallocate` now calls `maybe_drain`, which since forge-alloc 0.4.3 is one relaxed load of the lock-free queue word (the queue depth lives in it) when there is nothing to drain.
 
 ### 16. `Quarantine<BumpArena>`
 
