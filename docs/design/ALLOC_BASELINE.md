@@ -291,10 +291,11 @@ the number to track for `SlabOwner`.
 - `SlabOwner` on its own thread costs about 4 ns per op more than the
   `Slab` it wraps (9.3 vs 5.0 ns at 32 B), for the `maybe_drain` check on
   every allocate and the access through the shared `Arc`. *(Unreleased:
-  the drain check is one load and compare with the drain out of line;
-  criterion fixed churn 7% faster at 32 B and 9% at 512 B, so about 2 ns
-  over `Slab` remains; not profiled, but the candidates are the `Arc`
-  indirection and the queue-word load.)*
+  the drain point is precomputed and the drain is out of line. In
+  criterion fixed churn at 32 B (Windows, same run) `SlabOwner` went from
+  1.49x to 1.39x `Slab` (7.41 to 6.90 us against 4.96 us per batch); at
+  512 B it is 9% faster. The remaining gap is not profiled; the
+  candidates are the `Arc` indirection and the queue-word load.)*
 
 ## Top 3 performance opportunities
 

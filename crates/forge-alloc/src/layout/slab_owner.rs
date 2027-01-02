@@ -60,8 +60,9 @@ pub enum BatchPolicy {
     ///
     /// Measured cost: in the `adaptive_batch` bench (one owner, two remotes,
     /// queue rarely above 25% full) `Adaptive` climbs to 128 and then
-    /// runs a few ns per operation slower than `Fixed(8..=128)`, for its
-    /// bookkeeping on every allocate and deallocate. Prefer `Fixed`
+    /// runs 3-10% slower per iteration than `Fixed(8)`, `Fixed(64)` and
+    /// `Fixed(128)` (an iteration is three owner operations plus a ring
+    /// handoff), for its bookkeeping on every allocate and deallocate. Prefer `Fixed`
     /// unless remote bursts really do push the queue toward capacity.
     ///
     /// This is the v1.0 control law; the v2.0 EMA-based upgrade is
@@ -553,7 +554,8 @@ impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabOwner<T, B> {
     }
 
     /// [`drain`](Self::drain) kept out of line, so the check that calls it
-    /// inlines into every allocate and deallocate as a load and a compare.
+    /// inlines into every allocate and deallocate: a load of the queue word
+    /// and a compare against a precomputed drain point.
     #[cold]
     #[inline(never)]
     fn drain_cold(&self) {
@@ -1489,6 +1491,30 @@ mod tests {
         drop(owner);
         // Last Arc: Slab::drop runs its leak check here.
         drop(remote);
+    }
+
+    /// The precomputed `Fixed` drain point is `n.min(queue_capacity).max(1)`,
+    /// never 0 (0 marks `Adaptive`).
+    #[test]
+    fn fixed_drain_point_edge_cases() {
+        fn at(policy: BatchPolicy, qcap: usize) -> u32 {
+            SlabOwner::<u64, InlineBacked<512>>::with_batch_policy(
+                8,
+                InlineBacked::<512>::new(),
+                policy,
+                qcap,
+            )
+            .unwrap()
+            .fixed_drain_at
+        }
+        assert_eq!(at(BatchPolicy::Fixed(0), 16), 1);
+        assert_eq!(at(BatchPolicy::Fixed(usize::MAX), 16), 16);
+        assert_eq!(
+            at(BatchPolicy::Fixed(usize::MAX), usize::MAX),
+            MAX_QUEUE_CAPACITY
+        );
+        assert_eq!(at(BatchPolicy::Fixed(5), 0), 1);
+        assert_eq!(at(BatchPolicy::Adaptive, 16), 0);
     }
 
     /// A `Fixed(n)` threshold above `queue_capacity` is capped at the

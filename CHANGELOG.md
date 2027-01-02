@@ -11,11 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SlabOwner`: the per-call drain check is cheaper. A `Fixed` policy's
   drain point (`n.min(queue_capacity).max(1)`) is worked out once at
   construction, and the drain itself is an out-of-line cold call, so the
-  check inlined into every allocate and deallocate is one load and one
-  compare. `alloc_compare` fixed churn (Windows, criterion): 7% faster at
-  32 B, 9% at 512 B; `Slab` alone unchanged. Drain behaviour is identical.
-- `BatchPolicy::Adaptive` docs: measured a few ns per operation slower
-  than `Fixed` when the queue stays mostly empty; prefer `Fixed`.
+  check inlined into every allocate and deallocate is a load of the queue
+  word and a compare against that drain point. `alloc_compare` fixed churn
+  (Windows, criterion): 7% faster at 32 B, 9% at 512 B; `Slab` alone
+  unchanged. Drain behaviour is identical.
+- `BatchPolicy::Adaptive` docs: in `adaptive_batch` it measured 3-10% per
+  iteration slower than `Fixed(8)`, `Fixed(64)` and `Fixed(128)` when the
+  queue stays mostly empty; prefer `Fixed`.
 
 ### Added — `forge-fuzz`
 - Fuzz targets for `SpanHeap`, `SizeClassed`, `SlabOwner` and the
