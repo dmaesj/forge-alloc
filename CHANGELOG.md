@@ -19,8 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   walks it, and owner drop closes the queue with the same swap. No lock, no
   allocation per drain, no ABA hazard (remotes only push; the owner only
   takes the whole list). Lock-free on targets with 64-bit atomics (see the
-  last item below). The API is unchanged; the observable differences are
-  listed below.
+  last item below). The signatures are unchanged, but the safety contract
+  of `try_deallocate` is stricter (after an `Err`, keep using the returned
+  pointer; see below), and the other observable differences are listed
+  below.
   - `alloc_report` on Windows: (e) cross-thread free goes from 31.8 ns
     (1.88x mimalloc) to 14.9-15.8 ns (0.88-0.92x). On WSL2 Linux, a
     spin-ring probe (new `forge-bench` example `remote_free_probe`) goes

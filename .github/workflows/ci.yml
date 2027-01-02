@@ -43,6 +43,12 @@ jobs:
       - name: cargo test (all features)
         run: cargo test --workspace --all-features
 
+      - name: cargo test SlabOwner with the mutex queue-word fallback
+        # The fallback for targets without 64-bit atomics, forced on.
+        run: cargo test -p forge-alloc --lib -- slab_owner
+        env:
+          RUSTFLAGS: -D warnings --cfg forge_alloc_mutex_queue_word
+
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
@@ -204,8 +210,12 @@ jobs:
         # The `miri_` tests of the lock-free remote-free queue: InlineBacked
         # only, no syscalls. Miri checks the cross-thread link write /
         # Release CAS / Acquire swap pairing for data races, and the
-        # provenance of the link write.
-        run: cargo +nightly miri test -p forge-alloc --lib -- slab_owner::tests::miri_
+        # provenance of the link write. The concurrent test also runs over
+        # several schedules: its handshake forces a drain to take a
+        # non-empty list on every schedule, and more seeds vary the rest.
+        run: |
+          cargo +nightly miri test -p forge-alloc --lib -- slab_owner::tests::miri_
+          MIRIFLAGS="-Zmiri-many-seeds=0..8" cargo +nightly miri test -p forge-alloc --lib -- slab_owner::tests::miri_concurrent_remote_frees_all_come_back
 
       - name: miri test forge-containers
         # Unlike forge-alloc, forge-containers' own unit tests are miri-safe

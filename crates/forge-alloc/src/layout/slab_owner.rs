@@ -142,17 +142,18 @@ const fn word_depth(word: u64) -> u32 {
 }
 
 /// The queue word's atomic: a native `AtomicU64` where the target has one.
-#[cfg(target_has_atomic = "64")]
+#[cfg(all(target_has_atomic = "64", not(forge_alloc_mutex_queue_word)))]
 type QueueWord = core::sync::atomic::AtomicU64;
 
 /// The queue word on targets without 64-bit atomics: the same three
-/// operations, made atomic by a short mutex. Correct, not fast; every
-/// 64-bit target and most 32-bit ones have native 64-bit atomics (32-bit
-/// PowerPC and MIPS do not).
-#[cfg(not(target_has_atomic = "64"))]
+/// operations, made atomic by a short mutex. Correct, not fast. Every
+/// 64-bit target has native 64-bit atomics; some 32-bit ones (for example
+/// 32-bit PowerPC and MIPS) do not. `--cfg forge_alloc_mutex_queue_word`
+/// forces this fallback on any target, so CI can test it.
+#[cfg(any(not(target_has_atomic = "64"), forge_alloc_mutex_queue_word))]
 struct QueueWord(std::sync::Mutex<u64>);
 
-#[cfg(not(target_has_atomic = "64"))]
+#[cfg(any(not(target_has_atomic = "64"), forge_alloc_mutex_queue_word))]
 impl QueueWord {
     fn new(v: u64) -> Self {
         Self(std::sync::Mutex::new(v))
@@ -231,6 +232,25 @@ impl RemoteSide {
             return None;
         }
         u32::try_from(idx).ok()
+    }
+}
+
+/// Test-only hook between a push's link write and its CAS, so a test can
+/// make the CAS lose and reach the "refused after a lost race" path.
+#[cfg(test)]
+mod test_hook {
+    use core::cell::Cell;
+
+    std::thread_local! {
+        /// One-shot: taken by the next push on this thread.
+        pub(super) static BEFORE_CAS: Cell<Option<fn(&super::QueueWord)>> =
+            const { Cell::new(None) };
+    }
+
+    pub(super) fn before_cas(word: &super::QueueWord) {
+        if let Some(f) = BEFORE_CAS.with(Cell::take) {
+            f(word);
+        }
     }
 }
 
@@ -719,6 +739,9 @@ impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabRemote<T, B> {
     /// Queue `ptr`'s slot for the owner. On refusal, returns the reason and
     /// the pointer the caller should keep (see `try_deallocate`).
     ///
+    /// Mirrored, with `drain`, `drop` and `free_queued`, by Model 2 of
+    /// `tests/loom_concurrency.rs`: change an ordering here, change it there.
+    ///
     /// # Safety
     ///
     /// As [`try_deallocate`](Self::try_deallocate).
@@ -772,6 +795,8 @@ impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabRemote<T, B> {
             // SAFETY: as above. Written before the Release CAS, so the
             // owner's Acquire swap that takes this slot sees the link.
             unsafe { link_ptr.write(word_link(cur)) };
+            #[cfg(test)]
+            test_hook::before_cas(&side.head);
             let next = queue_word(idx + 1, depth + 1);
             match side
                 .head
@@ -1099,6 +1124,8 @@ mod tests {
     #[test]
     fn miri_concurrent_remote_frees_all_come_back() {
         use std::collections::HashSet;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
         use std::thread;
 
         const PER_THREAD: usize = 6;
@@ -1117,23 +1144,41 @@ mod tests {
             .map(|_| owner.allocate(layout).unwrap().cast::<u8>())
             .collect();
         let addrs: Vec<usize> = ptrs.iter().map(|p| p.as_ptr() as usize).collect();
+        // Handshake flags are Relaxed on purpose: they order the schedule
+        // (each pusher frees half its slots, the owner drains, the pushers
+        // free the rest) without creating any happens-before edge. The only
+        // edge from a link write to the owner's read of it is then the
+        // queue's Release CAS / Acquire swap, so if either is weakened,
+        // Miri's race detector reports the mid-run drain on every schedule.
+        let halfway = Arc::new(AtomicUsize::new(0));
+        let go = Arc::new(AtomicUsize::new(0));
         let mut handles = Vec::new();
         for chunk in ptrs.chunks(PER_THREAD) {
             let chunk: Vec<SendPtr> = chunk.iter().map(|&p| SendPtr(p)).collect();
             let r = owner.remote();
+            let (halfway, go) = (Arc::clone(&halfway), Arc::clone(&go));
             handles.push(thread::spawn(move || {
-                for p in chunk {
+                for (i, p) in chunk.into_iter().enumerate() {
+                    if i == PER_THREAD / 2 {
+                        halfway.fetch_add(1, Ordering::Relaxed);
+                        while go.load(Ordering::Relaxed) == 0 {
+                            thread::yield_now();
+                        }
+                    }
                     // SAFETY: each pointer is a live slot of this owner,
                     // freed exactly once.
                     unsafe { r.deallocate(p.0, layout) };
                 }
             }));
         }
-        // Drain while the pushes are in flight.
-        for _ in 0..4 {
-            owner.drain();
+        while halfway.load(Ordering::Relaxed) < 2 || owner.pending_remote() == 0 {
             thread::yield_now();
         }
+        // A drain that takes a non-empty list, synchronised with the pushes
+        // only through the queue word.
+        assert!(owner.pending_remote() > 0);
+        owner.drain();
+        go.store(1, Ordering::Relaxed);
         for h in handles {
             h.join().unwrap();
         }
@@ -1268,8 +1313,9 @@ mod tests {
     /// 1-byte `T` (made from a `&mut u8`, as a `Box`-like wrapper would):
     /// the 4-byte queue link must be written through the slab region's
     /// pointer, not the caller's. Miri (Stacked Borrows) reports UB if the
-    /// push writes through the caller's pointer. Also covers the refused
-    /// push's byte restore on the same narrow pointer.
+    /// push writes through the caller's pointer. Also covers a push refused
+    /// on its first look at the queue (which must not touch the slot); the
+    /// refusal after a lost race is `miri_refused_after_lost_race_restores`.
     #[test]
     fn miri_remote_free_through_one_byte_pointer() {
         let owner: SlabOwner<u8, InlineBacked<512>> =
@@ -1296,6 +1342,44 @@ mod tests {
         }
         owner.drain();
         unsafe { remote.try_deallocate(b, layout).unwrap() };
+        owner.drain();
+        assert_eq!(owner.pending_remote(), 0);
+    }
+
+    /// A push that writes its link, then loses the CAS to a change that
+    /// fills the queue, is refused: it restores the slot's first 4 bytes and
+    /// returns the slab-derived pointer, which stays usable (read, write,
+    /// re-push). The hook fills the queue word between the link write and
+    /// the CAS; the caller's pointer is a narrow `&mut u8`-derived one, and
+    /// the test uses only the pointer handed back.
+    #[test]
+    fn miri_refused_after_lost_race_restores() {
+        let owner: SlabOwner<u8, InlineBacked<512>> =
+            SlabOwner::with_batch_policy(8, InlineBacked::<512>::new(), BatchPolicy::Fixed(64), 4)
+                .unwrap();
+        let remote = owner.remote();
+        let layout = NonZeroLayout::for_type::<u8>().unwrap();
+        let p = owner.allocate(layout).unwrap().cast::<u8>();
+        // SAFETY: a fresh slot of at least one byte.
+        let narrow = NonNull::from(unsafe {
+            p.as_ptr().write(7);
+            &mut *p.as_ptr()
+        });
+        test_hook::BEFORE_CAS.with(|h| {
+            h.set(Some(|w: &QueueWord| {
+                // Another "thread" fills the queue (depth = capacity).
+                w.swap(queue_word(0, 4), Ordering::Relaxed);
+            }))
+        });
+        let back = unsafe { remote.try_deallocate(narrow, layout) }.unwrap_err();
+        assert_eq!(back.as_ptr() as usize, narrow.as_ptr() as usize);
+        unsafe {
+            assert_eq!(back.as_ptr().read(), 7, "bytes restored");
+            back.as_ptr().write(9);
+        }
+        // Undo the fake fill, then the returned pointer frees normally.
+        owner.inner.remote.head.swap(QUEUE_EMPTY, Ordering::Relaxed);
+        unsafe { remote.try_deallocate(back, layout).unwrap() };
         owner.drain();
         assert_eq!(owner.pending_remote(), 0);
     }

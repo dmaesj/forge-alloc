@@ -15,8 +15,12 @@
 //! tradeoff: if a loom model passes, the **algorithm** the production
 //! code implements is sound under the c11 memory model permutations
 //! loom explores; the production code is sound iff it implements the
-//! same algorithm with the same orderings. We pin the orderings via
-//! constants in this file matched to the production source.
+//! same algorithm with the same orderings. Each model names the
+//! production functions it mirrors, and its orderings are written to match
+//! them; nothing checks that automatically, so a change to those
+//! functions must update the model. (Model 2 also never reuses a slot, so
+//! it does not explore a queue word returning to an earlier value; that ABA
+//! case is harmless because a push only links to the current head.)
 //!
 //! Run with:
 //!

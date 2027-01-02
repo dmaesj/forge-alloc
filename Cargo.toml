@@ -15,7 +15,7 @@ repository   = "https://github.com/dmaesj/forge-alloc"
 # Register `kani` and `loom` as known cfg names so #[cfg(kani)] proof
 # harnesses and #[cfg(loom)] concurrency models don't trip the
 # (default-on since Rust 1.80) unexpected_cfgs lint.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)', 'cfg(forge_alloc_mutex_queue_word)'] }
 
 [workspace.lints.clippy]
 incompatible_msrv = "warn"
