@@ -35,6 +35,10 @@ forge-containers = { path = "../forge-containers" }
 # passthrough and behaves exactly like upstream criterion (wall-clock +
 # HTML reports). See .github/workflows/codspeed.yml.
 criterion = { package = "codspeed-criterion-compat", version = "4", features = ["html_reports"] }
+# `alloc_compare` bench and `examples/alloc_report.rs`: mimalloc is called
+# through `GlobalAlloc` directly as one contender, never installed as the
+# `#[global_allocator]`.
+mimalloc = "3.7.3"
 
 # `malloc_trim` in the `span_heap` bench, so `System` fills start with no
 # resident free memory, as a fresh `SpanHeap` does.
@@ -67,4 +71,8 @@ harness = false
 
 [[bench]]
 name    = "btree"
+harness = false
+
+[[bench]]
+name    = "alloc_compare"
 harness = false
