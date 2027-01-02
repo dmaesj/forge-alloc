@@ -78,14 +78,16 @@ type SensorPool = Slab<SensorReading, InlineBacked<{ 8 * 1024 }>>;
 - For long-lived references to slots that may be recycled, use
   `GenerationalSlab` instead — handles encode `(slot_index,
   generation_at_alloc)` and detect ABA reuse at access time.
-- forge-alloc does not yet ship an adapter for `#[global_allocator]`:
+- forge-alloc does not ship an adapter for `#[global_allocator]`:
   forge allocators implement forge's `Allocator` trait, not
   `core::alloc::GlobalAlloc`. A global allocator must be `Sync`, serve
   every size and alignment, and be built in a `static`, which a
   single-threaded, typed `Slab` is not. Use forge allocators explicitly
   (as in this recipe) and keep the platform's global allocator, or write
   a small lock-wrapped `GlobalAlloc` over a general-size allocator.
-  A `GlobalAllocAdapter` is planned but not scheduled.
+  No `GlobalAllocAdapter` is planned: forge targets explicit,
+  purpose-built allocators, which know each object's size and lifetime,
+  rather than a general-purpose global heap.
 
 **When to escalate**: if you need cross-thread allocations (rare in
 firmware), switch to `SharedBumpArena` or `SlabOwner`/`SlabRemote`.
