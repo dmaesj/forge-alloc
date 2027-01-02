@@ -303,12 +303,26 @@ fn build<B: Allocator + FixedRange, const N: usize>(
     }
 }
 
-fn with_backing<B: Allocator + FixedRange>(backing: B, input: &Input, slots: u32) {
+/// Whether a bump backing of `room` bytes must accept the classes: each
+/// region plus at most one stride of alignment padding fits.
+fn must_fit(room: Option<usize>, sizes: &[usize], counts: &[u32]) -> bool {
+    room.is_some_and(|room| {
+        valid(sizes)
+            && sizes.iter().zip(counts).map(|(&s, &c)| s * (c as usize + 1)).sum::<usize>() <= room
+    })
+}
+
+/// `room`: usable bytes of a bump backing that aligns any stride, or
+/// `None` when the backing may refuse for other reasons (alignment).
+fn with_backing<B: Allocator + FixedRange>(backing: B, input: &Input, slots: u32, room: Option<usize>) {
     match input.classes {
         Classes::Default => {
             let counts = counts::<8>(input, slots);
+            let sizes = forge_alloc::DEFAULT_CLASS_SIZES_8;
+            let fit = must_fit(room, &sizes, &counts);
             // Refused when the backing is too small for the regions.
-            let Ok(a) = build(backing, input, forge_alloc::DEFAULT_CLASS_SIZES_8, counts) else {
+            let Ok(a) = build(backing, input, sizes, counts) else {
+                assert!(!fit, "default classes refused with room: {counts:?}");
                 return;
             };
             let sizes = *a.class_sizes();
@@ -324,7 +338,10 @@ fn with_backing<B: Allocator + FixedRange>(backing: B, input: &Input, slots: u32
                 }
                 Err(_) => {
                     // Refused: invalid table, or the backing was too small.
-                    let _ = valid(&sizes);
+                    assert!(
+                        !must_fit(room, &sizes, &counts),
+                        "valid classes refused with room: {sizes:?} {counts:?}"
+                    );
                 }
             }
         }
@@ -337,7 +354,7 @@ fuzz_target!(|input: Input| {
         Backing::Inline => {
             // Too small for the largest custom classes at high slot
             // counts: the constructor refuses those (also exercised).
-            with_backing(InlineBacked::<{ 1 << 18 }>::new(), &input, slots);
+            with_backing(InlineBacked::<{ 1 << 18 }>::new(), &input, slots, None);
         }
         Backing::Heap(n) => {
             let size = 4096 + usize::from(n) * 64;
@@ -345,7 +362,7 @@ fuzz_target!(|input: Input| {
             let Ok(arena) = BumpArena::new(hb) else {
                 return;
             };
-            with_backing(arena, &input, slots);
+            with_backing(arena, &input, slots, Some(size));
         }
     }
 });

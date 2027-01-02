@@ -653,14 +653,64 @@ mod tests {
         assert!(r.is_err());
     }
 
+    /// Backing wrapper counting `allocate` calls and live allocations.
+    #[derive(Default)]
+    struct Counts {
+        calls: core::cell::Cell<usize>,
+        live: core::cell::Cell<usize>,
+    }
+
+    struct Counting<B> {
+        inner: B,
+        n: std::rc::Rc<Counts>,
+    }
+
+    unsafe impl<B: Deallocator> Deallocator for Counting<B> {
+        unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: NonZeroLayout) {
+            self.n.live.set(self.n.live.get() - 1);
+            unsafe { self.inner.deallocate(ptr, layout) }
+        }
+    }
+
+    unsafe impl<B: Allocator> Allocator for Counting<B> {
+        fn allocate(&self, layout: NonZeroLayout) -> Result<NonNull<[u8]>, AllocError> {
+            self.n.calls.set(self.n.calls.get() + 1);
+            let r = self.inner.allocate(layout);
+            if r.is_ok() {
+                self.n.live.set(self.n.live.get() + 1);
+            }
+            r
+        }
+    }
+
+    impl<B: FixedRange> FixedRange for Counting<B> {
+        fn base(&self) -> NonNull<u8> {
+            self.inner.base()
+        }
+        fn size(&self) -> usize {
+            self.inner.size()
+        }
+    }
+
+    fn counting_bump() -> (Counting<BumpArena<MmapBacked>>, std::rc::Rc<Counts>) {
+        let n = std::rc::Rc::new(Counts::default());
+        let inner = BumpArena::new(MmapBacked::new(64 * 1024).unwrap()).unwrap();
+        (
+            Counting {
+                inner,
+                n: n.clone(),
+            },
+            n,
+        )
+    }
+
+    /// A zero count is refused before anything is taken from the backing.
     #[test]
     fn rejects_a_zero_count_in_class_slots() {
-        let r = SizeClassed::<_, 4>::with_class_slots(
-            InlineBacked::<8192>::new(),
-            [8, 16, 32, 64],
-            [4, 4, 0, 4],
-        );
+        let (b, n) = counting_bump();
+        let r = SizeClassed::<_, 4>::with_class_slots(b, [8, 16, 32, 64], [4, 4, 0, 4]);
         assert!(r.is_err());
+        assert_eq!(n.calls.get(), 0, "backing touched before the count check");
     }
 
     /// Each class holds exactly its own count; once full, its requests fall
@@ -706,9 +756,16 @@ mod tests {
     /// the earlier classes' regions back.
     #[test]
     fn class_slots_too_big_for_backing_fails_cleanly() {
-        let r =
-            SizeClassed::<_, 2>::with_class_slots(InlineBacked::<1024>::new(), [8, 64], [16, 1000]);
+        // 64 KiB backing: the first class (128 B) fits, the second
+        // (2000 x 64 B = 125 KiB) does not.
+        let (b, n) = counting_bump();
+        let r = SizeClassed::<_, 2>::with_class_slots(b, [8, 64], [16, 2000]);
         assert!(r.is_err());
+        assert_eq!(n.calls.get(), 2, "both classes tried");
+        assert_eq!(n.live.get(), 0, "first class region not handed back");
+        // The same table with a count that fits is accepted.
+        let (ok, _) = counting_bump();
+        assert!(SizeClassed::<_, 2>::with_class_slots(ok, [8, 64], [16, 100]).is_ok());
     }
 
     #[test]

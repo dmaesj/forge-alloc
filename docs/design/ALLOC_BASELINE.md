@@ -257,8 +257,10 @@ of 15:
 | (d) mimalloc / `SpanHeap` | 14.5 / 12.6 | - | 1.38x / 1.30x |
 
 Speed is unchanged and the reservation drops 46x on (b). (d), which
-uniform counts could not run, is now level with mimalloc; its resident
-overhead (1.42x) is the power-of-two class rounding. `SpanHeap` remains
+uniform counts could not run, is now level with mimalloc. Most of its
+resident overhead (1.42x) is the power-of-two class rounding, about 1.33x
+for this mix; the rest is each class's high-water mark, since slots
+touched at a class's peak stay resident. `SpanHeap` remains
 faster on (d) and is the choice when the mix is not known up front.
 
 ## Where forge wins, loses, ties
