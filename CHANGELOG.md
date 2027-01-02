@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.4] - 2027-01-02
+
 ### Added — `forge-alloc`
 - `SizeClassed::with_class_slots(backing, class_sizes, slots)`: one slot
   count per class, so each class can be sized to its share of the
@@ -876,7 +878,8 @@ picked up automatically by `cargo update`.
   `Handle<T, G>`, `SlabOwner<T, B>` / `SlabRemote<T, B>` /
   `RemoteFreeQueue`.
 
-[Unreleased]: https://github.com/dmaesj/forge-alloc/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/dmaesj/forge-alloc/compare/v0.4.4...HEAD
+[0.4.4]: https://github.com/dmaesj/forge-alloc/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/dmaesj/forge-alloc/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/dmaesj/forge-alloc/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/dmaesj/forge-alloc/compare/v0.4.0...v0.4.1

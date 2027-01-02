@@ -288,7 +288,7 @@ faster on (d) and is the choice when the mix is not known up front.
 
 - (b) KV churn: `SizeClassed` with 13 classes is level with mimalloc (15.1
   vs 14.6 ns), but only by reserving every class for the worst case (512
-  MiB for 2.8 MiB of live data). *(Unreleased: with per-class counts from
+  MiB for 2.8 MiB of live data). *(0.4.4: with per-class counts from
   `with_class_slots`, sized to the KV mix, it reserves 11 MiB at the same
   speed, 14.7 vs 13.6 ns; see [SizeClassed per-class
   counts](#sizeclassed-per-class-counts).)*
@@ -316,7 +316,7 @@ faster on (d) and is the choice when the mix is not known up front.
   Windows; see [SlabOwner after 0.4.3](#slabowner-after-043).)*
 - `SlabOwner` on its own thread costs about 4 ns per op more than the
   `Slab` it wraps (9.3 vs 5.0 ns at 32 B), for the `maybe_drain` check on
-  every allocate and the access through the shared `Arc`. *(Unreleased:
+  every allocate and the access through the shared `Arc`. *(0.4.4:
   the drain point is precomputed and the drain is out of line. In
   criterion fixed churn at 32 B (Windows, same run) `SlabOwner` went from
   1.49x to 1.39x `Slab` (7.41 to 6.90 us against 4.96 us per batch); at
@@ -350,7 +350,7 @@ faster on (d) and is the choice when the mix is not known up front.
    today the only `FixedRange` fallbacks are bump-style and leak), would
    make its speed usable on heavy-tailed mixes without worst-case sizing
    of every class.
-   *Done (unreleased): per-class counts (`with_class_slots`); (b) reserves
+   *Done in 0.4.4: per-class counts (`with_class_slots`); (b) reserves
    11 MiB instead of 512 and (d) now runs, level with mimalloc. A freeing
    overflow was not built: `SpanHeap` alone is within 2% of `SizeClassed`
    on (b), so for mixes that cannot be bounded the answer is `SpanHeap`.*
