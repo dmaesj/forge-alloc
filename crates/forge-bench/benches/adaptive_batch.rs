@@ -1,9 +1,10 @@
 //! Adaptive vs Fixed batch-policy throughput benchmark.
 //!
-//! Workload: a single owner thread that allocates+frees on its own
-//! local freelist plus 2 remote senders that push frees into the
-//! remote queue. The benchmark measures owner throughput (allocate
-//! latency on the hot path) under each policy.
+//! Workload: one owner thread that allocates + frees on its own local
+//! freelist, plus 2 remote threads that free, through `SlabRemote`, slots
+//! the owner hands them. The benchmark measures owner throughput (the
+//! allocate / free hot path, including the drains the policy triggers)
+//! under each policy.
 //!
 //! This benchmark is the validation gate for the Adaptive policy:
 //! a new batch-size control law lands only if it consistently beats
@@ -11,20 +12,21 @@
 //!
 //! # Measurement design
 //!
-//! The earlier version of this bench built the owner + spawned remote
-//! threads inside each Criterion iter — measurement was dominated by
-//! thread-spawn jitter (~tens of µs per iter vs ~hundreds of ns for
-//! the alloc/free loop). The current design:
-//!
 //! 1. Build the owner and remote threads ONCE per `bench_with_input`
-//!    invocation. Remotes run a steady-state push loop until told to
-//!    stop. The owner does NOT participate in the warmup.
-//! 2. `iter` calls the owner's allocate/free loop directly. Criterion
-//!    handles sampling; we don't use `iter_custom`.
-//! 3. After the benchmark group finishes we signal the remotes to
-//!    stop and join.
+//!    invocation; thread spawn is outside the measurement.
+//! 2. Each measured iteration is one allocate + local free, plus one more
+//!    allocate whose block is handed to a remote thread over a
+//!    single-producer / single-consumer spin ring (no locks, no sleeping).
+//!    The remote frees it with `SlabRemote::deallocate`. Every slot is freed
+//!    exactly once, so the remote queue sees a steady stream of legitimate
+//!    frees. (Until forge-alloc 0.4.3 the remotes re-freed a fixed pool of
+//!    128 slots in a loop: a repeated double free, which the intrusive
+//!    remote-free queue turns into cross-thread corruption.)
+//! 3. After the group finishes, the remotes are told to stop; each frees
+//!    what is left in its ring and exits.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -35,45 +37,81 @@ use forge_alloc::MmapBacked;
 use forge_alloc::{Allocator, Deallocator, NonZeroLayout};
 use forge_alloc::{BatchPolicy, SlabOwner};
 
-/// Run a single policy with a long-lived owner + 2 remote senders.
+/// Slots a ring holds before the owner frees locally instead.
+const RING: usize = 512;
+
+/// Single-producer (owner) / single-consumer (one remote) spin ring of
+/// slot addresses.
+struct Ring {
+    slots: Vec<AtomicUsize>,
+    /// Next position the owner writes.
+    head: AtomicUsize,
+    /// Next position the remote reads.
+    tail: AtomicUsize,
+}
+
+impl Ring {
+    fn new() -> Self {
+        Self {
+            slots: (0..RING).map(|_| AtomicUsize::new(0)).collect(),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    /// Owner side. `false` when the ring is full.
+    fn push(&self, addr: usize) -> bool {
+        let h = self.head.load(Ordering::Relaxed);
+        if h - self.tail.load(Ordering::Acquire) >= RING {
+            return false;
+        }
+        self.slots[h % RING].store(addr, Ordering::Relaxed);
+        self.head.store(h + 1, Ordering::Release);
+        true
+    }
+
+    /// Remote side.
+    fn pop(&self) -> Option<usize> {
+        let t = self.tail.load(Ordering::Relaxed);
+        if self.head.load(Ordering::Acquire) == t {
+            return None;
+        }
+        let addr = self.slots[t % RING].load(Ordering::Relaxed);
+        self.tail.store(t + 1, Ordering::Release);
+        Some(addr)
+    }
+}
+
+/// Run a single policy with a long-lived owner + 2 remote threads.
 fn run_policy(c: &mut Criterion, group_name: &str, policy: BatchPolicy) {
     const SLAB_CAP: usize = 4096;
     const QUEUE_CAP: usize = 1024;
-    const PER_THREAD_POOL: usize = 128;
 
     let backing = MmapBacked::new(SLAB_CAP * 64).unwrap();
     let owner: SlabOwner<u64, MmapBacked> =
         SlabOwner::with_batch_policy(SLAB_CAP, backing, policy, QUEUE_CAP).unwrap();
     let layout = NonZeroLayout::for_type::<u64>().unwrap();
 
-    // Pre-allocate a pool of pointers per remote thread; remotes ship
-    // frees onto the queue continuously during the bench window.
     let stop = Arc::new(AtomicBool::new(false));
+    let rings: Vec<Arc<Ring>> = (0..2).map(|_| Arc::new(Ring::new())).collect();
     let mut handles = Vec::new();
-    for _ in 0..2 {
-        let chunk: Vec<usize> = (0..PER_THREAD_POOL)
-            .map(|_| {
-                owner
-                    .allocate(layout)
-                    .expect("bench setup: pool alloc failed; raise SLAB_CAP")
-                    .cast::<u8>()
-                    .as_ptr() as usize
-            })
-            .collect();
+    for ring in &rings {
+        let ring = Arc::clone(ring);
         let remote = owner.remote();
         let stop = Arc::clone(&stop);
-        handles.push(thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                for &addr in &chunk {
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    // SAFETY: addr came from owner.allocate above with
-                    // matching layout.
-                    let p = unsafe { core::ptr::NonNull::new_unchecked(addr as *mut u8) };
-                    let _ = unsafe { remote.try_deallocate(p, layout) };
+        handles.push(thread::spawn(move || loop {
+            // Read `stop` before looking at the ring: once it reads true,
+            // every push the owner made is visible, so an empty ring
+            // really is empty for good.
+            let stopping = stop.load(Ordering::Acquire);
+            match ring.pop() {
+                Some(addr) => {
+                    // SAFETY: the owner allocated this slot with `layout`
+                    // and handed it to this thread alone; freed once.
+                    unsafe { remote.deallocate(NonNull::new(addr as *mut u8).unwrap(), layout) };
                 }
-                std::hint::spin_loop();
+                None if stopping => return,
+                None => std::hint::spin_loop(),
             }
         }));
     }
@@ -82,27 +120,43 @@ fn run_policy(c: &mut Criterion, group_name: &str, policy: BatchPolicy) {
     group.measurement_time(Duration::from_secs(3));
     group.sample_size(50);
     group.throughput(Throughput::Elements(1));
+    let mut next = 0usize;
     group.bench_with_input(
         BenchmarkId::from_parameter(format!("{policy:?}")),
         &policy,
         |b, _| {
             b.iter(|| {
-                // Single alloc + local free. Criterion samples this in
-                // batches; measurement excludes thread-spawn overhead.
+                // Local allocate + free.
                 if let Ok(block) = owner.allocate(layout) {
                     // SAFETY: block came from owner.allocate above.
                     unsafe { owner.deallocate(block.cast(), layout) };
+                }
+                // One block for a remote to free.
+                if let Ok(block) = owner.allocate(layout) {
+                    let p = block.cast::<u8>();
+                    next = next.wrapping_add(1);
+                    if !rings[next % 2].push(p.as_ptr() as usize) {
+                        // Ring full: free locally instead.
+                        // SAFETY: as above.
+                        unsafe { owner.deallocate(p, layout) };
+                    }
                 }
             });
         },
     );
     group.finish();
 
-    // Signal remotes and join.
-    stop.store(true, Ordering::Relaxed);
+    // Stop the remotes once their rings are empty, then join. Drain while
+    // waiting so a remote spinning on a full queue can finish.
+    stop.store(true, Ordering::Release);
+    while !handles.iter().all(|h| h.is_finished()) {
+        owner.drain();
+        thread::yield_now();
+    }
     for h in handles {
         let _ = h.join();
     }
+    owner.drain();
 }
 
 fn owner_throughput(c: &mut Criterion) {

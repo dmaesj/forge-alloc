@@ -59,6 +59,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Targets without 64-bit atomics keep working: the queue word falls back
     to a short mutex there.
 
+### Fixed — `forge-bench`
+- The `adaptive_batch` bench re-freed a fixed pool of 128 slots through
+  `SlabRemote` in a loop, a repeated double free (harmless-looking with the
+  old mutex queue, cross-thread corruption with the intrusive one). The
+  owner now hands each remote a freshly allocated slot per iteration over a
+  spin ring, and every slot is freed exactly once. Its numbers are not
+  comparable with earlier runs.
+
 ## [0.4.2] - 2027-01-01
 
 ### Changed — `forge-alloc`

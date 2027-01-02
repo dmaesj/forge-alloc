@@ -216,6 +216,7 @@ jobs:
         run: |
           cargo +nightly miri test -p forge-alloc --lib -- slab_owner::tests::miri_
           MIRIFLAGS="-Zmiri-many-seeds=0..8" cargo +nightly miri test -p forge-alloc --lib -- slab_owner::tests::miri_concurrent_remote_frees_all_come_back
+          MIRIFLAGS="-Zmiri-many-seeds=0..8" cargo +nightly miri test -p forge-alloc --lib -- slab_owner::tests::miri_owner_drop_races_push
 
       - name: miri test forge-containers
         # Unlike forge-alloc, forge-containers' own unit tests are miri-safe

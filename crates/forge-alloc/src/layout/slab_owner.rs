@@ -716,7 +716,10 @@ impl<T, B: Allocator + forge_alloc_core::FixedRange> SlabRemote<T, B> {
     /// # Safety
     ///
     /// `ptr` must have been allocated from the corresponding `SlabOwner`
-    /// and not freed since; any `T` in it must already be dropped. On
+    /// and not freed since; any `T` in it must already be dropped. No
+    /// reference to the slot (for example a `&mut T` function argument)
+    /// may be live across the call: the free writes its queue link into the
+    /// slot immediately. On
     /// `Err`, the pointer is still owned by the caller: keep using the
     /// pointer returned in the `Err` (same address). A push that is refused
     /// on its first look at the queue returns `ptr` itself and never touches
@@ -822,6 +825,10 @@ unsafe impl<T, B: Allocator + forge_alloc_core::FixedRange> Deallocator for Slab
     ///
     /// A pointer that is not a slot of this slab (a contract violation) is
     /// dropped without being queued in release builds; debug builds assert.
+    ///
+    /// As with [`try_deallocate`](Self::try_deallocate), no reference to
+    /// the slot may be live across the call: the free writes into the slot
+    /// immediately.
     ///
     /// Latency-sensitive callers should use [`try_deallocate`](Self::try_deallocate)
     /// and handle the `Err(ptr)` overflow / closed-queue explicitly.
@@ -1382,6 +1389,43 @@ mod tests {
         unsafe { remote.try_deallocate(back, layout).unwrap() };
         owner.drain();
         assert_eq!(owner.pending_remote(), 0);
+    }
+
+    /// Owner drop races an in-flight remote push: the closing swap's
+    /// Acquire is the only happens-before edge from the remote's link
+    /// write to the drop's walk (the owner waits with a Relaxed poll and
+    /// joins only after dropping). Miri reports a data race if that swap is
+    /// weakened to Relaxed.
+    #[test]
+    fn miri_owner_drop_races_push() {
+        use std::thread;
+
+        struct SendPtr(NonNull<u8>);
+        // SAFETY: the pointee is a slab slot handed to exactly one thread.
+        unsafe impl Send for SendPtr {}
+
+        let owner: SlabOwner<u64, InlineBacked<512>> =
+            SlabOwner::with_batch_policy(8, InlineBacked::<512>::new(), BatchPolicy::Fixed(64), 16)
+                .unwrap();
+        let layout = NonZeroLayout::for_type::<u64>().unwrap();
+        let a = SendPtr(owner.allocate(layout).unwrap().cast::<u8>());
+        let b = SendPtr(owner.allocate(layout).unwrap().cast::<u8>());
+        let r = owner.remote();
+        let h = thread::spawn(move || {
+            let (a, b) = (a, b);
+            // SAFETY: both are live slots of this owner, each freed once.
+            unsafe {
+                r.try_deallocate(a.0, layout).unwrap();
+                // May land before or after the owner's drop (then refused).
+                let _ = r.try_deallocate(b.0, layout);
+            }
+            r
+        });
+        while owner.pending_remote() == 0 {
+            thread::yield_now();
+        }
+        drop(owner);
+        let _r = h.join().unwrap();
     }
 
     /// Owner drop returns queued remote frees to the slab's freelist. With
