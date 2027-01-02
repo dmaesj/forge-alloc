@@ -36,7 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `alloc_report` (min of 15, two runs each): against mimalloc, (b) KV churn
   goes from 1.22x to 1.10-1.19x and (d) fragmentation from 1.23-1.24x to
   0.88-0.89x on Windows; on WSL2 Linux, (b) from 1.11x to 1.00x and (d)
-  from 1.51x to 1.04x. Other rows are unchanged within noise.
+  from 1.51x to 1.04x. Other rows are unchanged within noise. In
+  `forge-bench`, "flush 1400 MiB in a guard" read about 15% slower on Windows
+  (mean of four runs each, 235 -> 270 ms, with ±25 ms intervals); WSL2 did
+  not reproduce it (design §12.4).
 
   No contract, counter, decommit or keep-budget behaviour, bulk-free
   semantics or `PageSource` use changed.

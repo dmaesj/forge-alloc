@@ -788,13 +788,19 @@ reciprocal multiply.
 No documented contract changed: counters, the keep budget and eviction
 order, `BulkFree`, `trim`, the `PageSource` calls and their counts, the
 class table and the free-path checks are as before, and every existing
-syscall-count, model and Miri test passes unchanged.
+syscall-count, model and Miri test passes unchanged. Besides
+`run_fill_and_free_list`, one test fixture changed: `two_runs_tail_cached`
+now frees B's object before A's hole (with the tail append, the old order
+leaves B ahead of A, so B emptied off the tail and was not cached in
+place); the state it returns is the same.
 
 Tests: `regained_runs_queue_ahead_of_run_cached_in_place` (list order with
 a run cached in place, LIFO inside each run, revival last);
 `free_list_offsets_cover_continuation_and_last_spans` (objects in a 2-span
 run's second span and in a segment's last span, and that a free writes only
-the 4-byte link); `check_invariants` checks every list's tail.
+the 4-byte link); `corrupt_free_link_is_caught_in_debug` (the debug check
+on a popped link: mid-object, past the bump cursor, below the run, outside
+the segment); `check_invariants` checks every non-empty list's tail.
 
 Tried and dropped: taking the list operations out of line
 (`#[inline(never)]`, as they are now rare) gave nothing on (b) or (d) and

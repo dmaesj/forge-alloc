@@ -975,6 +975,52 @@ fn interior_pointer_free_is_caught_in_debug() {
     unsafe { h.deallocate(NonNull::new_unchecked(p.as_ptr().add(size - 16)), l) };
 }
 
+/// A freed object's link (its segment offset, design §12) that is not an
+/// object start of the run's carved objects is caught in debug builds by
+/// the allocation that pops it, before the free list changes: a link into
+/// the middle of an object, past the bump cursor, below the run (the
+/// header span) or outside the segment.
+#[cfg(all(debug_assertions, feature = "std"))]
+#[test]
+fn corrupt_free_link_is_caught_in_debug() {
+    let hp = HeapPages::new();
+    let h = SpanHeap::new(&hp);
+    let l = lay(64, 8);
+    let a = alloc(&h, l);
+    let b = alloc(&h, l);
+    let c = alloc(&h, l);
+    let off = |p: NonNull<u8>| (p.as_ptr().addr() & (SEG - 1)) as u32;
+    unsafe { h.deallocate(b, l) };
+    let link = b.as_ptr().cast::<u32>();
+    assert_eq!(unsafe { link.read() }, 0);
+    for bad in [
+        off(a) + 8,
+        off(c) + 64,
+        off(a) + 64 * 100,
+        16,
+        SEG as u32,
+        u32::MAX,
+    ] {
+        unsafe { link.write(bad) };
+        let r = catch(|| h.allocate(l));
+        let msg = r.unwrap_err();
+        let msg = msg.downcast_ref::<&str>().copied().unwrap_or_default();
+        assert!(msg.contains("corrupt free list"), "{bad:#x}: {msg}");
+    }
+    // Each panic came before any change: with the link restored, the list
+    // is intact.
+    unsafe { link.write(0) };
+    h.inner.check_invariants(true);
+    assert_eq!(h.stats().in_use, 2 * 64);
+    assert_eq!(alloc(&h, l), b);
+    let d = alloc(&h, l);
+    assert_eq!(d.as_ptr().addr(), c.as_ptr().addr() + 64);
+    for p in [a, b, c, d] {
+        unsafe { h.deallocate(p, l) };
+    }
+    assert_eq!(h.stats().in_use, 0);
+}
+
 /// Only the last handle checks for live objects.
 #[test]
 fn dropping_a_clone_is_fine() {
